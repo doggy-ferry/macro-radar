@@ -24,3 +24,29 @@ export class BarStoreError extends Error {
     this.details = details;
   }
 }
+
+/**
+ * Explicit error type for MarketSeriesRegistry misuse. Stale responses are not
+ * errors; they are reported by `applyResponse` with `accepted: false`.
+ *
+ * Codes:
+ * - INVALID_IDENTITY    identity is not an object (key parts throw BarStoreError INVALID_KEY_PART)
+ * - TIMEFRAME_MISMATCH  an existing series was requested with a different timeframeMs
+ * - UNKNOWN_SERIES      no series is registered for the key
+ * - INVALID_MODE        mode is not one of MERGE_MODES
+ * - INVALID_PAYLOAD     payload, bars, events, or metadata has the wrong shape
+ * - INVALID_TOKEN       the token was not issued by this registry, or its mode differs from the payload
+ */
+export class MarketSeriesError extends Error {
+  /**
+   * @param {"INVALID_IDENTITY"|"TIMEFRAME_MISMATCH"|"UNKNOWN_SERIES"|"INVALID_MODE"|"INVALID_PAYLOAD"|"INVALID_TOKEN"} code
+   * @param {string} message
+   * @param {Record<string, unknown>} [details]
+   */
+  constructor(code, message, details = {}) {
+    super(message);
+    this.name = "MarketSeriesError";
+    this.code = code;
+    this.details = details;
+  }
+}

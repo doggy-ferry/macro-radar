@@ -49,6 +49,22 @@ Bars use ascending epoch milliseconds and finite OHLCV values:
 - `slice({ from, to, asOf })` never exposes bars after `asOf`.
 - Cache identity is `symbol|timeframe|session|adjust|dataVersion`.
 
+## MarketSeriesRegistry
+
+Pure registry owning one `BarStore` per series key; no network or browser access.
+
+- `ensureSeries(identity, { timeframeMs })` returns the `seriesKey`; `timeframeMs`
+  is required and must match an existing series (`TIMEFRAME_MISMATCH`).
+- `beginRequest(key, mode)` → token; `applyResponse(token, { mode, bars, events?, metadata? })`.
+  Modes: `history`, `refresh`, `prepend`. A newer request on the same mode,
+  `invalidateRequests(key)`, `remove(key)`, or prior application makes the token
+  stale; stale responses return `{ accepted: false, reason }` and change nothing.
+- `merge(key, payload)` applies the same rules without a token.
+- Metadata is shallow-merged; events dedupe by `id` (else `type`+`time`), last
+  valid wins, sorted by time then type. Invalid bars/events are reported.
+- `snapshot(key, { from, to, asOf })` returns frozen `{ key, identity, timeframeMs,
+  version, barsVersion, bars, range, gaps, metadata, events }`; nothing after `asOf`.
+
 ## Workspace storage
 
 `loadWorkspace(storage)` returns `{ version, workspace, warnings }` and never
