@@ -258,11 +258,11 @@ async function loadMarketDataForSlot(slot = state.activeChartSlot, resetView = t
     const oldData = slot === 0 ? state.data : dataForSymbol(code, timeframe), previousClose = oldData.at(-1)?.close, oldTotal = oldData.length, oldView = slot === 0 ? { start: state.viewStart, end: state.viewEnd } : miniView(slot), wasRealtime = Math.abs(oldView.end - (oldTotal + REALTIME_MARGIN_BARS)) < 1.5;
     const { data, meta } = await fetchMarketData(code, timeframe, options); const currentCode = slot === 0 ? state.symbol : state.secondarySymbols[slot - 1], currentTimeframe = slot === 0 ? state.timeframe : (state.chartsLinked ? state.timeframe : state.secondaryTimeframes[slot - 1]); if (currentCode !== code || currentTimeframe !== timeframe) return;
     state.lastMarketUpdate = Date.now();
-    if (slot === 0) { state.data = data; state.dataSource = meta.source || "市场数据"; state.dataError = null; if (resetView) resetViewState(); else if (wasRealtime) { const width = Math.max(12, oldView.end - oldView.start), end = data.length + REALTIME_MARGIN_BARS; const next = clampView(end - width, end); state.viewStart = next.start; state.viewEnd = next.end; } updateHeader(); renderWatchlist(); renderSymbolDetail(); redraw(); updateFeedStatus(); flashMarketTick(previousClose, data.at(-1)?.close); }
+    if (slot === 0) { state.data = data; state.dataSource = meta.source || "市场数据"; state.dataError = null; if (resetView) resetViewState(); else if (wasRealtime) { const width = Math.max(12, oldView.end - oldView.start), end = data.length + REALTIME_MARGIN_BARS; const next = clampView(end - width, end); state.viewStart = next.start; state.viewEnd = next.end; } updateHeader(); renderWatchlist(); renderSymbolDetail(); redraw(); scheduleAlertEvaluation(); updateFeedStatus(); flashMarketTick(previousClose, data.at(-1)?.close); }
     else { const index = slot - 1, nextRange = resetView ? rangeViewForData(data) : null, width = Math.max(12, oldView.end - oldView.start), end = data.length + REALTIME_MARGIN_BARS; state.secondaryViews[index] = nextRange ? clampMiniView(nextRange.start, nextRange.end, data.length) : wasRealtime ? clampMiniView(end - width, end, data.length) : clampMiniView(oldView.start, oldView.end, data.length); persistSecondaryViews(); drawMiniCharts(); renderSymbolDetail(); if (slot === state.activeChartSlot) { updateHeader(); renderWatchlist(); updateFeedStatus(); flashMarketTick(previousClose, data.at(-1)?.close); } }
   } catch (error) {
     if (options.refresh) { state.dataError = `自动刷新暂缓：${error.message}`; updateFeedStatus(); return; }
-    if (slot === 0 && state.symbol === code && state.timeframe === timeframe) { state.data = generateData(code, timeframe); state.dataSource = "模拟回退"; state.dataError = error.message; resetViewState(); updateHeader(); redraw(); updateFeedStatus(); toast("行情暂不可用，已切换到模拟数据"); }
+    if (slot === 0 && state.symbol === code && state.timeframe === timeframe) { state.data = generateData(code, timeframe); state.dataSource = "模拟回退"; state.dataError = error.message; resetViewState(); updateHeader(); redraw(); scheduleAlertEvaluation(); updateFeedStatus(); toast("行情暂不可用，已切换到模拟数据"); }
   }
 }
 function updateFeedStatus() {
@@ -1077,13 +1077,13 @@ function saveScriptEditor() {
   }
   definition.defaults = { ...definition.defaults, ...Object.fromEntries(compiled.meta.inputs.map((input) => [`input_${input.key}`, input.defaultValue])) };
   for (let slot = 0; slot < 4; slot++) { const slotStore = indicatorStateForSlot(slot); if (!slotStore.settings[definition.id]) slotStore.settings[definition.id] = { ...definition.defaults }; else compiled.meta.inputs.forEach((input) => { const key = `input_${input.key}`; if (!(key in slotStore.settings[definition.id])) slotStore.settings[definition.id][key] = input.defaultValue; }); }
-  const activeStore = indicatorStateForSlot(); if (!activeStore.active.includes(definition.id)) activeStore.active.push(definition.id); persistCustomIndicatorScripts(); saveIndicatorState(); renderIndicatorStack(); renderObjectTree(); redraw(); closeModals(); toast(`${compiled.meta.title} 已保存并添加到图表`);
+  const activeStore = indicatorStateForSlot(); if (!activeStore.active.includes(definition.id)) activeStore.active.push(definition.id); persistCustomIndicatorScripts(); saveIndicatorState(); renderIndicatorStack(); renderObjectTree(); redraw(); scheduleAlertEvaluation(); closeModals(); toast(`${compiled.meta.title} 已保存并添加到图表`);
 }
 function deleteScriptEditor() {
   const id = state.scriptTargetId, definition = indicators.find((item) => item.id === id && item.custom); if (!definition || !window.confirm(`删除自定义指标“${definition.name}”？`)) return;
   const scriptIndex = customIndicatorScripts.findIndex((item) => item.id === id); if (scriptIndex >= 0) customIndicatorScripts.splice(scriptIndex, 1); const definitionIndex = indicators.findIndex((item) => item.id === id); if (definitionIndex >= 0) indicators.splice(definitionIndex, 1);
   for (let slot = 0; slot < 4; slot++) { const store = indicatorStateForSlot(slot), activeIndex = store.active.indexOf(id); if (activeIndex >= 0) store.active.splice(activeIndex, 1); delete store.settings[id]; saveIndicatorState(slot); }
-  persistCustomIndicatorScripts(); state.scriptTargetId = null; renderIndicatorStack(); renderIndicatorList(); renderObjectTree(); redraw(); closeModals(); toast("自定义指标脚本已删除");
+  persistCustomIndicatorScripts(); state.scriptTargetId = null; renderIndicatorStack(); renderIndicatorList(); renderObjectTree(); redraw(); scheduleAlertEvaluation(); closeModals(); toast("自定义指标脚本已删除");
 }
 
 function exportCurrentScript() {
@@ -1114,6 +1114,16 @@ function evaluateCustomAlerts() {
     } catch {}
   });
   if (changed) localStorage.setItem("northstar.scriptAlertLog", JSON.stringify(state.scriptAlertLog)); renderScriptAlertCenter();
+}
+
+let alertEvaluationPending = false;
+function scheduleAlertEvaluation() {
+  if (alertEvaluationPending) return;
+  alertEvaluationPending = true;
+  setTimeout(() => {
+    alertEvaluationPending = false;
+    evaluateCustomAlerts();
+  }, 0);
 }
 
 function numberField(label, name, value, min = 1, max = 500, step = 1) {
@@ -1194,12 +1204,39 @@ function toggleSessionMode() {
 function toggleIndicator(id, slot = state.activeChartSlot) {
   const store = indicatorStateForSlot(slot), index = store.active.indexOf(id); index >= 0 ? store.active.splice(index, 1) : store.active.push(id);
   if (!store.settings[id]) store.settings[id] = { ...indicators.find((item) => item.id === id).defaults };
-  saveIndicatorState(slot); renderIndicatorStack(); renderObjectTree(); redraw();
+  saveIndicatorState(slot); renderIndicatorStack(); renderObjectTree(); redraw(); if (slot === 0) scheduleAlertEvaluation();
 }
 function toggleIndicatorVisibility(id, slot = state.activeChartSlot) {
-  const store = indicatorStateForSlot(slot); store.settings[id].visible = !indicatorVisible(id, slot); saveIndicatorState(slot); renderIndicatorStack(); renderObjectTree(); redraw();
+  const store = indicatorStateForSlot(slot); store.settings[id].visible = !indicatorVisible(id, slot); saveIndicatorState(slot); renderIndicatorStack(); renderObjectTree(); redraw(); if (slot === 0) scheduleAlertEvaluation();
 }
-function redraw() { drawChart(); drawSubchart(); drawMiniCharts(); evaluateCustomAlerts(); }
+const renderDiagnostics = {
+  requestedFrames: 0,
+  renderedFrames: 0,
+  coalescedRequests: 0,
+  lastFrameMs: 0,
+  slowestFrameMs: 0,
+};
+let redrawFrame = null;
+function flushRedraw() {
+  redrawFrame = null;
+  const startedAt = performance.now();
+  drawChart();
+  drawSubchart();
+  drawMiniCharts();
+  const elapsed = performance.now() - startedAt;
+  renderDiagnostics.renderedFrames += 1;
+  renderDiagnostics.lastFrameMs = Number(elapsed.toFixed(2));
+  renderDiagnostics.slowestFrameMs = Math.max(renderDiagnostics.slowestFrameMs, renderDiagnostics.lastFrameMs);
+}
+function redraw() {
+  renderDiagnostics.requestedFrames += 1;
+  if (redrawFrame !== null) {
+    renderDiagnostics.coalescedRequests += 1;
+    return;
+  }
+  redrawFrame = requestAnimationFrame(flushRedraw);
+}
+window.__northstarDiagnostics = renderDiagnostics;
 function openModal(modal) { modal.hidden = false; setTimeout(() => modal.querySelector("input")?.focus(), 30); }
 function closeModals() { $$(".modal-backdrop").forEach((modal) => modal.hidden = true); }
 function toast(message) { const node = $("#toast"); node.textContent = message; node.classList.add("show"); clearTimeout(toast.timer); toast.timer = setTimeout(() => node.classList.remove("show"), 1800); }
@@ -1408,7 +1445,7 @@ $("#settingsForm").addEventListener("submit", (event) => {
   event.currentTarget.querySelectorAll("[data-script-bool]").forEach((input) => { next[input.name] = input.checked; });
   if (id === "RSI" && next.lower >= next.upper) { toast("超卖线必须低于超买线"); return; }
   if (id === "MACD" && next.fast >= next.slow) { toast("快速周期必须小于慢速周期"); return; }
-  store.settings[id] = next; saveIndicatorState(slot); renderIndicatorStack(); renderObjectTree(); redraw(); closeModals(); toast(`图表 ${slot + 1} 指标参数已更新`);
+  store.settings[id] = next; saveIndicatorState(slot); renderIndicatorStack(); renderObjectTree(); redraw(); if (slot === 0) scheduleAlertEvaluation(); closeModals(); toast(`图表 ${slot + 1} 指标参数已更新`);
 });
 $("#resetSettings").addEventListener("click", () => {
   const item = indicators.find((entry) => entry.id === state.settingsTarget), slot = state.settingsTargetSlot; if (!item) return; const store = indicatorStateForSlot(slot);
@@ -1529,6 +1566,7 @@ if (!Number.isInteger(state.activeChartSlot) || state.activeChartSlot < 0 || sta
 state.data = dataForSymbol(state.symbol, state.timeframe);
 resetViewState(); $(".workspace").classList.toggle("panel-closed", state.panelClosed); $(".chart-panel").style.setProperty("--subchart-height", `${Math.round(state.subchartHeight)}px`); chart.classList.add("pan-ready");
 updateLayoutUI(); updateChartTypeUI(); renderWatchlist(); renderIndicatorStack(); renderScriptAlertCenter(); updateHeader(); redraw();
+scheduleAlertEvaluation();
 updateGlobalToolButtons();
 updateHistoryButtons();
 $$('[data-range]').forEach((button) => button.classList.toggle("active", button.dataset.range === state.activeRange));
