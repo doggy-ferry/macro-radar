@@ -1,4 +1,5 @@
 import { loadWorkspace } from "./src/storage/index.js";
+import { computeIndicator } from "./src/indicators/index.js";
 
 const DEBUG_MODE = new URLSearchParams(window.location.search).has("debug");
 if (DEBUG_MODE) {
@@ -38,7 +39,7 @@ const indicators = [
   { id: "MA50", name: "移动平均线", shortName: "MA", overlay: true, defaults: { visible: true, period: 50, color: "#6d8dff", width: 1.5 } },
   { id: "EMA12", name: "指数移动平均线", shortName: "EMA", overlay: true, defaults: { visible: true, period: 12, color: "#e971b8", width: 1.4 } },
   { id: "BB", name: "布林带", shortName: "BB", overlay: true, defaults: { visible: true, period: 20, multiplier: 2, color: "#8aa3ff", width: 1 } },
-  { id: "VWAP", name: "成交量加权均价", shortName: "VWAP", overlay: true, defaults: { visible: true, period: 34, color: "#37b9d8", width: 1.2 } },
+  { id: "VWAP", name: "成交量加权均价", shortName: "VWAP", overlay: true, defaults: { visible: true, anchor: "session", source: "hlc3", color: "#37b9d8", width: 1.2 } },
   { id: "RSI", name: "相对强弱指数", shortName: "RSI", overlay: false, defaults: { visible: true, period: 14, upper: 70, lower: 30, color: "#a88bff", width: 1.4 } },
   { id: "MACD", name: "指数平滑异同移动平均线", shortName: "MACD", overlay: false, defaults: { visible: true, fast: 12, slow: 26, signal: 9, color: "#1fc7a0", width: 1.1 } },
   { id: "VOL", name: "成交量", shortName: "Volume", overlay: true, defaults: { visible: true, maPeriod: 20, color: "#7d8797", width: 1 } },
@@ -502,7 +503,7 @@ function indicatorParams(id, slot = state.activeChartSlot) {
   if (definition?.custom) { try { const compiled = cachedCompileCustomScript(definition.source, dataForSymbol(activeChartSymbol(), activeChartTimeframe()), value), inputSummary = compiled.meta.inputs.filter((item) => item.type === "number").map((item) => item.value).join("/"); return `脚本${inputSummary ? ` ${inputSummary}` : ""} · ${compiled.plots.length} plots${compiled.signals.length ? ` · ${compiled.signals.length} signals` : ""}${compiled.alerts.length ? ` · ${compiled.alerts.length} alerts` : ""}`; } catch { return "脚本错误"; } }
   if (["MA20", "MA50", "EMA12"].includes(id)) return `${value.period} close`;
   if (id === "BB") return `${value.period} ${value.multiplier}`;
-  if (id === "VWAP") return `${value.period}`;
+  if (id === "VWAP") return `${value.anchor === "cumulative" ? "累计" : "会话"} ${String(value.source || "hlc3").toUpperCase()}`;
   if (id === "RSI") return `${value.period} ${value.upper} ${value.lower}`;
   if (id === "MACD") return `${value.fast} ${value.slow} ${value.signal}`;
   if (id === "VOL") return `${value.maPeriod}`;
@@ -512,18 +513,57 @@ function indicatorSeries(id, data, slot = state.activeChartSlot) {
   const s = indicatorSetting(id, slot);
   const definition = indicators.find((item) => item.id === id);
   if (definition?.custom) { try { return cachedCompileCustomScript(definition.source, data, s).plots[0].values; } catch { return data.map(() => null); } }
-  if (["MA20", "MA50"].includes(id)) return movingAverage(data, s.period);
-  if (id === "EMA12") return ema(data, s.period);
-  if (id === "BB" || id === "VWAP") return movingAverage(data, s.period);
-  if (id === "RSI") return rsi(data, s.period);
-  if (id === "MACD") { const fast = ema(data, s.fast), slow = ema(data, s.slow); return fast.map((value, index) => value - slow[index]); }
-  if (id === "VOL") return data.map((bar) => bar.volume);
-  return data.map((bar) => bar.close);
+  try { return builtInIndicatorResult(id, data, slot).plots.find((plot) => plot.key !== "direction")?.values || data.map(() => null); }
+  catch { return data.map(() => null); }
+}
+const indicatorBarCache = new WeakMap(), builtInIndicatorCache = new WeakMap();
+function numericIndicatorBars(data) {
+  if (!indicatorBarCache.has(data)) indicatorBarCache.set(data, data.map((bar) => ({ ...bar, time: bar.time instanceof Date ? bar.time.getTime() : Number(bar.time) })));
+  return indicatorBarCache.get(data);
+}
+function builtInIndicatorRequest(id, slot) {
+  const setting = indicatorSetting(id, slot);
+  if (["MA20", "MA50"].includes(id)) return { type: "SMA", params: { length: setting.period, source: "close" } };
+  if (id === "EMA12") return { type: "EMA", params: { length: setting.period, source: "close" } };
+  if (id === "BB") return { type: "BB", params: { length: setting.period, multiplier: setting.multiplier, source: "close" } };
+  if (id === "RSI") return { type: "RSI", params: { length: setting.period, source: "close" } };
+  if (id === "MACD") return { type: "MACD", params: { fast: setting.fast, slow: setting.slow, signal: setting.signal, source: "close" } };
+  if (id === "VOL") return { type: "VOL", params: { maLength: setting.maPeriod } };
+  if (id === "VWAP") {
+    const symbol = slot === 0 ? state.symbol : state.secondarySymbols[slot - 1], timeframe = slot === 0 ? state.timeframe : (state.chartsLinked ? state.timeframe : state.secondaryTimeframes[slot - 1]);
+    const timezone = marketMetaCache.get(marketCacheKey(symbol, timeframe))?.timezone || "UTC";
+    return { type: "VWAP", params: { anchor: setting.anchor === "cumulative" ? "cumulative" : "session", source: ["open", "high", "low", "close", "hl2", "hlc3", "ohlc4"].includes(setting.source) ? setting.source : "hlc3", timeZone: timezone, sessionStartMinute: 0 } };
+  }
+  return null;
+}
+function builtInIndicatorResult(id, data, slot = state.activeChartSlot) {
+  const request = builtInIndicatorRequest(id, slot); if (!request) return { plots: [] };
+  let cache = builtInIndicatorCache.get(data); if (!cache) { cache = new Map(); builtInIndicatorCache.set(data, cache); }
+  const key = `${slot}|${id}|${JSON.stringify(request.params)}`;
+  if (!cache.has(key)) cache.set(key, computeIndicator(request.type, request.params, numericIndicatorBars(data)));
+  return cache.get(key);
+}
+function builtInPlotStyle(id, key, setting) {
+  if (id === "BB") return { color: setting.color, width: setting.width, dash: key === "basis" ? [] : [3, 3] };
+  if (id === "MACD") {
+    if (key === "histogram") return { color: "#7d8797", width: setting.width, style: "histogram" };
+    return { color: key === "signal" ? "#f0b95a" : setting.color, width: setting.width, dash: key === "signal" ? [3, 2] : [] };
+  }
+  if (id === "VOL") return { color: key === "ma" ? "#f0b95a" : setting.color, width: setting.width };
+  return { color: setting.color, width: setting.width, dash: id === "VWAP" ? [3, 2] : [] };
+}
+function builtInIndicatorPlots(id, data, slot) {
+  const setting = indicatorSetting(id, slot);
+  return builtInIndicatorResult(id, data, slot).plots.filter((plot) => plot.key !== "direction").map((plot) => ({ label: `${indicators.find((item) => item.id === id)?.shortName || id} ${plot.key}`, values: plot.values, ...builtInPlotStyle(id, plot.key, setting) }));
+}
+function emptyIndicatorSeries(data) {
+  return data.map(() => null);
 }
 function indicatorPlots(id, data, slot = state.activeChartSlot) {
   const definition = indicators.find((item) => item.id === id), setting = indicatorSetting(id, slot);
   if (definition?.custom) { try { return cachedCompileCustomScript(definition.source, data, setting).plots; } catch { return []; } }
-  return [{ label: definition?.shortName || id, values: indicatorSeries(id, data, slot), color: setting.color, width: setting.width, dash: id === "VWAP" || id === "MACD" ? [3, 2] : [] }];
+  try { return builtInIndicatorPlots(id, data, slot); }
+  catch { return [{ label: definition?.shortName || id, values: emptyIndicatorSeries(data), color: setting.color, width: setting.width }]; }
 }
 function drawCustomSignalMarkers(ctx, data, start, end, xFor, yFor, slot, plotTop, plotBottom) {
   const store = indicatorStateForSlot(slot); ctx.save();
@@ -841,9 +881,7 @@ function drawChart() {
     indicatorPlots(id, state.data, 0).forEach((plot) => drawPlotSeries(chartCtx, { ...plot, values: sliceIndicatorValues(plot.values, state.viewStart, state.viewEnd, state.data.length) }, xFor, yFor, { plotBottom: pad.top + plotHeight }));
   });
   if (indicatorVisible("BB", 0) && indicatorPane("BB", 0) === "main") {
-    const s = indicatorSetting("BB", 0), period = s.period, average = movingAverage(state.data, period), upper = [], lower = [];
-    average.forEach((value, i) => { if (value == null) { upper.push(null); lower.push(null); return; } const slice = state.data.slice(i - period + 1, i + 1).map((d) => d.close); const sd = Math.sqrt(slice.reduce((sum, v) => sum + (v - value) ** 2, 0) / period); upper.push(value + sd * s.multiplier); lower.push(value - sd * s.multiplier); });
-    drawLineSeries(chartCtx, sliceIndicatorValues(upper, state.viewStart, state.viewEnd, state.data.length), xFor, yFor, s.color, s.width, [3, 3]); drawLineSeries(chartCtx, sliceIndicatorValues(lower, state.viewStart, state.viewEnd, state.data.length), xFor, yFor, s.color, s.width, [3, 3]);
+    indicatorPlots("BB", state.data, 0).forEach((plot) => drawPlotSeries(chartCtx, { ...plot, values: sliceIndicatorValues(plot.values, state.viewStart, state.viewEnd, state.data.length) }, xFor, yFor, { plotBottom: pad.top + plotHeight }));
   }
 
   ["RSI", "MACD"].filter((id) => indicatorVisible(id, 0) && indicatorPane(id, 0) === "main").forEach((id, index) => {
@@ -931,7 +969,7 @@ function drawMiniChart(entry) {
   if (["line", "area"].includes(chartType)) { ctx.beginPath(); visible.forEach((bar, i) => i ? ctx.lineTo(xFor(i), yFor(bar.close)) : ctx.moveTo(xFor(i), yFor(bar.close))); if (chartType === "area") { ctx.lineTo(xFor(visible.length - 1), pad.top + plotHeight); ctx.lineTo(xFor(0), pad.top + plotHeight); ctx.closePath(); const gradient = ctx.createLinearGradient(0, pad.top, 0, pad.top + plotHeight); gradient.addColorStop(0, "rgba(109,141,255,.24)"); gradient.addColorStop(1, "rgba(109,141,255,.01)"); ctx.fillStyle = gradient; ctx.fill(); ctx.beginPath(); visible.forEach((bar, i) => i ? ctx.lineTo(xFor(i), yFor(bar.close)) : ctx.moveTo(xFor(i), yFor(bar.close))); } ctx.strokeStyle = themeColor("--accent-strong"); ctx.lineWidth = 1.6; ctx.stroke(); }
   if (indicatorVisible("VOL", entry.slot) && indicatorPane("VOL", entry.slot) === "main") { const maxVolume = Math.max(...visible.map((bar) => bar.volume)); visible.forEach((bar, i) => { const barHeight = bar.volume / maxVolume * Math.min(48, plotHeight * .22); ctx.fillStyle = bar.close >= bar.open ? "rgba(31,199,160,.25)" : "rgba(239,91,114,.25)"; ctx.fillRect(xFor(i) - candleWidth / 2, pad.top + plotHeight - barHeight, candleWidth, barHeight); }); }
   activeIds.filter((id) => indicatorVisible(id, entry.slot) && indicatorPane(id, entry.slot) === "main" && !["VOL", "BB", "RSI", "MACD"].includes(id)).forEach((id) => indicatorPlots(id, data, entry.slot).forEach((plot) => drawPlotSeries(ctx, { ...plot, values: sliceIndicatorValues(plot.values, start, end, data.length) }, xFor, yFor, { plotBottom: pad.top + plotHeight })));
-  if (indicatorVisible("BB", entry.slot) && indicatorPane("BB", entry.slot) === "main") { const setting = indicatorSetting("BB", entry.slot), average = movingAverage(data, setting.period), upper = [], lower = []; average.forEach((value, i) => { if (value == null) { upper.push(null); lower.push(null); return; } const slice = data.slice(i - setting.period + 1, i + 1).map((bar) => bar.close), deviation = Math.sqrt(slice.reduce((sum, valueAt) => sum + (valueAt - value) ** 2, 0) / setting.period); upper.push(value + deviation * setting.multiplier); lower.push(value - deviation * setting.multiplier); }); drawLineSeries(ctx, sliceIndicatorValues(upper, start, end, data.length), xFor, yFor, setting.color, setting.width, [3, 3]); drawLineSeries(ctx, sliceIndicatorValues(lower, start, end, data.length), xFor, yFor, setting.color, setting.width, [3, 3]); }
+  if (indicatorVisible("BB", entry.slot) && indicatorPane("BB", entry.slot) === "main") indicatorPlots("BB", data, entry.slot).forEach((plot) => drawPlotSeries(ctx, { ...plot, values: sliceIndicatorValues(plot.values, start, end, data.length) }, xFor, yFor, { plotBottom: pad.top + plotHeight }));
   subPaneLayout(entry.slot, subAreaHeight, pad.top + plotHeight).forEach((pane) => { const laneTop = pane.top, laneHeight = pane.height; ctx.strokeStyle = themeColor("--line-soft"); ctx.beginPath(); ctx.moveTo(0, laneTop + .5); ctx.lineTo(width, laneTop + .5); ctx.stroke(); pane.ids.forEach((id, itemIndex) => { const setting = indicatorSetting(id, entry.slot), plots = indicatorPlots(id, data, entry.slot).map((plot) => ({ ...plot, values: sliceIndicatorValues(plot.values, start, end, data.length) })), finite = plots.flatMap((plot) => plot.values.filter(Number.isFinite)); if (!finite.length) return; let minValue = Math.min(...finite), maxValue = Math.max(...finite); if (id === "RSI") { minValue = 0; maxValue = 100; } if (id === "MACD") { const symmetric = Math.max(Math.abs(minValue), Math.abs(maxValue)) || 1; minValue = -symmetric; maxValue = symmetric; } const range = maxValue - minValue || 1, laneY = (value) => laneTop + 10 + (maxValue - value) / range * Math.max(12, laneHeight - 16), primaryValues = plots[0]?.values || [], laneBottom = laneTop + laneHeight - 6; if (id === "VOL" || id === "MACD") primaryValues.forEach((value, i) => { if (!Number.isFinite(value)) return; const base = laneY(id === "MACD" ? 0 : minValue), valueY = laneY(value); ctx.fillStyle = value >= (id === "MACD" ? 0 : minValue) ? "rgba(31,199,160,.3)" : "rgba(239,91,114,.3)"; ctx.fillRect(xFor(i) - Math.max(1, candleWidth * .35), Math.min(base, valueY), Math.max(1, candleWidth * .7), Math.max(1, Math.abs(valueY - base))); }); plots.forEach((plot) => drawPlotSeries(ctx, plot, xFor, laneY, { plotBottom: laneBottom, baselineY: minValue <= 0 && maxValue >= 0 ? laneY(0) : laneBottom })); ctx.fillStyle = plots[0]?.color || setting.color; ctx.font = "8px ui-monospace, monospace"; ctx.textAlign = "left"; ctx.fillText(`${indicators.find((item) => item.id === id)?.shortName || id} ${Number(finite.at(-1)).toFixed(1)}`, pad.left + 3 + itemIndex * 72, laneTop + 9); }); });
   drawCustomSignalMarkers(ctx, data, start, end, xFor, yFor, entry.slot, pad.top, pad.top + plotHeight);
   const drawingMetrics = { pad, slot, xFor, yFor, plotWidth, plotHeight, yMin, yMax, autoMin, autoMax, autoRange, width, height, data, fullData: data, timeframe, viewWidth, visibleStart: start, visibleEnd: end };
@@ -1160,7 +1198,8 @@ function settingsFieldsFor(id, settings, slot = state.activeChartSlot) {
   let fields = `<label class="setting-field"><span>显示窗格</span><select name="pane"><option value="main" ${indicatorPane(id, slot) === "main" ? "selected" : ""}>主图</option><option value="sub" ${indicatorPane(id, slot) === "sub" ? "selected" : ""}>副图</option></select></label>`;
   const definition = indicators.find((item) => item.id === id);
   if (definition?.custom) { try { const symbol = slot === 0 ? state.symbol : state.secondarySymbols[slot - 1], timeframe = slot === 0 ? state.timeframe : (state.chartsLinked ? state.timeframe : state.secondaryTimeframes[slot - 1]), compiled = cachedCompileCustomScript(definition.source, dataForSymbol(symbol, timeframe), settings); compiled.meta.inputs.forEach((input) => { if (input.type === "bool") fields += `<label class="setting-field boolean-field"><span>${escapeHtml(input.label)}</span><input type="checkbox" name="input_${input.key}" data-script-bool ${input.value ? "checked" : ""}></label>`; else if (input.type === "color") fields += `<label class="setting-field"><span>${escapeHtml(input.label)}</span><input type="color" name="input_${input.key}" value="${input.value}"></label>`; else fields += numberField(escapeHtml(input.label), `input_${input.key}`, input.value, input.min, input.max, input.step); }); } catch {} return fields + `<div class="setting-note">输入参数可在这里调整；绘图样式、条件、信号和告警由脚本控制。点击指标行的 &lt;/&gt; 可继续编辑源码。</div>`; }
-  if (["MA20", "MA50", "EMA12", "VWAP"].includes(id)) fields += numberField("周期长度", "period", settings.period, 1, 500);
+  if (["MA20", "MA50", "EMA12"].includes(id)) fields += numberField("周期长度", "period", settings.period, 1, 500);
+  if (id === "VWAP") fields += `<label class="setting-field"><span>锚定方式</span><select name="anchor"><option value="session" ${settings.anchor !== "cumulative" ? "selected" : ""}>交易会话</option><option value="cumulative" ${settings.anchor === "cumulative" ? "selected" : ""}>全部历史累计</option></select></label><label class="setting-field"><span>价格源</span><select name="source"><option value="hlc3" ${settings.source === "hlc3" || !settings.source ? "selected" : ""}>HLC3</option><option value="close" ${settings.source === "close" ? "selected" : ""}>收盘价</option><option value="ohlc4" ${settings.source === "ohlc4" ? "selected" : ""}>OHLC4</option><option value="hl2" ${settings.source === "hl2" ? "selected" : ""}>HL2</option></select></label><div class="setting-note">会话 VWAP 按行情源提供的交易所时区自动重置，不再使用伪装成 VWAP 的滚动均线。</div>`;
   if (id === "BB") fields += numberField("周期长度", "period", settings.period, 2, 500) + numberField("标准差倍数", "multiplier", settings.multiplier, .1, 10, .1);
   if (id === "RSI") fields += numberField("RSI 周期", "period", settings.period, 2, 100) + numberField("超买线", "upper", settings.upper, 1, 99) + numberField("超卖线", "lower", settings.lower, 1, 99);
   if (id === "MACD") fields += numberField("快速周期", "fast", settings.fast, 1, 200) + numberField("慢速周期", "slow", settings.slow, 2, 500) + numberField("信号周期", "signal", settings.signal, 1, 200);
@@ -1467,7 +1506,7 @@ $("#symbolInput").addEventListener("input", (event) => renderSymbolResults(event
 $("#settingsForm").addEventListener("submit", (event) => {
   event.preventDefault(); const id = state.settingsTarget, slot = state.settingsTargetSlot; if (!id) return; const store = indicatorStateForSlot(slot);
   const next = { ...store.settings[id] };
-  for (const [key, value] of new FormData(event.currentTarget).entries()) { const field = event.currentTarget.elements.namedItem(key); if (field?.matches?.("[data-script-bool]")) continue; next[key] = ["color", "pane"].includes(key) || field?.type === "color" ? value : Number(value); }
+  for (const [key, value] of new FormData(event.currentTarget).entries()) { const field = event.currentTarget.elements.namedItem(key); if (field?.matches?.("[data-script-bool]")) continue; next[key] = ["color", "pane", "anchor", "source"].includes(key) || field?.type === "color" ? value : Number(value); }
   event.currentTarget.querySelectorAll("[data-script-bool]").forEach((input) => { next[input.name] = input.checked; });
   if (id === "RSI" && next.lower >= next.upper) { toast("超卖线必须低于超买线"); return; }
   if (id === "MACD" && next.fast >= next.slow) { toast("快速周期必须小于慢速周期"); return; }
