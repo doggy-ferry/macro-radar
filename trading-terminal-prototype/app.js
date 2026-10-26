@@ -1,0 +1,1537 @@
+const symbols = [
+  { code: "NVDA", name: "NVIDIA Corporation", exchange: "NASDAQ", price: 187.62, change: 1.85, type: "股票" },
+  { code: "QQQ", name: "Invesco QQQ Trust", exchange: "NASDAQ", price: 621.48, change: .74, type: "ETF" },
+  { code: "SPY", name: "SPDR S&P 500 ETF", exchange: "NYSE ARCA", price: 683.21, change: .31, type: "ETF" },
+  { code: "TSLA", name: "Tesla, Inc.", exchange: "NASDAQ", price: 439.74, change: -1.42, type: "股票" },
+  { code: "AAPL", name: "Apple Inc.", exchange: "NASDAQ", price: 262.13, change: .56, type: "股票" },
+  { code: "MSFT", name: "Microsoft Corporation", exchange: "NASDAQ", price: 520, change: 0, type: "股票" },
+  { code: "AMZN", name: "Amazon.com, Inc.", exchange: "NASDAQ", price: 220, change: 0, type: "股票" },
+  { code: "META", name: "Meta Platforms, Inc.", exchange: "NASDAQ", price: 620, change: 0, type: "股票" },
+  { code: "BTCUSD", providerCode: "BTC-USD", name: "Bitcoin / U.S. Dollar", exchange: "CRYPTO", price: 107842.6, change: 2.18, type: "加密货币", aliases: "比特币" },
+  { code: "USDJPY", providerCode: "JPY=X", name: "U.S. Dollar / Japanese Yen", exchange: "FX", price: 150.32, change: .12, type: "外汇", aliases: "美元 日元" },
+  { code: "CL=F", name: "WTI Crude Oil Futures", exchange: "NYMEX", price: 90, change: 0, type: "商品期货", aliases: "原油 石油 美油 WTI crude oil" },
+  { code: "BZ=F", name: "Brent Crude Oil Futures", exchange: "NYMEX", price: 94, change: 0, type: "商品期货", aliases: "布伦特原油 Brent oil" },
+  { code: "GC=F", name: "Gold Futures", exchange: "COMEX", price: 4100, change: 0, type: "商品期货", aliases: "黄金 金 Gold" },
+  { code: "SI=F", name: "Silver Futures", exchange: "COMEX", price: 50, change: 0, type: "商品期货", aliases: "白银 Silver" },
+  { code: "NG=F", name: "Natural Gas Futures", exchange: "NYMEX", price: 3, change: 0, type: "商品期货", aliases: "天然气 Natural Gas" },
+  { code: "HG=F", name: "Copper Futures", exchange: "COMEX", price: 6, change: 0, type: "商品期货", aliases: "铜 Copper" },
+  { code: "ZC=F", name: "Corn Futures", exchange: "CBOT", price: 470, change: 0, type: "商品期货", aliases: "玉米 Corn" },
+  { code: "ZW=F", name: "Wheat Futures", exchange: "CBOT", price: 560, change: 0, type: "商品期货", aliases: "小麦 Wheat" },
+];
+const WATCHLIST_CODES = ["NVDA", "QQQ", "SPY", "TSLA", "AAPL", "CL=F", "BZ=F", "GC=F", "SI=F", "NG=F"];
+const REALTIME_MARGIN_BARS = 8;
+const MAX_FUTURE_BARS = 200;
+const LIVE_REFRESH_MS = 12000;
+const WATCHLIST_REFRESH_MS = 30000;
+const timeframeStepMs = (timeframe = state?.timeframe) => ({ "1m": 60000, "5m": 300000, "15m": 900000, "1h": 3600000, "1D": 86400000, "1W": 604800000 })[timeframe] || 86400000;
+
+const indicators = [
+  { id: "MA20", name: "移动平均线", shortName: "MA", overlay: true, defaults: { visible: true, period: 20, color: "#f0b95a", width: 1.4 } },
+  { id: "MA50", name: "移动平均线", shortName: "MA", overlay: true, defaults: { visible: true, period: 50, color: "#6d8dff", width: 1.5 } },
+  { id: "EMA12", name: "指数移动平均线", shortName: "EMA", overlay: true, defaults: { visible: true, period: 12, color: "#e971b8", width: 1.4 } },
+  { id: "BB", name: "布林带", shortName: "BB", overlay: true, defaults: { visible: true, period: 20, multiplier: 2, color: "#8aa3ff", width: 1 } },
+  { id: "VWAP", name: "成交量加权均价", shortName: "VWAP", overlay: true, defaults: { visible: true, period: 34, color: "#37b9d8", width: 1.2 } },
+  { id: "RSI", name: "相对强弱指数", shortName: "RSI", overlay: false, defaults: { visible: true, period: 14, upper: 70, lower: 30, color: "#a88bff", width: 1.4 } },
+  { id: "MACD", name: "指数平滑异同移动平均线", shortName: "MACD", overlay: false, defaults: { visible: true, fast: 12, slow: 26, signal: 9, color: "#1fc7a0", width: 1.1 } },
+  { id: "VOL", name: "成交量", shortName: "Volume", overlay: true, defaults: { visible: true, maPeriod: 20, color: "#7d8797", width: 1 } },
+];
+
+const drawingFamilies = {
+  trend: {
+    title: "趋势工具",
+    sections: [
+      { title: "线条", tools: [
+        { id: "trend", name: "趋势线", glyph: "╱", shortcut: "Alt+T" },
+        { id: "ray", name: "射线", glyph: "↗" },
+        { id: "info-line", name: "信息线", glyph: "↗" },
+        { id: "extended", name: "延长线", glyph: "⟋" },
+        { id: "angle", name: "趋势角度", glyph: "∠" },
+        { id: "horizontal", name: "水平线", glyph: "―", shortcut: "Alt+H" },
+        { id: "horizontal-ray", name: "水平射线", glyph: "→", shortcut: "Alt+J" },
+        { id: "vertical", name: "垂直线", glyph: "│", shortcut: "Alt+V" },
+        { id: "crossline", name: "十字线", glyph: "＋", shortcut: "Alt+C" },
+      ] },
+      { title: "通道", tools: [
+        { id: "parallel", name: "平行通道", glyph: "∥" },
+        { id: "regression", name: "回归趋势", glyph: "≋" },
+        { id: "flat-channel", name: "平顶 / 平底", glyph: "⊏" },
+        { id: "disjoint", name: "不相交通道", glyph: "⋰" },
+      ] },
+      { title: "分叉线", tools: [
+        { id: "pitchfork", name: "分叉线", glyph: "⑂" },
+        { id: "schiff", name: "希夫分叉线", glyph: "⑂" },
+        { id: "modified-schiff", name: "调整希夫分叉线", glyph: "⑂" },
+        { id: "inside-pitchfork", name: "内部分叉线", glyph: "⑂" },
+      ] },
+    ],
+  },
+  fib: { title: "江恩和斐波那契", sections: [{ title: "斐波那契", tools: [
+    { id: "fib", name: "斐波那契回撤", glyph: "≡" }, { id: "fib-extension", name: "趋势扩展", glyph: "≣" },
+    { id: "fib-channel", name: "斐波那契通道", glyph: "∥" }, { id: "fib-time", name: "斐波那契时间", glyph: "⋮" },
+  ] }, { title: "江恩", tools: [{ id: "gann-box", name: "江恩箱", glyph: "▦" }, { id: "gann-fan", name: "江恩扇", glyph: "≋" }] }] },
+  pattern: { title: "形态", sections: [{ title: "图表形态", tools: [
+    { id: "pattern", name: "XABCD 形态", glyph: "◇" }, { id: "cypher", name: "赛福形态", glyph: "⌁" },
+    { id: "head-shoulders", name: "头肩形态", glyph: "♒" }, { id: "triangle", name: "三角形态", glyph: "△" },
+  ] }, { title: "艾略特波浪", tools: [{ id: "elliott-impulse", name: "艾略特脉冲波", glyph: "〽" }, { id: "elliott-correction", name: "艾略特修正浪", glyph: "⌁" }] }] },
+  forecast: { title: "预测和测量", sections: [{ title: "预测", tools: [
+    { id: "measure", name: "多头仓位", glyph: "↔" }, { id: "short-position", name: "空头仓位", glyph: "↔" },
+    { id: "price-range", name: "价格范围", glyph: "↕" }, { id: "date-range", name: "日期范围", glyph: "↔" },
+  ] }, { title: "基于成交量", tools: [{ id: "anchored-vwap", name: "锚定 VWAP", glyph: "⌗" }, { id: "volume-profile", name: "固定范围成交量分布", glyph: "▤" }] }] },
+  shape: { title: "画笔和图形", sections: [{ title: "笔刷", tools: [{ id: "brush", name: "画笔", glyph: "⌁" }, { id: "highlighter", name: "荧光笔", glyph: "▰" }] }, { title: "形状", tools: [
+    { id: "rectangle", name: "矩形", glyph: "□" }, { id: "circle", name: "圆", glyph: "○" }, { id: "polyline", name: "折线", glyph: "⌁" }, { id: "curve", name: "曲线", glyph: "⌒" },
+  ] }] },
+  annotation: { title: "文字和注释", sections: [{ title: "文字和笔记", tools: [
+    { id: "note", name: "文字", glyph: "T" }, { id: "price-note", name: "价格笔记", glyph: "▣" },
+    { id: "callout", name: "标注", glyph: "▱" }, { id: "comment", name: "评论", glyph: "◯" }, { id: "flag", name: "旗标", glyph: "⚑" },
+  ] }] },
+};
+const multiPointRequirements = { pattern: 5, cypher: 5, "head-shoulders": 5, triangle: 3, "elliott-impulse": 6, "elliott-correction": 4, polyline: 4 };
+
+function loadJson(key, fallback) {
+  try { return JSON.parse(localStorage.getItem(key) || JSON.stringify(fallback)); }
+  catch { return fallback; }
+}
+
+const customIndicatorScripts = loadJson("northstar.customIndicatorScripts", []).filter((item) => item?.id && item?.source);
+customIndicatorScripts.forEach((item) => indicators.push({
+  id: item.id,
+  name: item.title || "自定义指标",
+  shortName: item.title || "自定义",
+  overlay: item.overlay !== false,
+  custom: true,
+  source: item.source,
+  defaults: { visible: true, pane: item.overlay === false ? "sub" : "main", color: item.color || "#6d8dff", width: 1.5 },
+}));
+
+const savedSettings = loadJson("northstar.indicatorSettings", {});
+const initialSettings = Object.fromEntries(indicators.map((item) => [item.id, { ...item.defaults, ...(savedSettings[item.id] || {}) }]));
+const savedSecondarySettings = loadJson("northstar.secondaryIndicatorSettings", [{}, {}, {}]);
+const initialSecondarySettings = [0, 1, 2].map((slot) => Object.fromEntries(indicators.map((item) => [item.id, { ...item.defaults, ...(savedSecondarySettings[slot]?.[item.id] || {}) }])));
+
+const state = {
+  symbol: localStorage.getItem("northstar.symbol") || "NVDA",
+  timeframe: localStorage.getItem("northstar.timeframe") || "1D",
+  activeIndicators: loadJson("northstar.indicators", ["MA20", "MA50", "VOL", "RSI"]),
+  indicatorSettings: initialSettings,
+  secondaryIndicators: loadJson("northstar.secondaryIndicators", [[], [], []]),
+  secondaryIndicatorSettings: initialSecondarySettings,
+  indicatorPointerDrag: null,
+  settingsTarget: null,
+  settingsTargetSlot: 0,
+  scriptTargetId: null,
+  scriptAlertLog: loadJson("northstar.scriptAlertLog", []),
+  scriptAlertSeen: new Set(),
+  theme: localStorage.getItem("northstar.theme") || "dark",
+  chartType: localStorage.getItem("northstar.chartType") || "candles",
+  secondaryChartTypes: loadJson("northstar.secondaryChartTypes", ["candles", "candles", "candles"]),
+  tool: "cursor",
+  drawings: loadJson("northstar.drawings", []),
+  secondaryDrawings: loadJson("northstar.secondaryDrawings", [[], [], []]),
+  selectedDrawingId: null,
+  drawingInteraction: null,
+  drawingHistories: Array.from({ length: 4 }, () => ({ undo: [], redo: [] })),
+  nextDrawingId: Number(localStorage.getItem("northstar.nextDrawingId")) || 1,
+  drawingFamily: null,
+  drawingFavorites: loadJson("northstar.drawingFavorites", ["trend", "horizontal"]),
+  magnet: localStorage.getItem("northstar.magnet") === "true",
+  keepDrawing: localStorage.getItem("northstar.keepDrawing") === "true",
+  drawingsLocked: false,
+  drawingsHidden: false,
+  pendingPoint: null,
+  pendingPoints: [],
+  data: [],
+  dataSource: "模拟数据",
+  dataError: null,
+  sessionMode: localStorage.getItem("northstar.sessionMode") === "extended" ? "extended" : "regular",
+  corporateEvents: { dividend: true, split: true, ...loadJson("northstar.corporateEvents", {}) },
+  activeRange: localStorage.getItem("northstar.activeRange") || "6mo",
+  lastMarketUpdate: 0,
+  watchlistUpdatedAt: 0,
+  watchlistError: null,
+  hoverIndex: null,
+  hoverPoint: null,
+  viewStart: 30,
+  viewEnd: 150,
+  isPanning: false,
+  panOrigin: null,
+  axisInteraction: null,
+  priceScale: 1,
+  priceOffset: 0,
+  secondaryPriceScales: loadJson("northstar.secondaryPriceScales", [1, 1, 1]),
+  secondaryPriceOffsets: loadJson("northstar.secondaryPriceOffsets", [0, 0, 0]),
+  subchartHeight: Math.max(72, Math.min(360, Number(localStorage.getItem("northstar.subchartHeight")) || 128)),
+  subchartResize: null,
+  subPaneWeights: loadJson("northstar.subPaneWeights", [{}, {}, {}, {}]),
+  subPaneResize: null,
+  panelClosed: localStorage.getItem("northstar.panelClosed") === "true",
+  chartLayout: localStorage.getItem("northstar.chartLayout") || "single",
+  chartsLinked: localStorage.getItem("northstar.chartsLinked") !== "false",
+  secondarySymbols: loadJson("northstar.secondarySymbols", ["QQQ", "SPY", "TSLA"]),
+  secondaryTimeframes: loadJson("northstar.secondaryTimeframes", ["1D", "1D", "1D"]),
+  secondaryViews: loadJson("northstar.secondaryViews", [{ start: 608, end: 728 }, { start: 608, end: 728 }, { start: 608, end: 728 }]),
+  activeChartSlot: Number(localStorage.getItem("northstar.activeChartSlot")) || 0,
+  linkedHoverIndex: null,
+};
+
+const $ = (selector) => document.querySelector(selector);
+const $$ = (selector) => [...document.querySelectorAll(selector)];
+const escapeHtml = (value) => String(value).replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
+state.scriptAlertLog = Array.isArray(state.scriptAlertLog) ? state.scriptAlertLog.slice(0, 50) : [];
+state.scriptAlertSeen = new Set(state.scriptAlertLog.map((item) => item?.key).filter(Boolean));
+const chart = $("#chartCanvas");
+const subchart = $("#subchartCanvas");
+const chartCtx = chart.getContext("2d");
+const subCtx = subchart.getContext("2d");
+const miniCharts = [1, 2, 3].map((slot) => { const canvas = $(`#miniChart${slot}`); return { slot, canvas, context: canvas.getContext("2d") }; });
+let resizeTimer;
+let liveRefreshTimer;
+let liveRefreshInFlight = false;
+let watchlistRefreshTimer;
+let watchlistRefreshInFlight = false;
+let symbolSearchSequence = 0;
+const marketDataCache = new Map();
+const marketDataRequests = new Map();
+const marketMetaCache = new Map();
+const watchlistFlashes = new Map();
+
+function seededRandom(seed) {
+  let value = seed % 2147483647;
+  if (value <= 0) value += 2147483646;
+  return () => (value = value * 16807 % 2147483647) / 2147483647;
+}
+
+function generateData(symbol, timeframe) {
+  const item = symbols.find((entry) => entry.code === symbol) || symbols[0];
+  const seed = [...`${symbol}${timeframe}`].reduce((sum, char) => sum + char.charCodeAt(0), 0);
+  const random = seededRandom(seed);
+  // 保留足够长的本地历史，让用户向右拖动时能持续查看更早的K线。
+  const count = 720;
+  const result = [];
+  let close = item.price * (0.72 + random() * .08);
+  const volatility = symbol === "BTCUSD" ? .025 : symbol.includes("USD") ? .006 : .018;
+  const trend = (item.price - close) / count;
+  const stepMs = timeframeStepMs(timeframe);
+  for (let i = 0; i < count; i++) {
+    const open = close;
+    const movement = trend + (random() - .47) * close * volatility;
+    close = Math.max(.01, open + movement);
+    const spread = close * volatility * (.35 + random() * .8);
+    const high = Math.max(open, close) + spread * random();
+    const low = Math.min(open, close) - spread * random();
+    const volume = Math.round((.35 + random() * 1.5) * 1_000_000);
+    result.push({ open, high, low, close, volume, time: new Date(Date.now() - (count - i) * stepMs) });
+  }
+  const factor = item.price / result.at(-1).close;
+  result.forEach((bar) => { bar.open *= factor; bar.high *= factor; bar.low *= factor; bar.close *= factor; });
+  return result;
+}
+
+function symbolDefinition(code) { return symbols.find((item) => item.code === code) || { code, name: code, exchange: "US", price: 100, change: 0, type: "股票" }; }
+function providerSymbol(code) { const item = symbolDefinition(code); return item.providerCode || item.code; }
+function sessionForTimeframe(timeframe) { return ["1m", "5m", "15m", "1h"].includes(timeframe) ? state.sessionMode : "regular"; }
+function marketCacheKey(code, timeframe) { return `${providerSymbol(code)}|${timeframe}|${sessionForTimeframe(timeframe)}`; }
+function dataForSymbol(code, timeframe) { return marketDataCache.get(marketCacheKey(code, timeframe)) || generateData(code, timeframe); }
+function upsertSymbol(definition) {
+  const existing = symbols.find((item) => item.code === definition.code); if (existing) { Object.assign(existing, definition); return existing; }
+  const item = { price: 100, change: 0, type: "股票", ...definition }; symbols.push(item); return item;
+}
+function updateSymbolQuote(code, meta, data) {
+  const item = upsertSymbol({ code, name: symbolDefinition(code).name || code, exchange: meta.exchange || symbolDefinition(code).exchange }); const last = data.at(-1)?.close, previous = meta.regularMarketPreviousClose || item.previousClose;
+  if (Number.isFinite(meta.regularMarketPreviousClose)) item.previousClose = meta.regularMarketPreviousClose;
+  if (Number.isFinite(last)) item.price = last; if (Number.isFinite(last) && Number.isFinite(previous) && previous !== 0) item.change = (last - previous) / previous * 100;
+}
+async function fetchMarketData(code, timeframe, options = {}) {
+  const key = marketCacheKey(code, timeframe), requestKey = `${key}|${options.refresh ? "refresh" : "history"}`; if (marketDataRequests.has(requestKey)) return marketDataRequests.get(requestKey);
+  const session = sessionForTimeframe(timeframe);
+  const request = fetch(`/api/chart?symbol=${encodeURIComponent(providerSymbol(code))}&timeframe=${encodeURIComponent(timeframe)}&session=${session}${options.refresh ? "&refresh=1" : ""}`, { cache: "no-store" }).then(async (response) => { const payload = await response.json(); if (!response.ok || payload.error) throw new Error(payload.error || `HTTP ${response.status}`); const incoming = (payload.bars || []).map((bar) => ({ ...bar, time: new Date(bar.time) })).filter((bar) => Number.isFinite(bar.open) && Number.isFinite(bar.high) && Number.isFinite(bar.low) && Number.isFinite(bar.close)); if (incoming.length < 2) throw new Error("返回的 K 线数量不足"); const existing = options.refresh ? marketDataCache.get(key) || [] : [], merged = new Map(existing.map((bar) => [bar.time.getTime(), bar])); incoming.forEach((bar) => merged.set(bar.time.getTime(), bar)); const data = [...merged.values()].sort((a, b) => a.time - b.time); const priorMeta = marketMetaCache.get(key), eventMap = new Map([...(priorMeta?.events || []), ...(payload.events || [])].map((item) => [`${item.type}:${item.time}`, item])); payload.events = [...eventMap.values()].sort((a, b) => a.time - b.time); marketDataCache.set(key, data); marketMetaCache.set(key, payload); updateSymbolQuote(code, payload, data); return { data, meta: payload }; }).finally(() => marketDataRequests.delete(requestKey));
+  marketDataRequests.set(requestKey, request); return request;
+}
+function flashMarketTick(previous, latest) {
+  if (!Number.isFinite(previous) || !Number.isFinite(latest) || previous === latest) return;
+  const price = $("#lastPrice"); if (!price) return; price.classList.remove("tick-up", "tick-down"); void price.offsetWidth; price.classList.add(latest > previous ? "tick-up" : "tick-down");
+  setTimeout(() => price.classList.remove("tick-up", "tick-down"), 650);
+}
+async function loadMarketDataForSlot(slot = state.activeChartSlot, resetView = true, options = {}) {
+  const code = slot === 0 ? state.symbol : state.secondarySymbols[slot - 1], timeframe = slot === 0 ? state.timeframe : (state.chartsLinked ? state.timeframe : state.secondaryTimeframes[slot - 1]); if (!code) return;
+  if (slot === 0 && !options.refresh) { state.dataError = null; state.dataSource = "正在载入行情"; updateFeedStatus(); }
+  try {
+    const oldData = slot === 0 ? state.data : dataForSymbol(code, timeframe), previousClose = oldData.at(-1)?.close, oldTotal = oldData.length, oldView = slot === 0 ? { start: state.viewStart, end: state.viewEnd } : miniView(slot), wasRealtime = Math.abs(oldView.end - (oldTotal + REALTIME_MARGIN_BARS)) < 1.5;
+    const { data, meta } = await fetchMarketData(code, timeframe, options); const currentCode = slot === 0 ? state.symbol : state.secondarySymbols[slot - 1], currentTimeframe = slot === 0 ? state.timeframe : (state.chartsLinked ? state.timeframe : state.secondaryTimeframes[slot - 1]); if (currentCode !== code || currentTimeframe !== timeframe) return;
+    state.lastMarketUpdate = Date.now();
+    if (slot === 0) { state.data = data; state.dataSource = meta.source || "市场数据"; state.dataError = null; if (resetView) resetViewState(); else if (wasRealtime) { const width = Math.max(12, oldView.end - oldView.start), end = data.length + REALTIME_MARGIN_BARS; const next = clampView(end - width, end); state.viewStart = next.start; state.viewEnd = next.end; } updateHeader(); renderWatchlist(); renderSymbolDetail(); redraw(); updateFeedStatus(); flashMarketTick(previousClose, data.at(-1)?.close); }
+    else { const index = slot - 1, nextRange = resetView ? rangeViewForData(data) : null, width = Math.max(12, oldView.end - oldView.start), end = data.length + REALTIME_MARGIN_BARS; state.secondaryViews[index] = nextRange ? clampMiniView(nextRange.start, nextRange.end, data.length) : wasRealtime ? clampMiniView(end - width, end, data.length) : clampMiniView(oldView.start, oldView.end, data.length); persistSecondaryViews(); drawMiniCharts(); renderSymbolDetail(); if (slot === state.activeChartSlot) { updateHeader(); renderWatchlist(); updateFeedStatus(); flashMarketTick(previousClose, data.at(-1)?.close); } }
+  } catch (error) {
+    if (options.refresh) { state.dataError = `自动刷新暂缓：${error.message}`; updateFeedStatus(); return; }
+    if (slot === 0 && state.symbol === code && state.timeframe === timeframe) { state.data = generateData(code, timeframe); state.dataSource = "模拟回退"; state.dataError = error.message; resetViewState(); updateHeader(); redraw(); updateFeedStatus(); toast("行情暂不可用，已切换到模拟数据"); }
+  }
+}
+function updateFeedStatus() {
+  const feed = $("#feedStatus"), source = $("#marketSource"), marketState = $("#marketState"), sessionToggle = $("#sessionToggle"), timezone = $("#exchangeTimezone"), item = symbolDefinition(state.symbol); if (!feed || !source || !marketState) return;
+  const meta = marketMetaCache.get(marketCacheKey(state.symbol, state.timeframe));
+  const updated = state.lastMarketUpdate ? new Date(state.lastMarketUpdate).toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "";
+  const phaseLabels = { pre: "盘前", regular: "盘中", post: "盘后", closed: "已收盘" }, phase = meta?.marketPhase || "closed";
+  source.textContent = `${meta?.exchange || item.exchange} · ${state.dataSource === "Yahoo Finance" ? "Yahoo 延迟行情" : state.dataSource}`; feed.textContent = state.dataError ? "● 自动刷新暂缓" : state.dataSource === "正在载入行情" ? "● 正在载入行情" : state.dataSource === "Yahoo Finance" ? `● 12秒轮询${updated ? ` · ${updated}` : ""}` : "● 行情数据正常"; feed.title = state.dataError || "当前适配器按订阅逻辑更新当前 K 线；Yahoo 数据本身可能延迟"; feed.classList.toggle("negative", Boolean(state.dataError)); marketState.innerHTML = `<i></i> ${phaseLabels[phase]} · ${state.dataSource === "Yahoo Finance" ? "延迟" : state.dataSource}`; marketState.dataset.phase = phase;
+  if (timezone) { timezone.textContent = meta?.exchangeTimezoneShortName || meta?.timezone || "交易所时区"; timezone.title = meta?.timezone || "等待品种元数据"; }
+  if (sessionToggle) { const intraday = ["1m", "5m", "15m", "1h"].includes(state.timeframe); sessionToggle.hidden = !(intraday && meta?.hasExtendedHours); sessionToggle.textContent = state.sessionMode === "extended" ? "ETH" : "RTH"; sessionToggle.classList.toggle("active", state.sessionMode === "extended"); sessionToggle.title = state.sessionMode === "extended" ? "当前显示盘前、常规与盘后；点击切换到常规时段" : "当前仅显示常规时段；点击加入盘前和盘后"; }
+}
+async function refreshActiveMarketData() {
+  if (document.hidden || liveRefreshInFlight || state.dataSource === "正在载入行情") return;
+  liveRefreshInFlight = true; try { await loadMarketDataForSlot(0, false, { refresh: true }); } finally { liveRefreshInFlight = false; }
+}
+function startLiveRefresh() {
+  clearInterval(liveRefreshTimer); liveRefreshTimer = setInterval(refreshActiveMarketData, LIVE_REFRESH_MS);
+}
+function codeForProviderSymbol(providerCode) {
+  return symbols.find((item) => providerSymbol(item.code) === providerCode)?.code || providerCode;
+}
+async function refreshWatchlistQuotes() {
+  if (document.hidden || watchlistRefreshInFlight) return;
+  watchlistRefreshInFlight = true;
+  try {
+    const providers = WATCHLIST_CODES.map(providerSymbol).join(","), response = await fetch(`/api/quotes?symbols=${encodeURIComponent(providers)}`, { cache: "no-store" }), payload = await response.json();
+    if (!response.ok || payload.error) throw new Error(payload.error || `HTTP ${response.status}`);
+    const now = Date.now();
+    (payload.quotes || []).forEach((quote) => {
+      const code = codeForProviderSymbol(quote.symbol), current = symbolDefinition(code), previous = current.price;
+      upsertSymbol({ code, name: current.name || quote.name || code, exchange: quote.exchange || current.exchange, price: quote.price, change: Number(quote.changePercent) || 0, previousClose: Number(quote.previousClose) || current.previousClose, quoteUpdatedAt: quote.marketTime || now });
+      if (Number.isFinite(previous) && Number.isFinite(quote.price) && previous !== quote.price) watchlistFlashes.set(code, { direction: quote.price > previous ? "up" : "down", until: now + 900 });
+    });
+    state.watchlistUpdatedAt = now; state.watchlistError = null; renderWatchlist();
+    setTimeout(() => { if ([...watchlistFlashes.values()].some((item) => item.until <= Date.now())) renderWatchlist(); }, 950);
+  } catch (error) {
+    state.watchlistError = error.message; renderWatchlist();
+  } finally { watchlistRefreshInFlight = false; }
+}
+function startWatchlistRefresh() {
+  clearInterval(watchlistRefreshTimer); watchlistRefreshTimer = setInterval(refreshWatchlistQuotes, WATCHLIST_REFRESH_MS);
+}
+
+function smaValues(values, period) {
+  const length = Math.max(1, Math.round(Number(period) || 1)); let sum = 0;
+  return values.map((value, index) => { sum += Number(value) || 0; if (index >= length) sum -= Number(values[index - length]) || 0; return index < length - 1 ? null : sum / length; });
+}
+function movingAverage(data, period) { return smaValues(data.map((bar) => bar.close), period); }
+function emaValues(values, period) {
+  if (!values.length) return []; const length = Math.max(1, Math.round(Number(period) || 1)), k = 2 / (length + 1); let value = Number(values[0]) || 0;
+  return values.map((item, index) => { value = index ? (Number(item) || 0) * k + value * (1 - k) : value; return value; });
+}
+function ema(data, period) { return emaValues(data.map((bar) => bar.close), period); }
+function rsiValues(values, period = 14) {
+  const length = Math.max(2, Math.round(Number(period) || 14));
+  return values.map((_, index) => {
+    if (index < length) return 50; let gains = 0, losses = 0;
+    for (let i = index - length + 1; i <= index; i++) { const change = values[i] - values[i - 1]; change >= 0 ? gains += change : losses -= change; }
+    return losses === 0 ? 100 : 100 - 100 / (1 + gains / losses);
+  });
+}
+function rsi(data, period = 14) { return rsiValues(data.map((bar) => bar.close), period); }
+
+function splitScriptArgs(source) {
+  const args = []; let current = "", depth = 0, quote = null;
+  for (const char of source) {
+    if (quote) { current += char; if (char === quote) quote = null; continue; }
+    if (char === '"' || char === "'") { quote = char; current += char; continue; }
+    if (char === "(") depth++; else if (char === ")") depth--;
+    if (char === "," && depth === 0) { args.push(current.trim()); current = ""; } else current += char;
+  }
+  if (current.trim()) args.push(current.trim()); return args;
+}
+function rollingValues(values, period, mode) {
+  const length = Math.max(1, Math.round(Number(period) || 1));
+  return values.map((_, index) => {
+    if (index < length - 1) return null; const window = values.slice(index - length + 1, index + 1);
+    if (mode === "highest") return Math.max(...window); if (mode === "lowest") return Math.min(...window);
+    const average = window.reduce((sum, value) => sum + value, 0) / length;
+    return Math.sqrt(window.reduce((sum, value) => sum + (value - average) ** 2, 0) / length);
+  });
+}
+function stripOuterScriptParentheses(source) {
+  let value = source.trim();
+  while (value.startsWith("(") && value.endsWith(")")) {
+    let depth = 0, wraps = true, quote = null;
+    for (let i = 0; i < value.length; i++) { const char = value[i]; if (quote) { if (char === quote) quote = null; continue; } if (char === '"' || char === "'") { quote = char; continue; } if (char === "(") depth++; else if (char === ")") depth--; if (depth === 0 && i < value.length - 1) { wraps = false; break; } }
+    if (!wraps) break; value = value.slice(1, -1).trim();
+  }
+  return value;
+}
+function findTopLevelScriptOperator(source, operators) {
+  let depth = 0, quote = null;
+  for (let i = source.length - 1; i >= 0; i--) {
+    const char = source[i]; if (quote) { if (char === quote) quote = null; continue; } if (char === '"' || char === "'") { quote = char; continue; }
+    if (char === ")") { depth++; continue; } if (char === "(") { depth--; continue; } if (depth) continue;
+    for (const operator of operators) if (source.slice(i - operator.length + 1, i + 1) === operator) { const start = i - operator.length + 1, previous = source.slice(0, start).trim().at(-1); if ((operator === "+" || operator === "-") && (start === 0 || !previous || "+-*/(<>=!&|".includes(previous))) continue; return { operator, start }; }
+  }
+  return null;
+}
+function applyScriptOperator(left, right, operator) {
+  return left.map((value, index) => { const other = right[index];
+    if (operator === "+") return Number(value) + Number(other); if (operator === "-") return Number(value) - Number(other); if (operator === "*") return Number(value) * Number(other); if (operator === "/") return Number(other) === 0 ? null : Number(value) / Number(other);
+    if (operator === ">") return value > other; if (operator === "<") return value < other; if (operator === ">=") return value >= other; if (operator === "<=") return value <= other; if (operator === "==") return value === other; if (operator === "!=") return value !== other;
+    if (operator === "&&") return Boolean(value) && Boolean(other); if (operator === "||") return Boolean(value) || Boolean(other); return null;
+  });
+}
+function scriptScalar(expression, scope, length) { const values = resolveScriptExpression(expression, scope, length), value = values.find((item) => Number.isFinite(Number(item))); return Number(value); }
+function resolveScriptExpression(expression, scope, length) {
+  const value = stripOuterScriptParentheses(expression); if (scope[value]) return scope[value]; if (/^-?\d+(\.\d+)?$/.test(value)) return Array(length).fill(Number(value)); if (/^(true|false)$/i.test(value)) return Array(length).fill(value.toLowerCase() === "true");
+  for (const operators of [["||"], ["&&"], [">=", "<=", "==", "!=", ">", "<"], ["+", "-"], ["*", "/"]]) { const match = findTopLevelScriptOperator(value, operators); if (match) return applyScriptOperator(resolveScriptExpression(value.slice(0, match.start), scope, length), resolveScriptExpression(value.slice(match.start + match.operator.length), scope, length), match.operator); }
+  if (value.startsWith("!")) return resolveScriptExpression(value.slice(1), scope, length).map((item) => !item);
+  if (value.startsWith("-")) return resolveScriptExpression(value.slice(1), scope, length).map((item) => -Number(item));
+  const call = value.match(/^([a-z][a-z0-9_]*)\s*\((.*)\)$/i); if (!call) throw new Error(`无法识别表达式“${value}”`);
+  const name = call[1].toLowerCase(), args = splitScriptArgs(call[2]);
+  if (["crossover", "crossunder"].includes(name)) { const left = resolveScriptExpression(args[0], scope, length), right = resolveScriptExpression(args[1], scope, length); return left.map((item, index) => index > 0 && (name === "crossover" ? item > right[index] && left[index - 1] <= right[index - 1] : item < right[index] && left[index - 1] >= right[index - 1])); }
+  if (name === "when") { const condition = resolveScriptExpression(args[0], scope, length), yes = resolveScriptExpression(args[1], scope, length), no = args[2] ? resolveScriptExpression(args[2], scope, length) : Array(length).fill(null); return condition.map((item, index) => item ? yes[index] : no[index]); }
+  if (name === "abs") return resolveScriptExpression(args[0], scope, length).map((item) => Math.abs(Number(item)));
+  const input = resolveScriptExpression(args[0] || "close", scope, length), period = args[1] ? scriptScalar(args[1], scope, length) : NaN;
+  if (["sma", "ema", "rsi", "highest", "lowest", "stdev"].includes(name) && (!Number.isFinite(period) || period < 1)) throw new Error(`${name} 需要有效周期`);
+  if (name === "sma") return smaValues(input, period); if (name === "ema") return emaValues(input, period); if (name === "rsi") return rsiValues(input, period);
+  if (["highest", "lowest", "stdev"].includes(name)) return rollingValues(input, period, name);
+  if (name === "change") return input.map((item, index) => index ? item - input[index - 1] : null);
+  throw new Error(`暂不支持函数“${name}”`);
+}
+function scriptString(value, fallback = "") { const match = String(value || "").trim().match(/^["'](.*)["']$/); return match ? match[1] : fallback; }
+function scriptTextValue(value, scope, fallback = "") { const literal = scriptString(value, ""); if (literal) return literal; const series = scope[String(value || "").trim()]; return series?.length ? String(series[0]) : fallback; }
+function compileCustomScript(source, data, inputValues = {}) {
+  const scope = {
+    open: data.map((bar) => bar.open), high: data.map((bar) => bar.high), low: data.map((bar) => bar.low), close: data.map((bar) => bar.close), volume: data.map((bar) => bar.volume),
+  };
+  scope.hl2 = scope.high.map((value, index) => (value + scope.low[index]) / 2);
+  scope.ohlc4 = scope.open.map((value, index) => (value + scope.high[index] + scope.low[index] + scope.close[index]) / 4);
+  const meta = { title: "自定义指标", overlay: true, inputs: [] }; const plots = [], signals = [], alerts = [];
+  source.split(/\r?\n/).forEach((rawLine, index) => {
+    const line = rawLine.replace(/\/\/.*$/, "").trim(); if (!line) return;
+    try {
+      if (/^indicator\s*\(/i.test(line)) {
+        const title = line.match(/^indicator\s*\(\s*["']([^"']+)["']/i); if (title) meta.title = title[1].trim().slice(0, 40) || meta.title;
+        const overlay = line.match(/overlay\s*=\s*(true|false)/i); if (overlay) meta.overlay = overlay[1].toLowerCase() === "true"; return;
+      }
+      const assignment = line.match(/^([a-z][a-z0-9_]*)\s*=\s*(.+)$/i);
+      if (assignment) {
+        const inputCall = assignment[2].match(/^input(?:\.(bool|color))?\s*\((.*)\)$/i);
+        if (inputCall) { const type = inputCall[1]?.toLowerCase() || "number", args = splitScriptArgs(inputCall[2]), key = assignment[1], label = scriptString(args[0], key), savedValue = inputValues[`input_${key}`];
+          if (type === "bool") { const defaultValue = /^(true|1)$/i.test(args[1] || ""), currentValue = typeof savedValue === "boolean" ? savedValue : String(savedValue) === "true" ? true : String(savedValue) === "false" ? false : defaultValue; meta.inputs.push({ key, label, type, defaultValue, value: currentValue }); scope[key] = Array(data.length).fill(currentValue); return; }
+          if (type === "color") { const requestedDefault = scriptString(args[1], "#6d8dff"), defaultValue = /^#[0-9a-f]{6}$/i.test(requestedDefault) ? requestedDefault : "#6d8dff", currentValue = /^#[0-9a-f]{6}$/i.test(String(savedValue)) ? String(savedValue) : defaultValue; meta.inputs.push({ key, label, type, defaultValue, value: currentValue }); scope[key] = Array(data.length).fill(currentValue); return; }
+          const defaultValue = Number(args[1]); if (!Number.isFinite(defaultValue)) throw new Error("input 默认值必须是数字"); const options = Object.fromEntries(args.slice(2).map((part) => part.split("=").map((item) => item.trim())).filter((pair) => pair.length === 2)); const min = Number.isFinite(Number(options.min)) ? Number(options.min) : -100000, max = Number.isFinite(Number(options.max)) ? Number(options.max) : 100000, step = Number.isFinite(Number(options.step)) ? Number(options.step) : 1, selected = Number(savedValue), currentValue = Math.max(min, Math.min(max, Number.isFinite(selected) ? selected : defaultValue)); meta.inputs.push({ key, label, type, defaultValue, min, max, step, value: currentValue }); scope[key] = Array(data.length).fill(currentValue); return; }
+        scope[assignment[1]] = resolveScriptExpression(assignment[2], scope, data.length); return;
+      }
+      const plot = line.match(/^plot\s*\((.*)\)\s*$/i);
+      if (plot) {
+        const args = splitScriptArgs(plot[1]), values = resolveScriptExpression(args[0], scope, data.length);
+        const colorValue = scriptTextValue(args[1], scope, ""), widthValue = args[2] ? scriptScalar(args[2], scope, data.length) : 1.5, width = Math.max(.5, Math.min(5, Number(widthValue) || 1.5)), requestedStyle = scriptString(args[3], "line").toLowerCase(), style = ["line", "dashed", "stepline", "area", "histogram"].includes(requestedStyle) ? requestedStyle : "line";
+        plots.push({ label: args[0].trim(), values, color: /^#[0-9a-f]{6}$/i.test(colorValue) ? colorValue : ["#6d8dff", "#f0b95a", "#1fc7a0", "#e971b8"][plots.length % 4], width, style }); return;
+      }
+      const signal = line.match(/^signal\s*\((.*)\)\s*$/i);
+      if (signal) { const args = splitScriptArgs(signal[1]), values = resolveScriptExpression(args[0], scope, data.length), label = scriptString(args[1], "信号").slice(0, 12), direction = scriptString(args[2], "up").toLowerCase() === "down" ? "down" : "up", color = scriptTextValue(args[3], scope, direction === "up" ? "#2dd4bf" : "#fb7185"); signals.push({ label, direction, color: /^#[0-9a-f]{6}$/i.test(color) ? color : (direction === "up" ? "#2dd4bf" : "#fb7185"), values }); return; }
+      const alert = line.match(/^alertcondition\s*\((.*)\)\s*$/i);
+      if (alert) { const args = splitScriptArgs(alert[1]), values = resolveScriptExpression(args[0], scope, data.length), title = scriptString(args[1], "脚本告警").slice(0, 40), message = scriptString(args[2], title).slice(0, 120); alerts.push({ title, message, values }); return; }
+      throw new Error("仅支持 indicator、变量赋值、plot、signal 和 alertcondition 语句");
+    } catch (error) { throw new Error(`第 ${index + 1} 行：${error.message}`); }
+  });
+  if (!plots.length) throw new Error("脚本至少需要一条 plot(...) 语句");
+  return { meta, plots, signals, alerts };
+}
+
+function fitCanvas(canvas, context) {
+  const rect = canvas.getBoundingClientRect();
+  const ratio = window.devicePixelRatio || 1;
+  canvas.width = Math.round(rect.width * ratio);
+  canvas.height = Math.round(rect.height * ratio);
+  context.setTransform(ratio, 0, 0, ratio, 0, 0);
+  return rect;
+}
+
+function themeColor(variable) { return getComputedStyle(document.documentElement).getPropertyValue(variable).trim(); }
+function formatPrice(value) { return value >= 10000 ? value.toLocaleString("en-US", { maximumFractionDigits: 1 }) : value.toFixed(value < 10 ? 4 : 2); }
+function indicatorStateForSlot(slot = state.activeChartSlot) { return slot === 0 ? { active: state.activeIndicators, settings: state.indicatorSettings } : { active: state.secondaryIndicators[slot - 1], settings: state.secondaryIndicatorSettings[slot - 1] }; }
+function indicatorSetting(id, slot = state.activeChartSlot) { return indicatorStateForSlot(slot).settings[id] || indicators.find((item) => item.id === id)?.defaults || {}; }
+function indicatorVisible(id, slot = state.activeChartSlot) { return indicatorStateForSlot(slot).active.includes(id) && indicatorSetting(id, slot).visible !== false; }
+function indicatorPane(id, slot = state.activeChartSlot) { return indicatorSetting(id, slot).pane || (indicators.find((item) => item.id === id)?.overlay ? "main" : "sub"); }
+function indicatorSubPane(id, slot = state.activeChartSlot) { return indicatorSetting(id, slot).subPane || `pane-${id}`; }
+function subPaneGroups(slot = state.activeChartSlot) {
+  const store = indicatorStateForSlot(slot), groups = [];
+  store.active.filter((id) => indicatorVisible(id, slot) && indicatorPane(id, slot) === "sub").forEach((id) => { const key = indicatorSubPane(id, slot); let group = groups.find((item) => item.key === key); if (!group) { group = { key, ids: [] }; groups.push(group); } group.ids.push(id); });
+  return groups;
+}
+function subPaneLayout(slot, height, top = 0) {
+  const groups = subPaneGroups(slot), weights = state.subPaneWeights[slot] || {}, totalWeight = groups.reduce((sum, group) => sum + Math.max(.25, Number(weights[group.key]) || 1), 0) || 1; let cursor = top;
+  return groups.map((group, index) => { const laneHeight = index === groups.length - 1 ? top + height - cursor : height * Math.max(.25, Number(weights[group.key]) || 1) / totalWeight; const lane = { ...group, top: cursor, height: laneHeight, bottom: cursor + laneHeight }; cursor += laneHeight; return lane; });
+}
+function persistSubPaneWeights() { localStorage.setItem("northstar.subPaneWeights", JSON.stringify(state.subPaneWeights)); }
+function splitIndicatorSubPane(id, slot = state.activeChartSlot) { const store = indicatorStateForSlot(slot); if (!store.settings[id]) return; store.settings[id].subPane = `pane-${id}`; saveIndicatorState(slot); renderIndicatorStack(); renderObjectTree(); redraw(); toast(`${indicators.find((item) => item.id === id)?.shortName || id} 已拆分为独立窗格`); }
+function mergeIndicatorSubPane(id, slot = state.activeChartSlot) {
+  const groups = subPaneGroups(slot), currentIndex = groups.findIndex((group) => group.ids.includes(id)); if (currentIndex <= 0) return; const current = groups[currentIndex], target = groups[currentIndex - 1], store = indicatorStateForSlot(slot); current.ids.forEach((itemId) => { store.settings[itemId].subPane = target.key; }); saveIndicatorState(slot); renderIndicatorStack(); renderObjectTree(); redraw(); toast(`已与上方窗格合并`);
+}
+function closeIndicatorSubPane(id, slot = state.activeChartSlot) { const group = subPaneGroups(slot).find((item) => item.ids.includes(id)); if (!group) return; const store = indicatorStateForSlot(slot); group.ids.forEach((itemId) => { store.settings[itemId].visible = false; }); saveIndicatorState(slot); renderIndicatorStack(); renderObjectTree(); redraw(); toast("指标窗格已关闭，可在对象树中重新显示"); }
+function indicatorPaneLabel(id, slot = state.activeChartSlot) { if (indicatorPane(id, slot) === "main") return "主图"; const paneIndex = subPaneGroups(slot).findIndex((group) => group.ids.includes(id)); return `副图 ${Math.max(1, paneIndex + 1)}`; }
+function setIndicatorPane(id, pane, slot = state.activeChartSlot) {
+  const store = indicatorStateForSlot(slot); if (!store.settings[id] || !["main", "sub"].includes(pane)) return;
+  store.settings[id].pane = pane; if (pane === "sub" && !store.settings[id].subPane) store.settings[id].subPane = `pane-${id}`; saveIndicatorState(slot); renderIndicatorStack(); renderObjectTree(); redraw(); toast(`${indicators.find((item) => item.id === id)?.shortName || id} 已移动到${pane === "main" ? "主图" : "独立副图窗格"}`);
+}
+function saveIndicatorState(slot = state.activeChartSlot) {
+  if (slot === 0) { localStorage.setItem("northstar.indicators", JSON.stringify(state.activeIndicators)); localStorage.setItem("northstar.indicatorSettings", JSON.stringify(state.indicatorSettings)); return; }
+  localStorage.setItem("northstar.secondaryIndicators", JSON.stringify(state.secondaryIndicators)); localStorage.setItem("northstar.secondaryIndicatorSettings", JSON.stringify(state.secondaryIndicatorSettings));
+}
+function indicatorParams(id, slot = state.activeChartSlot) {
+  const value = indicatorSetting(id, slot);
+  const definition = indicators.find((item) => item.id === id);
+  if (definition?.custom) { try { const compiled = compileCustomScript(definition.source, dataForSymbol(activeChartSymbol(), activeChartTimeframe()), value), inputSummary = compiled.meta.inputs.filter((item) => item.type === "number").map((item) => item.value).join("/"); return `脚本${inputSummary ? ` ${inputSummary}` : ""} · ${compiled.plots.length} plots${compiled.signals.length ? ` · ${compiled.signals.length} signals` : ""}${compiled.alerts.length ? ` · ${compiled.alerts.length} alerts` : ""}`; } catch { return "脚本错误"; } }
+  if (["MA20", "MA50", "EMA12"].includes(id)) return `${value.period} close`;
+  if (id === "BB") return `${value.period} ${value.multiplier}`;
+  if (id === "VWAP") return `${value.period}`;
+  if (id === "RSI") return `${value.period} ${value.upper} ${value.lower}`;
+  if (id === "MACD") return `${value.fast} ${value.slow} ${value.signal}`;
+  if (id === "VOL") return `${value.maPeriod}`;
+  return "";
+}
+function indicatorSeries(id, data, slot = state.activeChartSlot) {
+  const s = indicatorSetting(id, slot);
+  const definition = indicators.find((item) => item.id === id);
+  if (definition?.custom) { try { return compileCustomScript(definition.source, data, s).plots[0].values; } catch { return data.map(() => null); } }
+  if (["MA20", "MA50"].includes(id)) return movingAverage(data, s.period);
+  if (id === "EMA12") return ema(data, s.period);
+  if (id === "BB" || id === "VWAP") return movingAverage(data, s.period);
+  if (id === "RSI") return rsi(data, s.period);
+  if (id === "MACD") { const fast = ema(data, s.fast), slow = ema(data, s.slow); return fast.map((value, index) => value - slow[index]); }
+  if (id === "VOL") return data.map((bar) => bar.volume);
+  return data.map((bar) => bar.close);
+}
+function indicatorPlots(id, data, slot = state.activeChartSlot) {
+  const definition = indicators.find((item) => item.id === id), setting = indicatorSetting(id, slot);
+  if (definition?.custom) { try { return compileCustomScript(definition.source, data, setting).plots; } catch { return []; } }
+  return [{ label: definition?.shortName || id, values: indicatorSeries(id, data, slot), color: setting.color, width: setting.width, dash: id === "VWAP" || id === "MACD" ? [3, 2] : [] }];
+}
+function drawCustomSignalMarkers(ctx, data, start, end, xFor, yFor, slot, plotTop, plotBottom) {
+  const store = indicatorStateForSlot(slot); ctx.save();
+  store.active.filter((id) => indicatorVisible(id, slot) && indicators.find((item) => item.id === id)?.custom).forEach((id) => {
+    const definition = indicators.find((item) => item.id === id); let signals = [];
+    try { signals = compileCustomScript(definition.source, data, indicatorSetting(id, slot)).signals; } catch { return; }
+    signals.forEach((signal) => { const first = Math.max(0, Math.floor(start)), last = Math.min(data.length, Math.ceil(end));
+      for (let absoluteIndex = first; absoluteIndex < last; absoluteIndex++) { if (!signal.values[absoluteIndex]) continue; const bar = data[absoluteIndex], x = xFor(absoluteIndex - start), anchor = signal.direction === "up" ? yFor(bar.low) + 9 : yFor(bar.high) - 9, y = Math.max(plotTop + 8, Math.min(plotBottom - 8, anchor)); ctx.fillStyle = signal.color; ctx.beginPath(); if (signal.direction === "up") { ctx.moveTo(x, y - 6); ctx.lineTo(x - 5, y + 3); ctx.lineTo(x + 5, y + 3); } else { ctx.moveTo(x, y + 6); ctx.lineTo(x - 5, y - 3); ctx.lineTo(x + 5, y - 3); } ctx.closePath(); ctx.fill(); ctx.font = "bold 8px ui-monospace, monospace"; ctx.textAlign = "center"; ctx.fillText(signal.label, x, signal.direction === "up" ? y + 13 : y - 8); }
+    });
+  });
+  ctx.restore();
+}
+function sliceIndicatorValues(values, start, end, total) { return values.slice(Math.max(0, start), Math.min(total, end)); }
+function clampView(start, end) {
+  const total = state.data.length; const width = Math.max(12, Math.min(total + MAX_FUTURE_BARS, end - start));
+  const maxStart = Math.max(0, Math.min(total - 12, total + MAX_FUTURE_BARS - width));
+  let nextStart = Math.max(0, Math.min(maxStart, start));
+  return { start: nextStart, end: nextStart + width };
+}
+function setView(start, end) {
+  const next = clampView(start, end); state.viewStart = next.start; state.viewEnd = next.end; state.hoverIndex = null; state.hoverPoint = null; updateViewportStatus(); redraw();
+}
+function setVisibleBars(count) {
+  const total = state.data.length; const bars = count === "all" ? total + REALTIME_MARGIN_BARS : Math.max(12, Math.min(total + REALTIME_MARGIN_BARS, Number(count)));
+  setView(total + REALTIME_MARGIN_BARS - bars, total + REALTIME_MARGIN_BARS);
+}
+function setActiveVisibleBars(count) { if (state.activeChartSlot === 0 || state.chartsLinked) { setVisibleBars(count); return; } const total = dataForSymbol(activeChartSymbol(), activeChartTimeframe()).length, bars = count === "all" ? total + REALTIME_MARGIN_BARS : Math.max(12, Math.min(total + REALTIME_MARGIN_BARS, Number(count))); setMiniView(state.activeChartSlot, total + REALTIME_MARGIN_BARS - bars, total + REALTIME_MARGIN_BARS, true); }
+function rangeCutoff(latest, range) {
+  const day = 86400000, durations = { "1d": day, "5d": day * 7, "1mo": day * 31, "3mo": day * 93, "6mo": day * 186, "1y": day * 366 };
+  if (range === "ytd") return new Date(latest.getFullYear(), 0, 1).getTime();
+  return latest.getTime() - (durations[range] || durations["6mo"]);
+}
+function rangeViewForData(data, range = state.activeRange) {
+  const end = data.length + REALTIME_MARGIN_BARS;
+  if (!data.length || range === "all") return { start: 0, end };
+  const cutoff = rangeCutoff(data.at(-1).time, range), first = data.findIndex((bar) => bar.time.getTime() >= cutoff), start = first < 0 ? 0 : first;
+  return { start: Math.max(0, Math.min(start, data.length - 1)), end };
+}
+function setActiveVisibleRange(range) {
+  state.activeRange = range; localStorage.setItem("northstar.activeRange", range);
+  const data = dataForSymbol(activeChartSymbol(), activeChartTimeframe()), view = rangeViewForData(data, range);
+  if (state.activeChartSlot === 0 || state.chartsLinked) setView(view.start, view.end);
+  else setMiniView(state.activeChartSlot, view.start, view.end, true);
+  $$('[data-range]').forEach((button) => button.classList.toggle("active", button.dataset.range === range));
+}
+function visibleData() { return state.data.slice(Math.max(0, state.viewStart), Math.min(state.data.length, state.viewEnd)); }
+function timeAtDataIndex(index) {
+  if (!state.data.length) return new Date(); if (index >= 0 && index < state.data.length) return state.data[index].time;
+  if (index >= state.data.length) return new Date(state.data.at(-1).time.getTime() + (index - state.data.length + 1) * timeframeStepMs());
+  return new Date(state.data[0].time.getTime() + index * timeframeStepMs());
+}
+function dataIndexForTime(time) {
+  if (!state.data.length) return 0; const first = state.data[0].time.getTime(), last = state.data.at(-1).time.getTime(), step = timeframeStepMs();
+  if (time > last) return state.data.length - 1 + (time - last) / step;
+  if (time < first) return (time - first) / step;
+  return closestDataIndexByTime(time);
+}
+function formatAxisTime(date) {
+  if (["1m", "5m", "15m", "1h"].includes(state.timeframe)) return date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
+  return `${date.getMonth() + 1}/${date.getDate()}`;
+}
+
+function drawGrid(ctx, width, height, rows = 5, columns = 7) {
+  ctx.strokeStyle = themeColor("--line-soft"); ctx.lineWidth = 1;
+  for (let i = 1; i < rows; i++) { const y = Math.round(i * height / rows) + .5; ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(width, y); ctx.stroke(); }
+  for (let i = 1; i < columns; i++) { const x = Math.round(i * width / columns) + .5; ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, height); ctx.stroke(); }
+}
+
+function drawLineSeries(ctx, values, xFor, yFor, color, lineWidth = 1.4, dash = []) {
+  ctx.strokeStyle = color; ctx.lineWidth = lineWidth; ctx.setLineDash(dash); ctx.beginPath();
+  let started = false;
+  values.forEach((value, i) => { if (value == null) return; const x = xFor(i), y = yFor(value); started ? ctx.lineTo(x, y) : ctx.moveTo(x, y); started = true; });
+  ctx.stroke(); ctx.setLineDash([]);
+}
+function drawPlotSeries(ctx, plot, xFor, yFor, options = {}) {
+  const style = plot.style || "line", values = plot.values || [], color = plot.color || "#6d8dff", width = plot.width || 1.4;
+  if (style === "histogram") { const baseline = options.baselineY ?? options.plotBottom ?? 0, barWidth = values.length > 1 ? Math.max(1, Math.abs(xFor(1) - xFor(0)) * .68) : 3; ctx.fillStyle = color; ctx.globalAlpha = .72; values.forEach((value, index) => { if (!Number.isFinite(value)) return; const y = yFor(value), x = xFor(index); ctx.fillRect(x - barWidth / 2, Math.min(y, baseline), barWidth, Math.max(1, Math.abs(baseline - y))); }); ctx.globalAlpha = 1; return; }
+  if (style === "area") { const finite = values.map((value, index) => Number.isFinite(value) ? { value, index } : null).filter(Boolean); if (!finite.length) return; const bottom = options.plotBottom ?? yFor(0); ctx.beginPath(); ctx.moveTo(xFor(finite[0].index), bottom); finite.forEach((point) => ctx.lineTo(xFor(point.index), yFor(point.value))); ctx.lineTo(xFor(finite.at(-1).index), bottom); ctx.closePath(); ctx.fillStyle = color; ctx.globalAlpha = .14; ctx.fill(); ctx.globalAlpha = 1; }
+  if (style === "stepline") { ctx.beginPath(); ctx.strokeStyle = color; ctx.lineWidth = width; let previous = null; values.forEach((value, index) => { if (!Number.isFinite(value)) { previous = null; return; } const x = xFor(index), y = yFor(value); if (!previous) ctx.moveTo(x, y); else { ctx.lineTo(x, previous.y); ctx.lineTo(x, y); } previous = { x, y }; }); ctx.stroke(); return; }
+  drawLineSeries(ctx, values, xFor, yFor, color, width, style === "dashed" ? [5, 4] : (plot.dash || []));
+}
+
+function corporateEventLabel(event) {
+  if (event.type === "dividend") return `分红${Number.isFinite(Number(event.amount)) ? ` · ${formatPrice(Number(event.amount))}` : ""}`;
+  const ratio = event.splitRatio || (event.numerator && event.denominator ? `${event.numerator}:${event.denominator}` : "");
+  return `拆股${ratio ? ` · ${ratio}` : ""}`;
+}
+function activeCorporateEvents() {
+  const meta = marketMetaCache.get(marketCacheKey(state.symbol, state.timeframe));
+  return (meta?.events || []).filter((event) => state.corporateEvents[event.type] !== false && Number.isFinite(Number(event.time)));
+}
+function drawCorporateEventMarkers(ctx, metrics) {
+  chart._eventMarkers = [];
+  const events = activeCorporateEvents(); if (!events.length) return;
+  const markerY = metrics.height - metrics.pad.bottom - 10, stacks = new Map();
+  ctx.save(); ctx.font = "bold 9px ui-monospace, monospace"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  events.forEach((event) => {
+    const absoluteIndex = dataIndexForTimeInSeries(event.time, state.data, state.timeframe), localIndex = absoluteIndex - state.viewStart;
+    if (localIndex < -.5 || localIndex > metrics.viewWidth - .5) return;
+    const baseX = metrics.xFor(localIndex), stackKey = Math.round(baseX / 15), stack = stacks.get(stackKey) || 0, x = baseX + stack * 11; stacks.set(stackKey, stack + 1);
+    const color = event.type === "dividend" ? "#18b89a" : "#6d8dff", glyph = event.type === "dividend" ? "D" : "S";
+    ctx.beginPath(); ctx.fillStyle = themeColor("--panel"); ctx.strokeStyle = color; ctx.lineWidth = 1.5; ctx.arc(x, markerY, 8, 0, Math.PI * 2); ctx.fill(); ctx.stroke(); ctx.fillStyle = color; ctx.fillText(glyph, x, markerY + .5);
+    chart._eventMarkers.push({ x, y: markerY, radius: 10, event });
+  });
+  ctx.restore();
+}
+function hitTestCorporateEvent(x, y) {
+  return (chart._eventMarkers || []).find((marker) => Math.hypot(x - marker.x, y - marker.y) <= marker.radius) || null;
+}
+function updateCorporateEventsUI() {
+  const meta = marketMetaCache.get(marketCacheKey(state.symbol, state.timeframe)), events = meta?.events || [], visibleCount = events.filter((event) => state.corporateEvents[event.type] !== false).length, button = $("#eventButton");
+  if (button) { button.textContent = `事件${visibleCount ? ` ${visibleCount}` : ""}`; button.classList.toggle("active", visibleCount > 0); button.title = events.length ? `已载入 ${events.length} 个公司事件` : "当前历史范围没有公司事件"; }
+  $$('[data-corporate-event]').forEach((input) => { input.checked = state.corporateEvents[input.dataset.corporateEvent] !== false; });
+}
+
+function drawingStoreForSlot(slot = state.activeChartSlot) { return slot === 0 ? state.drawings : state.secondaryDrawings[slot - 1]; }
+function drawingHistoryForSlot(slot = state.activeChartSlot) { return state.drawingHistories[slot] || state.drawingHistories[0]; }
+function drawingSnapshot(slot = state.activeChartSlot) { return drawingStoreForSlot(slot).map((item) => structuredClone(item)); }
+function persistDrawings(slot = state.activeChartSlot) {
+  if (slot === 0) localStorage.setItem("northstar.drawings", JSON.stringify(state.drawings)); else localStorage.setItem("northstar.secondaryDrawings", JSON.stringify(state.secondaryDrawings));
+  localStorage.setItem("northstar.nextDrawingId", String(state.nextDrawingId));
+}
+function updateHistoryButtons() {
+  const history = drawingHistoryForSlot();
+  $("#undoDrawing").disabled = history.undo.length === 0;
+  $("#redoDrawing").disabled = history.redo.length === 0;
+}
+function commitDrawingChange(before, slot = state.activeChartSlot) {
+  const history = drawingHistoryForSlot(slot); history.undo.push(before); if (history.undo.length > 80) history.undo.shift(); history.redo = [];
+  persistDrawings(slot); updateHistoryButtons(); renderObjectTree();
+}
+function restoreDrawingSnapshot(snapshot, slot = state.activeChartSlot) {
+  const restored = snapshot.map((item) => structuredClone(item)); if (slot === 0) state.drawings = restored; else state.secondaryDrawings[slot - 1] = restored;
+  if (!drawingStoreForSlot(slot).some((item) => item.id === state.selectedDrawingId)) state.selectedDrawingId = null;
+  persistDrawings(slot); renderDrawingEditToolbar(); renderObjectTree(); redraw(); updateHistoryButtons();
+}
+function undoDrawings() {
+  const slot = state.activeChartSlot, history = drawingHistoryForSlot(slot); if (!history.undo.length) return; history.redo.push(drawingSnapshot(slot)); restoreDrawingSnapshot(history.undo.pop(), slot); toast(`图表 ${slot + 1}：已撤销绘图操作`);
+}
+function redoDrawings() {
+  const slot = state.activeChartSlot, history = drawingHistoryForSlot(slot); if (!history.redo.length) return; history.undo.push(drawingSnapshot(slot)); restoreDrawingSnapshot(history.redo.pop(), slot); toast(`图表 ${slot + 1}：已重做绘图操作`);
+}
+function drawingBelongsToCurrentChart(item) { return (!item.symbol || item.symbol === state.symbol) && (!item.timeframe || item.timeframe === state.timeframe); }
+function selectedDrawing() { const drawing = drawingStoreForSlot().find((item) => item.id === state.selectedDrawingId); if (!drawing) return null; if (state.activeChartSlot === 0) return drawingBelongsToCurrentChart(drawing) ? drawing : null; return (!drawing.symbol || drawing.symbol === activeChartSymbol()) && (!drawing.timeframe || drawing.timeframe === activeChartTimeframe()) ? drawing : null; }
+function setSelectedDrawing(id) { state.selectedDrawingId = id; renderDrawingEditToolbar(); renderObjectTree(); redraw(); }
+function deleteSelectedDrawing() {
+  if (!state.selectedDrawingId) return; const slot = state.activeChartSlot, before = drawingSnapshot(slot); if (slot === 0) state.drawings = state.drawings.filter((item) => item.id !== state.selectedDrawingId); else state.secondaryDrawings[slot - 1] = state.secondaryDrawings[slot - 1].filter((item) => item.id !== state.selectedDrawingId); state.selectedDrawingId = null; commitDrawingChange(before, slot); renderDrawingEditToolbar(); redraw(); toast("已删除绘图对象");
+}
+function renderDrawingEditToolbar() {
+  const drawing = selectedDrawing(); const toolbar = $("#drawingEditToolbar"); toolbar.hidden = !drawing;
+  if (!drawing) return;
+  $("#drawingEditName").textContent = findDrawingTool(drawing.type)?.name || "绘图对象";
+  $("#drawingColor").value = drawing.color || "#8aa3ff";
+  $("#drawingWidth").value = String(drawing.width || 1.5);
+  $("#toggleSelectedDrawingLock").classList.toggle("active", drawing.locked === true);
+  $("#toggleSelectedDrawingLock").textContent = drawing.locked ? "▣" : "▢";
+}
+function closestDataIndexByTime(time) {
+  let low = 0, high = state.data.length - 1;
+  while (low < high) { const mid = Math.floor((low + high) / 2); if (state.data[mid].time.getTime() < time) low = mid + 1; else high = mid; }
+  if (low > 0 && Math.abs(state.data[low - 1].time.getTime() - time) < Math.abs(state.data[low].time.getTime() - time)) return low - 1;
+  return low;
+}
+function dataIndexForTimeInSeries(time, data, timeframe) {
+  if (!data.length) return 0; const target = Number(time), first = data[0].time.getTime(), last = data.at(-1).time.getTime(), step = timeframeStepMs(timeframe);
+  if (target > last) return data.length - 1 + (target - last) / step; if (target < first) return (target - first) / step;
+  let low = 0, high = data.length - 1; while (low < high) { const mid = Math.floor((low + high) / 2); if (data[mid].time.getTime() < target) low = mid + 1; else high = mid; }
+  if (low > 0 && Math.abs(data[low - 1].time.getTime() - target) < Math.abs(data[low].time.getTime() - target)) return low - 1; return low;
+}
+function timeAtIndexInSeries(index, data, timeframe) { if (!data.length) return new Date(); if (index >= 0 && index < data.length) return data[index].time; const step = timeframeStepMs(timeframe); return index >= data.length ? new Date(data.at(-1).time.getTime() + (index - data.length + 1) * step) : new Date(data[0].time.getTime() + index * step); }
+function drawingPointToScreen(point, metrics) {
+  const index = metrics.fullData ? dataIndexForTimeInSeries(point.time, metrics.fullData, metrics.timeframe) : dataIndexForTime(point.time); const localIndex = index - (metrics.visibleStart ?? state.viewStart);
+  return { x: metrics.xFor(localIndex), y: metrics.yFor(point.price) };
+}
+function eventToDrawingPoint(event, snap = state.magnet) {
+  const metrics = chart._metrics; const rect = chart.getBoundingClientRect();
+  const x = Math.max(metrics.pad.left, Math.min(metrics.pad.left + metrics.plotWidth, event.clientX - rect.left));
+  const y = Math.max(metrics.pad.top, Math.min(metrics.pad.top + metrics.plotHeight, event.clientY - rect.top));
+  const localIndex = Math.max(0, Math.min(metrics.viewWidth - 1, Math.round((x - metrics.pad.left - metrics.slot / 2) / metrics.slot)));
+  const index = state.viewStart + localIndex; const bar = state.data[index];
+  let price = metrics.yMax - (y - metrics.pad.top) / metrics.plotHeight * (metrics.yMax - metrics.yMin);
+  if (snap && bar) price = [bar.open, bar.high, bar.low, bar.close].reduce((best, value) => Math.abs(value - price) < Math.abs(best - price) ? value : best);
+  return { time: (bar?.time || timeAtDataIndex(index)).getTime(), price };
+}
+function distanceToSegment(point, a, b) {
+  const dx = b.x - a.x, dy = b.y - a.y; if (!dx && !dy) return Math.hypot(point.x - a.x, point.y - a.y);
+  const t = Math.max(0, Math.min(1, ((point.x - a.x) * dx + (point.y - a.y) * dy) / (dx * dx + dy * dy)));
+  return Math.hypot(point.x - (a.x + t * dx), point.y - (a.y + t * dy));
+}
+function drawingScreenGeometry(drawing, metrics) {
+  const p1 = drawingPointToScreen(drawing.p1, metrics), p2 = drawingPointToScreen(drawing.p2, metrics);
+  if (drawing.type === "horizontal") return { p1: { x: metrics.pad.left, y: p1.y }, p2: { x: metrics.pad.left + metrics.plotWidth, y: p1.y }, handle1: p1, handle2: p2 };
+  if (["horizontal-ray", "anchored-vwap", "volume-profile"].includes(drawing.type)) return { p1, p2: { x: metrics.pad.left + metrics.plotWidth, y: p1.y }, handle1: p1, handle2: p2 };
+  if (drawing.type === "vertical") return { p1: { x: p1.x, y: metrics.pad.top }, p2: { x: p1.x, y: metrics.pad.top + metrics.plotHeight }, handle1: p1, handle2: p2 };
+  if (["ray", "extended"].includes(drawing.type)) {
+    const dx = p2.x - p1.x || .001, dy = p2.y - p1.y;
+    const startX = drawing.type === "extended" ? metrics.pad.left : p1.x, endX = metrics.pad.left + metrics.plotWidth;
+    return { p1: { x: startX, y: p1.y + (startX - p1.x) * dy / dx }, p2: { x: endX, y: p1.y + (endX - p1.x) * dy / dx }, handle1: p1, handle2: p2 };
+  }
+  return { p1, p2, handle1: p1, handle2: p2 };
+}
+function interpolatePoint(a, b, ratio) { return { x: a.x + (b.x - a.x) * ratio, y: a.y + (b.y - a.y) * ratio }; }
+function drawingBounds(geometry) {
+  return { left: Math.min(geometry.handle1.x, geometry.handle2.x), right: Math.max(geometry.handle1.x, geometry.handle2.x), top: Math.min(geometry.handle1.y, geometry.handle2.y), bottom: Math.max(geometry.handle1.y, geometry.handle2.y) };
+}
+function drawingSegments(drawing, metrics) {
+  const geometry = drawingScreenGeometry(drawing, metrics); const { p1, p2 } = geometry; const bounds = drawingBounds(geometry);
+  if (drawing.points?.length > 1) {
+    const points = drawing.points.map((point) => drawingPointToScreen(point, metrics)); const segments = points.slice(1).map((point, index) => [points[index], point]);
+    if (drawing.type === "triangle" && points.length > 2) segments.push([points.at(-1), points[0]]); return segments;
+  }
+  if (["rectangle", "gann-box", "measure", "short-position", "price-range", "date-range"].includes(drawing.type)) {
+    const a = { x: bounds.left, y: bounds.top }, b = { x: bounds.right, y: bounds.top }, c = { x: bounds.right, y: bounds.bottom }, d = { x: bounds.left, y: bounds.bottom };
+    return [[a, b], [b, c], [c, d], [d, a]];
+  }
+  if (drawing.type === "circle") {
+    const cx = (bounds.left + bounds.right) / 2, cy = (bounds.top + bounds.bottom) / 2, rx = Math.max(2, (bounds.right - bounds.left) / 2), ry = Math.max(2, (bounds.bottom - bounds.top) / 2); const points = [];
+    for (let i = 0; i <= 32; i++) points.push({ x: cx + Math.cos(i / 32 * Math.PI * 2) * rx, y: cy + Math.sin(i / 32 * Math.PI * 2) * ry });
+    return points.slice(1).map((point, index) => [points[index], point]);
+  }
+  if (["fib", "fib-extension"].includes(drawing.type)) return [0, .236, .382, .5, .618, .786, 1].map((ratio) => [{ x: p1.x, y: p1.y + (p2.y - p1.y) * ratio }, { x: p2.x, y: p1.y + (p2.y - p1.y) * ratio }]);
+  if (drawing.type === "fib-time") return [0, .236, .382, .5, .618, .786, 1].map((ratio) => [{ x: p1.x + (p2.x - p1.x) * ratio, y: metrics.pad.top }, { x: p1.x + (p2.x - p1.x) * ratio, y: metrics.pad.top + metrics.plotHeight }]);
+  if (drawing.type === "crossline") return [[{ x: metrics.pad.left, y: p1.y }, { x: metrics.pad.left + metrics.plotWidth, y: p1.y }], [{ x: p1.x, y: metrics.pad.top }, { x: p1.x, y: metrics.pad.top + metrics.plotHeight }]];
+  if (["parallel", "regression", "flat-channel", "disjoint", "fib-channel"].includes(drawing.type)) {
+    const dx = p2.x - p1.x, dy = p2.y - p1.y, length = Math.hypot(dx, dy) || 1; const offset = Math.max(16, Math.min(34, length * .16)); const ox = -dy / length * offset, oy = dx / length * offset;
+    return [[p1, p2], [{ x: p1.x + ox, y: p1.y + oy }, { x: p2.x + ox, y: p2.y + oy }], [{ x: p1.x - ox, y: p1.y - oy }, { x: p2.x - ox, y: p2.y - oy }]];
+  }
+  if (["pitchfork", "schiff", "modified-schiff", "inside-pitchfork", "gann-fan"].includes(drawing.type)) {
+    return [-.7, -.35, 0, .35, .7].map((ratio) => [p1, { x: p2.x, y: p2.y + (p2.y - p1.y || 70) * ratio }]);
+  }
+  if (["pattern", "cypher", "head-shoulders", "triangle", "elliott-impulse", "elliott-correction", "polyline"].includes(drawing.type)) {
+    const ratios = drawing.type === "triangle" ? [[0, 1], [.5, 0], [1, 1], [0, 1]] : [[0, .65], [.2, .2], [.42, .82], [.65, .08], [.82, .55], [1, .18]];
+    const points = ratios.map(([x, y]) => ({ x: p1.x + (p2.x - p1.x) * x, y: p1.y + (p2.y - p1.y) * y })); return points.slice(1).map((point, index) => [points[index], point]);
+  }
+  return [[geometry.p1, geometry.p2]];
+}
+function hitTestDrawing(x, y) {
+  if (!chart._metrics || state.drawingsHidden) return null; const point = { x, y };
+  for (let i = state.drawings.length - 1; i >= 0; i--) {
+    const drawing = state.drawings[i]; if (drawing.hidden || !drawingBelongsToCurrentChart(drawing)) continue; const geometry = drawingScreenGeometry(drawing, chart._metrics);
+    if (drawing.points?.length) { for (let pointIndex = 0; pointIndex < drawing.points.length; pointIndex++) { const handle = drawingPointToScreen(drawing.points[pointIndex], chart._metrics); if (Math.hypot(x - handle.x, y - handle.y) <= 9) return { drawing, part: `point:${pointIndex}` }; } }
+    if (Math.hypot(x - geometry.handle1.x, y - geometry.handle1.y) <= 9) return { drawing, part: "p1" };
+    if (Math.hypot(x - geometry.handle2.x, y - geometry.handle2.y) <= 9) return { drawing, part: "p2" };
+    if (drawingSegments(drawing, chart._metrics).some(([a, b]) => distanceToSegment(point, a, b) <= 7)) return { drawing, part: "body" };
+  }
+  return null;
+}
+function drawDrawingObject(ctx, drawing, metrics) {
+  if (drawing.hidden) return; const geometry = drawingScreenGeometry(drawing, metrics); const selected = drawing.id === state.selectedDrawingId; const bounds = drawingBounds(geometry); const color = drawing.color || "#8aa3ff";
+  ctx.save(); ctx.strokeStyle = color; ctx.fillStyle = color; ctx.lineWidth = drawing.width || 1.5; ctx.setLineDash(drawing.locked ? [5, 3] : []);
+  if (["rectangle", "gann-box"].includes(drawing.type)) { ctx.globalAlpha = .08; ctx.fillRect(bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top); ctx.globalAlpha = 1; }
+  if (["measure", "short-position"].includes(drawing.type)) {
+    const mid = (bounds.top + bounds.bottom) / 2; ctx.globalAlpha = .14; ctx.fillStyle = drawing.type === "measure" ? "#1fc7a0" : "#ef5b72"; ctx.fillRect(bounds.left, drawing.type === "measure" ? bounds.top : mid, bounds.right - bounds.left, (bounds.bottom - bounds.top) / 2); ctx.fillStyle = drawing.type === "measure" ? "#ef5b72" : "#1fc7a0"; ctx.fillRect(bounds.left, drawing.type === "measure" ? mid : bounds.top, bounds.right - bounds.left, (bounds.bottom - bounds.top) / 2); ctx.globalAlpha = 1;
+  }
+  const segments = drawingSegments(drawing, metrics); ctx.beginPath(); segments.forEach(([a, b]) => { ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); }); ctx.stroke(); ctx.setLineDash([]);
+  if (["fib", "fib-extension"].includes(drawing.type)) {
+    const ratios = [0, .236, .382, .5, .618, .786, 1]; ctx.font = "10px ui-monospace, monospace"; ctx.textAlign = "left"; ratios.forEach((ratio, index) => ctx.fillText(String(ratio), Math.min(segments[index][0].x, segments[index][1].x) + 4, segments[index][0].y - 3));
+  }
+  if (["info-line", "angle", "price-range", "date-range", "measure", "short-position"].includes(drawing.type)) {
+    const priceChange = drawing.p2.price - drawing.p1.price; const percent = drawing.p1.price ? priceChange / drawing.p1.price * 100 : 0; const days = Math.round(Math.abs(drawing.p2.time - drawing.p1.time) / 86400000); const label = drawing.type === "date-range" ? `${days} 天` : `${priceChange >= 0 ? "+" : ""}${priceChange.toFixed(2)} (${percent.toFixed(2)}%)`;
+    ctx.font = "10px ui-monospace, monospace"; ctx.textAlign = "center"; const tx = (geometry.handle1.x + geometry.handle2.x) / 2, ty = Math.min(geometry.handle1.y, geometry.handle2.y) - 8; ctx.globalAlpha = .9; ctx.fillText(label, tx, Math.max(metrics.pad.top + 10, ty)); ctx.globalAlpha = 1;
+  }
+  if (["note", "price-note", "callout", "comment", "flag"].includes(drawing.type)) {
+    const glyph = { note: "T", "price-note": "$", callout: "▱", comment: "●", flag: "⚑" }[drawing.type]; ctx.font = "bold 16px system-ui"; ctx.textAlign = "center"; ctx.fillText(glyph, geometry.handle1.x, geometry.handle1.y - 8);
+  }
+  if (["brush", "highlighter", "curve"].includes(drawing.type)) {
+    ctx.globalAlpha = drawing.type === "highlighter" ? .35 : 1; ctx.lineWidth = drawing.type === "highlighter" ? Math.max(8, drawing.width * 5) : drawing.width; ctx.beginPath(); ctx.moveTo(geometry.handle1.x, geometry.handle1.y); ctx.quadraticCurveTo((geometry.handle1.x + geometry.handle2.x) / 2, geometry.handle1.y - 38, geometry.handle2.x, geometry.handle2.y); ctx.stroke(); ctx.globalAlpha = 1;
+  }
+  if (selected) {
+    const handles = drawing.points?.length ? drawing.points.map((point) => drawingPointToScreen(point, metrics)) : [geometry.handle1, geometry.handle2];
+    handles.forEach((point, index) => { ctx.beginPath(); ctx.fillStyle = themeColor("--panel"); ctx.strokeStyle = drawing.color || "#8aa3ff"; ctx.lineWidth = 1.5; ctx.arc(point.x, point.y, 4.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke(); if (drawing.points?.length) { ctx.fillStyle = drawing.color || "#8aa3ff"; ctx.font = "8px ui-monospace, monospace"; ctx.textAlign = "center"; ctx.fillText(String(index + 1), point.x, point.y - 8); } });
+  }
+  ctx.restore();
+}
+
+function drawChart() {
+  const rect = fitCanvas(chart, chartCtx); const width = rect.width; const height = rect.height;
+  chartCtx.clearRect(0, 0, width, height); drawGrid(chartCtx, width, height);
+  const data = visibleData(); if (!data.length) return; const viewWidth = state.viewEnd - state.viewStart;
+  const pad = { top: 13, right: 61, bottom: 20, left: 8 };
+  const volumeHeight = indicatorVisible("VOL", 0) && indicatorPane("VOL", 0) === "main" ? Math.min(62, height * .2) : 0;
+  const plotHeight = height - pad.top - pad.bottom - volumeHeight;
+  const min = Math.min(...data.map((d) => d.low)); const max = Math.max(...data.map((d) => d.high)); const pricePad = (max - min) * .08;
+  const autoMin = min - pricePad, autoMax = max + pricePad, autoRange = autoMax - autoMin || 1; const priceRange = autoRange * state.priceScale; const priceCenter = (autoMin + autoMax) / 2 + state.priceOffset * autoRange;
+  const yMin = priceCenter - priceRange / 2; const yMax = priceCenter + priceRange / 2;
+  const plotWidth = width - pad.left - pad.right; const slot = plotWidth / viewWidth; const candleWidth = Math.max(2, Math.min(7, slot * .68));
+  const xFor = (i) => pad.left + slot * i + slot / 2;
+  const yFor = (price) => pad.top + (yMax - price) / (yMax - yMin) * plotHeight;
+
+  chartCtx.font = "9px ui-monospace, monospace"; chartCtx.fillStyle = themeColor("--muted-2"); chartCtx.textAlign = "left";
+  for (let i = 0; i <= 5; i++) { const value = yMax - (yMax - yMin) * i / 5; chartCtx.fillText(formatPrice(value), width - 55, pad.top + plotHeight * i / 5 + 3); }
+  chartCtx.textAlign = "center";
+  for (let i = 0; i <= 5; i++) { const localIndex = Math.round((viewWidth - 1) * i / 5), absoluteIndex = state.viewStart + localIndex; chartCtx.fillText(formatAxisTime(timeAtDataIndex(absoluteIndex)), xFor(localIndex), height - 5); }
+  chartCtx.textAlign = "left";
+
+  if (indicatorVisible("VOL", 0) && indicatorPane("VOL", 0) === "main") {
+    const maxVolume = Math.max(...data.map((d) => d.volume));
+    data.forEach((bar, i) => { const h = bar.volume / maxVolume * (volumeHeight - 7); chartCtx.fillStyle = bar.close >= bar.open ? "rgba(31,199,160,.28)" : "rgba(239,91,114,.28)"; chartCtx.fillRect(xFor(i) - candleWidth / 2, height - pad.bottom - h, candleWidth, h); });
+  }
+
+  if (["candles", "hollow"].includes(state.chartType)) data.forEach((bar, i) => {
+    const rising = bar.close >= bar.open; const color = rising ? themeColor("--green") : themeColor("--red"); const x = xFor(i);
+    chartCtx.strokeStyle = color; chartCtx.fillStyle = color; chartCtx.lineWidth = 1;
+    chartCtx.beginPath(); chartCtx.moveTo(x + .5, yFor(bar.high)); chartCtx.lineTo(x + .5, yFor(bar.low)); chartCtx.stroke();
+    const bodyTop = yFor(Math.max(bar.open, bar.close)); const bodyHeight = Math.max(1, Math.abs(yFor(bar.open) - yFor(bar.close)));
+    if (state.chartType === "hollow" && rising) chartCtx.strokeRect(x - candleWidth / 2, bodyTop, candleWidth, bodyHeight); else chartCtx.fillRect(x - candleWidth / 2, bodyTop, candleWidth, bodyHeight);
+  });
+  if (["line", "area"].includes(state.chartType)) {
+    const lineColor = themeColor("--accent-strong"); chartCtx.beginPath(); data.forEach((bar, i) => i ? chartCtx.lineTo(xFor(i), yFor(bar.close)) : chartCtx.moveTo(xFor(i), yFor(bar.close)));
+    if (state.chartType === "area") { chartCtx.lineTo(xFor(data.length - 1), pad.top + plotHeight); chartCtx.lineTo(xFor(0), pad.top + plotHeight); chartCtx.closePath(); const gradient = chartCtx.createLinearGradient(0, pad.top, 0, pad.top + plotHeight); gradient.addColorStop(0, "rgba(109,141,255,.28)"); gradient.addColorStop(1, "rgba(109,141,255,.015)"); chartCtx.fillStyle = gradient; chartCtx.fill(); chartCtx.beginPath(); data.forEach((bar, i) => i ? chartCtx.lineTo(xFor(i), yFor(bar.close)) : chartCtx.moveTo(xFor(i), yFor(bar.close))); }
+    chartCtx.strokeStyle = lineColor; chartCtx.lineWidth = 1.7; chartCtx.stroke();
+  }
+
+  indicatorStateForSlot(0).active.filter((id) => indicatorVisible(id, 0) && indicatorPane(id, 0) === "main" && !["VOL", "BB", "RSI", "MACD"].includes(id)).forEach((id) => {
+    indicatorPlots(id, state.data, 0).forEach((plot) => drawPlotSeries(chartCtx, { ...plot, values: sliceIndicatorValues(plot.values, state.viewStart, state.viewEnd, state.data.length) }, xFor, yFor, { plotBottom: pad.top + plotHeight }));
+  });
+  if (indicatorVisible("BB", 0) && indicatorPane("BB", 0) === "main") {
+    const s = indicatorSetting("BB", 0), period = s.period, average = movingAverage(state.data, period), upper = [], lower = [];
+    average.forEach((value, i) => { if (value == null) { upper.push(null); lower.push(null); return; } const slice = state.data.slice(i - period + 1, i + 1).map((d) => d.close); const sd = Math.sqrt(slice.reduce((sum, v) => sum + (v - value) ** 2, 0) / period); upper.push(value + sd * s.multiplier); lower.push(value - sd * s.multiplier); });
+    drawLineSeries(chartCtx, sliceIndicatorValues(upper, state.viewStart, state.viewEnd, state.data.length), xFor, yFor, s.color, s.width, [3, 3]); drawLineSeries(chartCtx, sliceIndicatorValues(lower, state.viewStart, state.viewEnd, state.data.length), xFor, yFor, s.color, s.width, [3, 3]);
+  }
+
+  ["RSI", "MACD"].filter((id) => indicatorVisible(id, 0) && indicatorPane(id, 0) === "main").forEach((id, index) => {
+    const values = sliceIndicatorValues(indicatorSeries(id, state.data, 0), state.viewStart, state.viewEnd, state.data.length); const finite = values.filter(Number.isFinite); if (!finite.length) return;
+    const minValue = id === "RSI" ? 0 : Math.min(...finite), maxValue = id === "RSI" ? 100 : Math.max(...finite); const range = maxValue - minValue || 1;
+    const bandTop = pad.top + plotHeight * (.70 + index * .04), bandHeight = Math.max(32, plotHeight * .22);
+    const oscillatorY = (value) => bandTop + (maxValue - value) / range * bandHeight; const s = indicatorSetting(id, 0);
+    drawLineSeries(chartCtx, values, xFor, oscillatorY, s.color, s.width, id === "MACD" ? [3, 2] : []);
+  });
+  drawCustomSignalMarkers(chartCtx, state.data, state.viewStart, state.viewEnd, xFor, yFor, 0, pad.top, pad.top + plotHeight);
+
+  const drawingMetrics = { pad, slot, xFor, yFor, plotWidth, plotHeight, yMin, yMax, autoMin, autoMax, autoRange, width, height, data, viewWidth };
+  if (!state.drawingsHidden) state.drawings.filter(drawingBelongsToCurrentChart).forEach((drawing) => drawDrawingObject(chartCtx, drawing, drawingMetrics));
+  drawCorporateEventMarkers(chartCtx, drawingMetrics);
+  if (state.pendingPoints.length) {
+    const pending = state.pendingPoints.map((point) => drawingPointToScreen(point, drawingMetrics)); chartCtx.save(); chartCtx.strokeStyle = themeColor("--accent-strong"); chartCtx.fillStyle = themeColor("--panel"); chartCtx.lineWidth = 1.5; chartCtx.setLineDash([4, 3]); chartCtx.beginPath(); pending.forEach((point, index) => index ? chartCtx.lineTo(point.x, point.y) : chartCtx.moveTo(point.x, point.y)); chartCtx.stroke(); chartCtx.setLineDash([]); pending.forEach((point, index) => { chartCtx.beginPath(); chartCtx.arc(point.x, point.y, 4.5, 0, Math.PI * 2); chartCtx.fill(); chartCtx.stroke(); chartCtx.fillStyle = themeColor("--accent-strong"); chartCtx.font = "8px ui-monospace, monospace"; chartCtx.textAlign = "center"; chartCtx.fillText(String(index + 1), point.x, point.y - 8); chartCtx.fillStyle = themeColor("--panel"); }); chartCtx.restore();
+  }
+
+  const lastBar = state.data.at(-1), lastY = yFor(lastBar.close), risingNow = lastBar.close >= lastBar.open, liveColor = risingNow ? themeColor("--green") : themeColor("--red");
+  if (lastY >= pad.top && lastY <= pad.top + plotHeight) { chartCtx.save(); chartCtx.strokeStyle = liveColor; chartCtx.globalAlpha = .55; chartCtx.setLineDash([2, 3]); chartCtx.beginPath(); chartCtx.moveTo(pad.left, lastY); chartCtx.lineTo(width - pad.right, lastY); chartCtx.stroke(); chartCtx.setLineDash([]); chartCtx.globalAlpha = 1; chartCtx.fillStyle = liveColor; chartCtx.fillRect(width - pad.right, lastY - 10, pad.right, 20); chartCtx.fillStyle = "#fff"; chartCtx.font = "bold 9px ui-monospace, monospace"; chartCtx.textAlign = "center"; chartCtx.fillText(formatPrice(lastBar.close), width - pad.right / 2, lastY + 3); chartCtx.restore(); }
+
+  if (state.hoverIndex != null && state.hoverPoint) {
+    const bar = state.data[state.hoverIndex], hoverTime = bar?.time || timeAtDataIndex(state.hoverIndex);
+    const x = state.hoverPoint.x; const y = state.hoverPoint.y; const hoverPrice = yMax - (y - pad.top) / plotHeight * (yMax - yMin);
+    chartCtx.strokeStyle = themeColor("--muted-2"); chartCtx.setLineDash([3, 3]); chartCtx.beginPath(); chartCtx.moveTo(x, 0); chartCtx.lineTo(x, height); chartCtx.moveTo(0, y); chartCtx.lineTo(width, y); chartCtx.stroke(); chartCtx.setLineDash([]);
+    chartCtx.fillStyle = themeColor("--panel-3"); chartCtx.fillRect(width - pad.right, y - 9, pad.right, 18); chartCtx.fillRect(Math.max(0, Math.min(width - 78, x - 39)), height - pad.bottom, 78, pad.bottom); chartCtx.fillStyle = themeColor("--text"); chartCtx.font = "9px ui-monospace, monospace"; chartCtx.textAlign = "center"; chartCtx.fillText(formatPrice(hoverPrice), width - pad.right / 2, y + 3); chartCtx.fillText(formatAxisTime(hoverTime), Math.max(39, Math.min(width - 39, x)), height - 6); chartCtx.textAlign = "left";
+  }
+  if (state.chartsLinked && state.linkedHoverIndex != null && !state.hoverPoint) { const localIndex = state.linkedHoverIndex - state.viewStart; if (localIndex >= 0 && localIndex < viewWidth) { const linkedX = xFor(localIndex); chartCtx.strokeStyle = themeColor("--muted-2"); chartCtx.setLineDash([3, 3]); chartCtx.beginPath(); chartCtx.moveTo(linkedX, 0); chartCtx.lineTo(linkedX, height); chartCtx.stroke(); chartCtx.setLineDash([]); } }
+  chart._metrics = { ...drawingMetrics, visibleStart: state.viewStart, visibleEnd: state.viewEnd };
+}
+
+function renderSubchartPaneControls(layout) {
+  const controls = $("#subchartPaneControls"); controls.hidden = layout.length === 0;
+  controls.innerHTML = layout.map((pane, paneIndex) => { const names = escapeHtml(pane.ids.map((id) => indicators.find((item) => item.id === id)?.shortName || id).join(" + ")), color = indicatorSetting(pane.ids[0], 0).color || "#8aa3ff", split = pane.ids.length > 1 ? `<button data-subpane-split="${pane.ids.at(-1)}" title="拆分最后一个指标">拆</button>` : "", merge = paneIndex > 0 ? `<button data-subpane-merge="${pane.ids[0]}" title="与上方窗格合并">合</button>` : ""; return `<div class="subpane-toolbar" style="top:${Math.round(pane.top + 3)}px;--pane-color:${color}"><i></i><strong>${names}</strong><span class="subpane-actions">${split}${merge}<button data-subpane-close="${pane.ids[0]}" title="关闭窗格">×</button></span></div>${paneIndex ? `<div class="subpane-divider" data-subpane-divider="${paneIndex}" style="top:${Math.round(pane.top)}px" title="拖动调整上下窗格高度"></div>` : ""}`; }).join("");
+}
+function drawSubchart() {
+  const rect = fitCanvas(subchart, subCtx), width = rect.width, height = rect.height; subCtx.clearRect(0, 0, width, height);
+  const data = visibleData(), groups = subPaneGroups(0), layout = subPaneLayout(0, height); renderSubchartPaneControls(layout); const label = $("#subchartLabel"); label.hidden = groups.length > 0;
+  if (!data.length) return; if (!groups.length) { label.innerHTML = "副图区域 <b>可从指标菜单移入</b>"; drawGrid(subCtx, width, height, 3, 7); subchart.setAttribute("aria-label", "副图区域：暂无指标"); return; }
+  const pad = { right: 61, left: 8 }, innerWidth = width - pad.left - pad.right, viewWidth = state.viewEnd - state.viewStart, slot = innerWidth / viewWidth, xFor = (i) => pad.left + slot * i + slot / 2;
+  layout.forEach((pane, paneIndex) => {
+    const laneTop = pane.top, laneBottom = pane.bottom, plotTop = laneTop + 20, plotBottom = laneBottom - 6, plotHeight = Math.max(12, plotBottom - plotTop); subCtx.strokeStyle = themeColor("--line-soft"); subCtx.lineWidth = 1;
+    if (paneIndex > 0) { subCtx.beginPath(); subCtx.moveTo(0, Math.round(laneTop) + .5); subCtx.lineTo(width, Math.round(laneTop) + .5); subCtx.stroke(); }
+    for (let column = 1; column < 7; column++) { const x = Math.round(column * width / 7) + .5; subCtx.beginPath(); subCtx.moveTo(x, laneTop); subCtx.lineTo(x, laneBottom); subCtx.stroke(); }
+    pane.ids.forEach((id) => {
+      const s = indicatorSetting(id, 0), plots = indicatorPlots(id, state.data, 0).map((plot) => ({ ...plot, values: sliceIndicatorValues(plot.values, state.viewStart, state.viewEnd, state.data.length) })), finite = plots.flatMap((plot) => plot.values.filter(Number.isFinite)); if (!finite.length) return; let minValue = Math.min(...finite), maxValue = Math.max(...finite);
+      if (id === "RSI") { minValue = 0; maxValue = 100; const yUpper = plotTop + (100 - s.upper) / 100 * plotHeight, yLower = plotTop + (100 - s.lower) / 100 * plotHeight; subCtx.fillStyle = "rgba(168,139,255,.05)"; subCtx.fillRect(0, yUpper, width, yLower - yUpper); }
+      if (id === "MACD") { const symmetric = Math.max(Math.abs(minValue), Math.abs(maxValue)) || 1; minValue = -symmetric; maxValue = symmetric; }
+      const range = maxValue - minValue || 1, yFor = (value) => plotTop + (maxValue - value) / range * plotHeight;
+      const primaryValues = plots[0]?.values || [];
+      if (id === "MACD" || id === "VOL") primaryValues.forEach((value, index) => { if (!Number.isFinite(value)) return; const base = yFor(id === "MACD" ? 0 : minValue), y = yFor(value); subCtx.fillStyle = value >= (id === "MACD" ? 0 : minValue) ? "rgba(31,199,160,.3)" : "rgba(239,91,114,.3)"; subCtx.fillRect(xFor(index) - Math.max(1, slot * .18), Math.min(base, y), Math.max(2, slot * .36), Math.max(1, Math.abs(y - base))); });
+      plots.forEach((plot) => drawPlotSeries(subCtx, plot, xFor, yFor, { plotBottom, baselineY: minValue <= 0 && maxValue >= 0 ? yFor(0) : plotBottom }));
+    });
+  });
+  const activeSub = groups.flatMap((group) => group.ids); subchart.setAttribute("aria-label", `副图指标：${activeSub.map((id) => indicators.find((item) => item.id === id)?.shortName || id).join("、")}；${groups.length} 个窗格`);
+}
+
+function activeChartSymbol() { return state.activeChartSlot === 0 ? state.symbol : state.secondarySymbols[state.activeChartSlot - 1]; }
+function activeChartTimeframe() { return state.activeChartSlot === 0 ? state.timeframe : (state.chartsLinked ? state.timeframe : state.secondaryTimeframes[state.activeChartSlot - 1]); }
+function chartTypeForSlot(slot = state.activeChartSlot) { return slot === 0 ? state.chartType : state.secondaryChartTypes[slot - 1]; }
+function priceStateForSlot(slot = state.activeChartSlot) { return slot === 0 ? { scale: state.priceScale, offset: state.priceOffset } : { scale: state.secondaryPriceScales[slot - 1], offset: state.secondaryPriceOffsets[slot - 1] }; }
+function setPriceStateForSlot(slot, scale, offset, persist = false) {
+  if (slot === 0) { state.priceScale = scale; state.priceOffset = offset; }
+  else { state.secondaryPriceScales[slot - 1] = scale; state.secondaryPriceOffsets[slot - 1] = offset; }
+  if (persist && slot > 0) { localStorage.setItem("northstar.secondaryPriceScales", JSON.stringify(state.secondaryPriceScales)); localStorage.setItem("northstar.secondaryPriceOffsets", JSON.stringify(state.secondaryPriceOffsets)); }
+}
+function clampMiniView(start, end, total = 720) { const width = Math.max(12, Math.min(total + MAX_FUTURE_BARS, end - start)), maxStart = Math.max(0, Math.min(total - 12, total + MAX_FUTURE_BARS - width)), nextStart = Math.max(0, Math.min(maxStart, start)); return { start: nextStart, end: nextStart + width }; }
+function persistSecondaryViews() { localStorage.setItem("northstar.secondaryViews", JSON.stringify(state.secondaryViews)); }
+function miniView(slot) { return state.chartsLinked ? { start: state.viewStart, end: state.viewEnd } : state.secondaryViews[slot - 1]; }
+function updateActiveChartControls() {
+  const symbol = activeChartSymbol(), timeframe = activeChartTimeframe(), item = symbolDefinition(symbol); $("#activeSymbol").textContent = `${item.exchange}: ${item.code}`;
+  $$('[data-timeframe]').forEach((button) => button.classList.toggle("active", button.dataset.timeframe === timeframe)); $$('[data-chart-slot]').forEach((panel) => panel.classList.toggle("active-chart", Number(panel.dataset.chartSlot) === state.activeChartSlot));
+  updateChartTypeUI();
+}
+function setActiveChartSlot(slot) { const panel = $(`[data-chart-slot="${slot}"]`); if (!panel || panel.hidden) slot = 0; const changed = state.activeChartSlot !== slot; state.activeChartSlot = slot; if (changed) { state.pendingPoint = null; state.pendingPoints = []; state.selectedDrawingId = null; renderDrawingEditToolbar(); } localStorage.setItem("northstar.activeChartSlot", String(slot)); updateActiveChartControls(); updateViewportStatus(); updateHistoryButtons(); renderWatchlist(); renderSymbolDetail(); renderObjectTree(); }
+
+function drawMiniChart(entry) {
+  const index = entry.slot - 1, symbol = state.secondarySymbols[index] || symbols[(entry.slot) % symbols.length].code;
+  const timeframe = state.chartsLinked ? state.timeframe : (state.secondaryTimeframes[index] || "1D"), data = dataForSymbol(symbol, timeframe), cacheKey = marketCacheKey(symbol, timeframe); if (!marketDataCache.has(cacheKey) && !marketDataRequests.has(`${cacheKey}|history`)) loadMarketDataForSlot(entry.slot, true);
+  const rect = fitCanvas(entry.canvas, entry.context), width = rect.width, height = rect.height, ctx = entry.context; ctx.clearRect(0, 0, width, height); drawGrid(ctx, width, height, 4, 5);
+  const view = miniView(entry.slot), start = view.start, end = view.end;
+  const visible = data.slice(start, Math.min(data.length, end)); if (!visible.length) return; const viewWidth = end - start; const pad = { top: 16, right: 54, bottom: 17, left: 7 }, plotWidth = width - pad.left - pad.right, activeIds = indicatorStateForSlot(entry.slot).active, subPanes = subPaneGroups(entry.slot), subAreaHeight = subPanes.length ? Math.min(height * .42, Math.max(42, subPanes.length * 38)) : 0, plotHeight = height - pad.top - pad.bottom - subAreaHeight;
+  const low = Math.min(...visible.map((bar) => bar.low)), high = Math.max(...visible.map((bar) => bar.high)), pricePad = (high - low || 1) * .08, autoMin = low - pricePad, autoMax = high + pricePad, autoRange = autoMax - autoMin || 1, priceState = priceStateForSlot(entry.slot), priceRange = autoRange * priceState.scale, priceCenter = (autoMin + autoMax) / 2 + priceState.offset * autoRange, yMin = priceCenter - priceRange / 2, yMax = priceCenter + priceRange / 2; const slot = plotWidth / viewWidth, xFor = (i) => pad.left + i * slot + slot / 2, yFor = (price) => pad.top + (yMax - price) / (yMax - yMin) * plotHeight, candleWidth = Math.max(1, Math.min(5, slot * .62)), chartType = chartTypeForSlot(entry.slot);
+  if (["candles", "hollow"].includes(chartType)) visible.forEach((bar, i) => { const rising = bar.close >= bar.open, color = rising ? themeColor("--green") : themeColor("--red"), x = xFor(i); ctx.strokeStyle = color; ctx.fillStyle = color; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(x + .5, yFor(bar.high)); ctx.lineTo(x + .5, yFor(bar.low)); ctx.stroke(); const top = yFor(Math.max(bar.open, bar.close)), bodyHeight = Math.max(1, Math.abs(yFor(bar.open) - yFor(bar.close))); if (chartType === "hollow" && rising) ctx.strokeRect(x - candleWidth / 2, top, candleWidth, bodyHeight); else ctx.fillRect(x - candleWidth / 2, top, candleWidth, bodyHeight); });
+  if (["line", "area"].includes(chartType)) { ctx.beginPath(); visible.forEach((bar, i) => i ? ctx.lineTo(xFor(i), yFor(bar.close)) : ctx.moveTo(xFor(i), yFor(bar.close))); if (chartType === "area") { ctx.lineTo(xFor(visible.length - 1), pad.top + plotHeight); ctx.lineTo(xFor(0), pad.top + plotHeight); ctx.closePath(); const gradient = ctx.createLinearGradient(0, pad.top, 0, pad.top + plotHeight); gradient.addColorStop(0, "rgba(109,141,255,.24)"); gradient.addColorStop(1, "rgba(109,141,255,.01)"); ctx.fillStyle = gradient; ctx.fill(); ctx.beginPath(); visible.forEach((bar, i) => i ? ctx.lineTo(xFor(i), yFor(bar.close)) : ctx.moveTo(xFor(i), yFor(bar.close))); } ctx.strokeStyle = themeColor("--accent-strong"); ctx.lineWidth = 1.6; ctx.stroke(); }
+  if (indicatorVisible("VOL", entry.slot) && indicatorPane("VOL", entry.slot) === "main") { const maxVolume = Math.max(...visible.map((bar) => bar.volume)); visible.forEach((bar, i) => { const barHeight = bar.volume / maxVolume * Math.min(48, plotHeight * .22); ctx.fillStyle = bar.close >= bar.open ? "rgba(31,199,160,.25)" : "rgba(239,91,114,.25)"; ctx.fillRect(xFor(i) - candleWidth / 2, pad.top + plotHeight - barHeight, candleWidth, barHeight); }); }
+  activeIds.filter((id) => indicatorVisible(id, entry.slot) && indicatorPane(id, entry.slot) === "main" && !["VOL", "BB", "RSI", "MACD"].includes(id)).forEach((id) => indicatorPlots(id, data, entry.slot).forEach((plot) => drawPlotSeries(ctx, { ...plot, values: sliceIndicatorValues(plot.values, start, end, data.length) }, xFor, yFor, { plotBottom: pad.top + plotHeight })));
+  if (indicatorVisible("BB", entry.slot) && indicatorPane("BB", entry.slot) === "main") { const setting = indicatorSetting("BB", entry.slot), average = movingAverage(data, setting.period), upper = [], lower = []; average.forEach((value, i) => { if (value == null) { upper.push(null); lower.push(null); return; } const slice = data.slice(i - setting.period + 1, i + 1).map((bar) => bar.close), deviation = Math.sqrt(slice.reduce((sum, valueAt) => sum + (valueAt - value) ** 2, 0) / setting.period); upper.push(value + deviation * setting.multiplier); lower.push(value - deviation * setting.multiplier); }); drawLineSeries(ctx, sliceIndicatorValues(upper, start, end, data.length), xFor, yFor, setting.color, setting.width, [3, 3]); drawLineSeries(ctx, sliceIndicatorValues(lower, start, end, data.length), xFor, yFor, setting.color, setting.width, [3, 3]); }
+  subPaneLayout(entry.slot, subAreaHeight, pad.top + plotHeight).forEach((pane) => { const laneTop = pane.top, laneHeight = pane.height; ctx.strokeStyle = themeColor("--line-soft"); ctx.beginPath(); ctx.moveTo(0, laneTop + .5); ctx.lineTo(width, laneTop + .5); ctx.stroke(); pane.ids.forEach((id, itemIndex) => { const setting = indicatorSetting(id, entry.slot), plots = indicatorPlots(id, data, entry.slot).map((plot) => ({ ...plot, values: sliceIndicatorValues(plot.values, start, end, data.length) })), finite = plots.flatMap((plot) => plot.values.filter(Number.isFinite)); if (!finite.length) return; let minValue = Math.min(...finite), maxValue = Math.max(...finite); if (id === "RSI") { minValue = 0; maxValue = 100; } if (id === "MACD") { const symmetric = Math.max(Math.abs(minValue), Math.abs(maxValue)) || 1; minValue = -symmetric; maxValue = symmetric; } const range = maxValue - minValue || 1, laneY = (value) => laneTop + 10 + (maxValue - value) / range * Math.max(12, laneHeight - 16), primaryValues = plots[0]?.values || [], laneBottom = laneTop + laneHeight - 6; if (id === "VOL" || id === "MACD") primaryValues.forEach((value, i) => { if (!Number.isFinite(value)) return; const base = laneY(id === "MACD" ? 0 : minValue), valueY = laneY(value); ctx.fillStyle = value >= (id === "MACD" ? 0 : minValue) ? "rgba(31,199,160,.3)" : "rgba(239,91,114,.3)"; ctx.fillRect(xFor(i) - Math.max(1, candleWidth * .35), Math.min(base, valueY), Math.max(1, candleWidth * .7), Math.max(1, Math.abs(valueY - base))); }); plots.forEach((plot) => drawPlotSeries(ctx, plot, xFor, laneY, { plotBottom: laneBottom, baselineY: minValue <= 0 && maxValue >= 0 ? laneY(0) : laneBottom })); ctx.fillStyle = plots[0]?.color || setting.color; ctx.font = "8px ui-monospace, monospace"; ctx.textAlign = "left"; ctx.fillText(`${indicators.find((item) => item.id === id)?.shortName || id} ${Number(finite.at(-1)).toFixed(1)}`, pad.left + 3 + itemIndex * 72, laneTop + 9); }); });
+  drawCustomSignalMarkers(ctx, data, start, end, xFor, yFor, entry.slot, pad.top, pad.top + plotHeight);
+  const drawingMetrics = { pad, slot, xFor, yFor, plotWidth, plotHeight, yMin, yMax, autoMin, autoMax, autoRange, width, height, data, fullData: data, timeframe, viewWidth, visibleStart: start, visibleEnd: end };
+  if (!state.drawingsHidden) state.secondaryDrawings[index].filter((drawing) => (!drawing.symbol || drawing.symbol === symbol) && (!drawing.timeframe || drawing.timeframe === timeframe)).forEach((drawing) => drawDrawingObject(ctx, drawing, drawingMetrics));
+  if (state.activeChartSlot === entry.slot && state.pendingPoints.length) { const pending = state.pendingPoints.map((point) => drawingPointToScreen(point, drawingMetrics)); ctx.save(); ctx.strokeStyle = themeColor("--accent-strong"); ctx.fillStyle = themeColor("--panel"); ctx.setLineDash([4, 3]); ctx.beginPath(); pending.forEach((point, pendingIndex) => pendingIndex ? ctx.lineTo(point.x, point.y) : ctx.moveTo(point.x, point.y)); ctx.stroke(); ctx.setLineDash([]); pending.forEach((point) => { ctx.beginPath(); ctx.arc(point.x, point.y, 4, 0, Math.PI * 2); ctx.fill(); ctx.stroke(); }); ctx.restore(); }
+  const last = data.at(-1), lastY = yFor(last.close); if (lastY >= pad.top && lastY <= pad.top + plotHeight) { ctx.strokeStyle = last.close >= last.open ? themeColor("--green") : themeColor("--red"); ctx.globalAlpha = .45; ctx.setLineDash([2, 3]); ctx.beginPath(); ctx.moveTo(pad.left, lastY); ctx.lineTo(width - pad.right, lastY); ctx.stroke(); ctx.setLineDash([]); ctx.globalAlpha = 1; }
+  if (state.chartsLinked && state.linkedHoverIndex != null) { const localIndex = state.linkedHoverIndex - start; if (localIndex >= 0 && localIndex < viewWidth) { const x = xFor(localIndex); ctx.strokeStyle = themeColor("--muted-2"); ctx.setLineDash([3, 3]); ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, height); ctx.stroke(); ctx.setLineDash([]); } }
+  ctx.fillStyle = themeColor("--muted-2"); ctx.font = "9px ui-monospace, monospace"; ctx.textAlign = "right"; ctx.fillText(formatPrice(yMax), width - 5, pad.top + 3); ctx.fillText(formatPrice(yMin), width - 5, pad.top + plotHeight); ctx.textAlign = "left";
+  entry.metrics = drawingMetrics;
+  const indicatorSummary = activeIds.filter((id) => indicatorVisible(id, entry.slot)).map((id) => indicators.find((item) => item.id === id)?.shortName || id).join(" · "); $(`[data-mini-symbol="${entry.slot}"]`).textContent = symbol; $(`[data-mini-timeframe="${entry.slot}"]`).textContent = indicatorSummary ? `${timeframe} · ${indicatorSummary}` : timeframe;
+}
+
+function drawMiniCharts() { miniCharts.forEach((entry) => { if (!entry.canvas.closest(".mini-chart-panel").hidden) drawMiniChart(entry); }); }
+function updateLayoutUI() {
+  const glyphs = { single: "▣", "split-v": "▥", "split-h": "▤", grid: "▦" }; $("#layoutButton").textContent = glyphs[state.chartLayout] || "▣"; $("#chartGrid").dataset.layout = state.chartLayout;
+  const visibleSlots = { single: 0, "split-v": 1, "split-h": 1, grid: 3 }[state.chartLayout] ?? 0; $$(".mini-chart-panel").forEach((panel) => { panel.hidden = Number(panel.dataset.chartSlot) > visibleSlots; });
+  if (state.activeChartSlot > visibleSlots) { state.activeChartSlot = 0; localStorage.setItem("northstar.activeChartSlot", "0"); }
+  $$('#layoutMenu [data-layout]').forEach((button) => button.classList.toggle("active", button.dataset.layout === state.chartLayout)); $("#linkChartsButton").classList.toggle("active", state.chartsLinked); $("#linkChartsButton").setAttribute("aria-pressed", String(state.chartsLinked));
+  updateActiveChartControls();
+}
+function setChartLayout(layout) { if (!["single", "split-v", "split-h", "grid"].includes(layout)) return; state.chartLayout = layout; localStorage.setItem("northstar.chartLayout", layout); $("#layoutMenu").hidden = true; updateLayoutUI(); setTimeout(redraw, 40); toast(`图表布局：${$(`#layoutMenu [data-layout="${layout}"] b`)?.textContent || layout}`); }
+function cycleMiniSymbol(slot) { const index = slot - 1, current = state.secondarySymbols[index], currentIndex = Math.max(0, symbols.findIndex((item) => item.code === current)), occupied = new Set([state.symbol, ...state.secondarySymbols.filter((_, itemIndex) => itemIndex !== index)]); let next = current; for (let offset = 1; offset <= symbols.length; offset++) { const candidate = symbols[(currentIndex + offset) % symbols.length].code; if (!occupied.has(candidate)) { next = candidate; break; } } state.secondarySymbols[index] = next; setPriceStateForSlot(slot, 1, 0, true); localStorage.setItem("northstar.secondarySymbols", JSON.stringify(state.secondarySymbols)); drawMiniCharts(); loadMarketDataForSlot(slot, true); toast(`图表 ${slot + 1}：${next}`); }
+function promoteMiniChart(slot) {
+  const index = slot - 1, targetSymbol = state.secondarySymbols[index]; if (!targetSymbol) return; const previousSymbol = state.symbol, previousTimeframe = state.timeframe, previousView = { start: state.viewStart, end: state.viewEnd }, previousChartType = state.chartType, previousPriceState = priceStateForSlot(0), previousIndicators = state.activeIndicators, previousIndicatorSettings = state.indicatorSettings, previousDrawings = state.drawings, targetTimeframe = state.chartsLinked ? state.timeframe : (state.secondaryTimeframes[index] || "1D"), targetView = { ...miniView(slot) }, targetChartType = chartTypeForSlot(slot), targetPriceState = priceStateForSlot(slot), targetIndicators = state.secondaryIndicators[index], targetIndicatorSettings = state.secondaryIndicatorSettings[index], targetDrawings = state.secondaryDrawings[index];
+  state.secondarySymbols[index] = previousSymbol; state.secondaryTimeframes[index] = previousTimeframe; state.symbol = targetSymbol; state.timeframe = targetTimeframe; state.data = dataForSymbol(state.symbol, state.timeframe); state.selectedDrawingId = null;
+  state.chartType = targetChartType; state.secondaryChartTypes[index] = previousChartType; setPriceStateForSlot(0, targetPriceState.scale, targetPriceState.offset); setPriceStateForSlot(slot, previousPriceState.scale, previousPriceState.offset, true);
+  state.activeIndicators = targetIndicators; state.indicatorSettings = targetIndicatorSettings; state.secondaryIndicators[index] = previousIndicators; state.secondaryIndicatorSettings[index] = previousIndicatorSettings; [state.subPaneWeights[0], state.subPaneWeights[slot]] = [state.subPaneWeights[slot], state.subPaneWeights[0]]; saveIndicatorState(0); saveIndicatorState(slot); persistSubPaneWeights();
+  state.drawings = targetDrawings; state.secondaryDrawings[index] = previousDrawings; [state.drawingHistories[0], state.drawingHistories[slot]] = [state.drawingHistories[slot], state.drawingHistories[0]]; persistDrawings(0); persistDrawings(slot);
+  if (state.chartsLinked) { const sharedScale = targetPriceState.scale, sharedOffset = targetPriceState.offset; resetViewState(); setPriceStateForSlot(0, sharedScale, sharedOffset); } else { const mainView = clampView(targetView.start, targetView.end); state.viewStart = mainView.start; state.viewEnd = mainView.end; state.secondaryViews[index] = clampMiniView(previousView.start, previousView.end); persistSecondaryViews(); updateViewportStatus(); }
+  localStorage.setItem("northstar.symbol", state.symbol); localStorage.setItem("northstar.timeframe", state.timeframe); localStorage.setItem("northstar.chartType", state.chartType); localStorage.setItem("northstar.secondaryChartTypes", JSON.stringify(state.secondaryChartTypes)); localStorage.setItem("northstar.secondarySymbols", JSON.stringify(state.secondarySymbols)); localStorage.setItem("northstar.secondaryTimeframes", JSON.stringify(state.secondaryTimeframes));
+  state.activeChartSlot = 0; localStorage.setItem("northstar.activeChartSlot", "0"); updateHeader(); updateHistoryButtons(); renderWatchlist(); renderIndicatorStack(); renderDrawingEditToolbar(); renderObjectTree(); redraw(); loadMarketDataForSlot(0, false); loadMarketDataForSlot(slot, false); toast(`${targetSymbol} 已切换到主图`);
+}
+function setMiniView(slot, start, end, persist = false) { const symbol = state.secondarySymbols[slot - 1], timeframe = state.chartsLinked ? state.timeframe : state.secondaryTimeframes[slot - 1], total = dataForSymbol(symbol, timeframe).length, next = clampMiniView(start, end, total); state.secondaryViews[slot - 1] = next; if (persist) persistSecondaryViews(); updateViewportStatus(); drawMiniCharts(); }
+function zoomMiniChart(entry, event) {
+  if (!entry.metrics) return; event.preventDefault(); setActiveChartSlot(entry.slot); const view = miniView(entry.slot), width = view.end - view.start, direction = event.deltaY < 0 ? -1 : 1, amount = Math.max(3, Math.round(width * .12)), nextWidth = Math.max(12, Math.min(entry.metrics.data.length, width + direction * amount)); const rect = entry.canvas.getBoundingClientRect(), ratio = Math.max(0, Math.min(1, (event.clientX - rect.left - entry.metrics.pad.left) / entry.metrics.plotWidth)), anchor = view.start + width * ratio, nextStart = Math.round(anchor - nextWidth * ratio);
+  if (state.chartsLinked) setView(nextStart, nextStart + nextWidth); else setMiniView(entry.slot, nextStart, nextStart + nextWidth, true);
+}
+function moveMiniCrosshair(entry, event) { if (!entry.metrics || entry.interaction) return; const rect = entry.canvas.getBoundingClientRect(), x = event.clientX - rect.left; entry.canvas.classList.toggle("price-axis", x >= entry.metrics.width - entry.metrics.pad.right); const localIndex = Math.max(0, Math.min(entry.metrics.viewWidth - 1, Math.floor((x - entry.metrics.pad.left) / entry.metrics.slot))); state.linkedHoverIndex = entry.metrics.start + localIndex; if (state.chartsLinked) redraw(); }
+function miniEventToDrawingPoint(entry, event, snap = state.magnet) {
+  const metrics = entry.metrics, rect = entry.canvas.getBoundingClientRect(), x = Math.max(metrics.pad.left, Math.min(metrics.pad.left + metrics.plotWidth, event.clientX - rect.left)), y = Math.max(metrics.pad.top, Math.min(metrics.pad.top + metrics.plotHeight, event.clientY - rect.top)), localIndex = Math.max(0, Math.min(metrics.viewWidth - 1, Math.round((x - metrics.pad.left - metrics.slot / 2) / metrics.slot))), index = metrics.visibleStart + localIndex, bar = metrics.data[index]; let price = metrics.yMax - (y - metrics.pad.top) / metrics.plotHeight * (metrics.yMax - metrics.yMin); if (snap && bar) price = [bar.open, bar.high, bar.low, bar.close].reduce((best, value) => Math.abs(value - price) < Math.abs(best - price) ? value : best); return { time: (bar?.time || timeAtIndexInSeries(index, metrics.data, metrics.timeframe)).getTime(), price };
+}
+function hitTestMiniDrawing(entry, x, y) {
+  if (!entry.metrics || state.drawingsHidden) return null; const point = { x, y }, symbol = state.secondarySymbols[entry.slot - 1], timeframe = state.chartsLinked ? state.timeframe : state.secondaryTimeframes[entry.slot - 1], drawings = state.secondaryDrawings[entry.slot - 1].filter((drawing) => (!drawing.symbol || drawing.symbol === symbol) && (!drawing.timeframe || drawing.timeframe === timeframe));
+  for (let i = drawings.length - 1; i >= 0; i--) { const drawing = drawings[i]; if (drawing.hidden) continue; const geometry = drawingScreenGeometry(drawing, entry.metrics); if (drawing.points?.length) { for (let pointIndex = 0; pointIndex < drawing.points.length; pointIndex++) { const handle = drawingPointToScreen(drawing.points[pointIndex], entry.metrics); if (Math.hypot(x - handle.x, y - handle.y) <= 9) return { drawing, part: `point:${pointIndex}` }; } } if (Math.hypot(x - geometry.handle1.x, y - geometry.handle1.y) <= 9) return { drawing, part: "p1" }; if (Math.hypot(x - geometry.handle2.x, y - geometry.handle2.y) <= 9) return { drawing, part: "p2" }; if (drawingSegments(drawing, entry.metrics).some(([a, b]) => distanceToSegment(point, a, b) <= 7)) return { drawing, part: "body" }; }
+  return null;
+}
+function handleMiniDrawingClick(entry, event) {
+  if (state.tool === "cursor" || state.drawingsLocked || !entry.metrics) return; const point = miniEventToDrawingPoint(entry, event), requiredPoints = multiPointRequirements[state.tool], store = state.secondaryDrawings[entry.slot - 1];
+  if (requiredPoints) { state.pendingPoints.push(point); drawMiniCharts(); if (state.pendingPoints.length < requiredPoints) { toast(`${findDrawingTool(state.tool)?.name || "形态"}：已选 ${state.pendingPoints.length}/${requiredPoints} 个点`); return; } const before = drawingSnapshot(entry.slot), points = state.pendingPoints.map((item) => ({ ...item })), drawing = { id: `drawing-${state.nextDrawingId++}`, symbol: activeChartSymbol(), timeframe: activeChartTimeframe(), type: state.tool, p1: points[0], p2: points.at(-1), points, color: "#8aa3ff", width: 1.5, locked: false, hidden: false }; store.push(drawing); state.pendingPoints = []; state.selectedDrawingId = drawing.id; commitDrawingChange(before, entry.slot); renderDrawingEditToolbar(); drawMiniCharts(); if (!state.keepDrawing) selectDrawingTool("cursor"); return; }
+  if (!state.pendingPoint) { state.pendingPoint = point; toast("选择终点"); return; }
+  if (["horizontal", "horizontal-ray", "anchored-vwap", "volume-profile"].includes(state.tool)) point.price = state.pendingPoint.price; if (state.tool === "vertical") point.time = state.pendingPoint.time;
+  const before = drawingSnapshot(entry.slot), drawing = { id: `drawing-${state.nextDrawingId++}`, symbol: activeChartSymbol(), timeframe: activeChartTimeframe(), type: state.tool, p1: state.pendingPoint, p2: point, color: "#8aa3ff", width: 1.5, locked: false, hidden: false }; store.push(drawing); state.pendingPoint = null; state.selectedDrawingId = drawing.id; commitDrawingChange(before, entry.slot); renderDrawingEditToolbar(); drawMiniCharts(); if (!state.keepDrawing) selectDrawingTool("cursor");
+}
+
+function renderWatchlist() {
+  const selectedSymbol = activeChartSymbol(), items = WATCHLIST_CODES.map(symbolDefinition), now = Date.now(), status = $("#watchlistStatus"); $("#watchlistCount").textContent = `${items.length} 个品种`; if (status) { const updated = state.watchlistUpdatedAt ? new Date(state.watchlistUpdatedAt).toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" }) : ""; status.textContent = state.watchlistError ? "报价刷新暂缓" : updated ? `30秒刷新 · ${updated}` : "正在刷新报价…"; status.classList.toggle("negative", Boolean(state.watchlistError)); status.title = state.watchlistError || "自选列表使用批量延迟报价"; }
+  $("#watchlist").innerHTML = items.map((item) => { const flash = watchlistFlashes.get(item.code); if (flash && flash.until <= now) watchlistFlashes.delete(item.code); const flashClass = flash?.until > now ? `quote-${flash.direction}` : ""; return `<button class="watchlist-row ${item.code === selectedSymbol ? "active" : ""} ${flashClass}" data-symbol="${item.code}"><div><strong>${item.code}</strong><small>${item.name}</small></div><span>${formatPrice(item.price)}</span><span class="${item.change >= 0 ? "positive" : "negative"}">${item.change >= 0 ? "+" : ""}${item.change.toFixed(2)}%</span></button>`; }).join("");
+  $$(".watchlist-row").forEach((row) => row.addEventListener("click", () => selectSymbol(row.dataset.symbol)));
+  renderSymbolDetail();
+}
+
+function renderSymbolDetail() {
+  const symbol = activeChartSymbol(), timeframe = activeChartTimeframe(), item = symbolDefinition(symbol), data = state.activeChartSlot === 0 ? state.data : dataForSymbol(symbol, timeframe), last = data.at(-1);
+  $("#detailCode").textContent = `${item.code} · ${timeframe}`; $("#detailExchange").textContent = item.exchange;
+  if (!last) { $("#symbolDetail").innerHTML = ""; return; }
+  const dayRange = last.high - last.low;
+  $("#symbolDetail").innerHTML = `<article class="wide"><small>${item.name}</small><strong>${formatPrice(item.price)} <span class="${item.change >= 0 ? "positive" : "negative"}">${item.change >= 0 ? "+" : ""}${item.change.toFixed(2)}%</span></strong></article>
+    <article><small>开盘</small><strong>${formatPrice(last.open)}</strong></article><article><small>最高</small><strong>${formatPrice(last.high)}</strong></article>
+    <article><small>最低</small><strong>${formatPrice(last.low)}</strong></article><article><small>区间</small><strong>${formatPrice(dayRange)}</strong></article>
+    <article class="wide"><small>成交量</small><strong>${(last.volume / 1e6).toFixed(2)}M</strong></article>`;
+}
+
+function moveDrawingLayer(id, direction) {
+  const slot = state.activeChartSlot, store = drawingStoreForSlot(slot), current = slot === 0 ? store.filter(drawingBelongsToCurrentChart) : store; const position = current.findIndex((item) => item.id === id); if (position < 0) return;
+  let targetPosition = position;
+  if (direction === "forward") targetPosition = Math.min(current.length - 1, position + 1);
+  if (direction === "backward") targetPosition = Math.max(0, position - 1);
+  if (direction === "front") targetPosition = current.length - 1;
+  if (direction === "back") targetPosition = 0;
+  if (targetPosition === position) { toast(direction === "forward" || direction === "front" ? "对象已在最上层" : "对象已在最下层"); return; }
+  const before = drawingSnapshot(slot), target = current[targetPosition], fromIndex = store.findIndex((item) => item.id === id), [drawing] = store.splice(fromIndex, 1), insertAt = store.findIndex((item) => item.id === target.id) + (targetPosition > position ? 1 : 0); store.splice(Math.max(0, insertAt), 0, drawing);
+  commitDrawingChange(before, slot); redraw(); toast(direction === "front" ? "已置于顶层" : direction === "back" ? "已置于底层" : direction === "forward" ? "已上移一层" : "已下移一层");
+}
+
+function cloneSelectedDrawingObject() {
+  const source = selectedDrawing(); if (!source) return; const slot = state.activeChartSlot, store = drawingStoreForSlot(slot), before = drawingSnapshot(slot), metrics = slot === 0 ? chart._metrics : miniCharts[slot - 1]?.metrics, step = timeframeStepMs(activeChartTimeframe()), shift = metrics ? (metrics.yMax - metrics.yMin) * .025 : 1;
+  const clone = structuredClone(source); clone.id = `drawing-${state.nextDrawingId++}`; clone.locked = false;
+  if (clone.points?.length) { clone.points = clone.points.map((point) => ({ time: point.time + step, price: point.price + shift })); clone.p1 = clone.points[0]; clone.p2 = clone.points.at(-1); }
+  else { clone.p1.time += step; clone.p2.time += step; clone.p1.price += shift; clone.p2.price += shift; }
+  store.push(clone); state.selectedDrawingId = clone.id; commitDrawingChange(before, slot); renderDrawingEditToolbar(); redraw(); toast("已复制绘图对象");
+}
+
+function renderObjectTree() {
+  const container = $("#objectTree"); if (!container) return; const currentDrawings = state.activeChartSlot === 0 ? state.drawings.filter(drawingBelongsToCurrentChart) : drawingStoreForSlot().filter((drawing) => (!drawing.symbol || drawing.symbol === activeChartSymbol()) && (!drawing.timeframe || drawing.timeframe === activeChartTimeframe())); const active = indicatorStateForSlot().active.map((id) => indicators.find((item) => item.id === id)).filter(Boolean);
+  const indicatorRows = active.map((item) => { const visible = indicatorVisible(item.id), pane = indicatorPane(item.id); return `<div class="object-row" data-object-indicator="${item.id}"><span class="object-symbol">⌁</span><span class="object-meta"><strong>${escapeHtml(item.shortName)}</strong><small>${indicatorParams(item.id)} · ${indicatorPaneLabel(item.id)}</small></span><span class="object-actions"><button data-object-indicator-pane="${item.id}" title="移动到${pane === "main" ? "副图" : "主图"}">${pane === "main" ? "↓" : "↑"}</button><button data-object-indicator-visible="${item.id}" title="${visible ? "隐藏" : "显示"}">${visible ? "◉" : "○"}</button><button data-object-indicator-settings="${item.id}" title="设置">⚙</button><button data-object-indicator-delete="${item.id}" title="删除">×</button></span></div>`; }).join("");
+  const drawingRows = currentDrawings.slice().reverse().map((drawing) => { const definition = findDrawingTool(drawing.type); return `<div class="object-row ${drawing.id === state.selectedDrawingId ? "selected" : ""}" data-object-drawing="${drawing.id}"><span class="object-symbol">${definition?.glyph || "◇"}</span><span class="object-meta"><strong>${definition?.name || "绘图对象"}</strong><small>${drawing.locked ? "已锁定" : "可编辑"}${drawing.hidden ? " · 已隐藏" : ""}</small></span><span class="object-actions"><button data-object-drawing-backward="${drawing.id}" title="下移一层">↓</button><button data-object-drawing-forward="${drawing.id}" title="上移一层">↑</button><button data-object-drawing-visible="${drawing.id}" title="${drawing.hidden ? "显示" : "隐藏"}">${drawing.hidden ? "○" : "◉"}</button><button data-object-drawing-lock="${drawing.id}" title="${drawing.locked ? "解锁" : "锁定"}">${drawing.locked ? "▣" : "▢"}</button><button data-object-drawing-delete="${drawing.id}" title="删除">×</button></span></div>`; }).join("");
+  container.innerHTML = `<div class="object-group-title">指标 <b>${active.length}</b></div>${indicatorRows || '<div class="object-empty">没有活动指标</div>'}<div class="object-group-title">绘图 <b>${currentDrawings.length}</b></div>${drawingRows || '<div class="object-empty">当前图表还没有绘图</div>'}`;
+  $$('[data-object-indicator-visible]').forEach((button) => button.addEventListener("click", () => toggleIndicatorVisibility(button.dataset.objectIndicatorVisible)));
+  $$('[data-object-indicator-pane]').forEach((button) => button.addEventListener("click", () => { const id = button.dataset.objectIndicatorPane; setIndicatorPane(id, indicatorPane(id) === "main" ? "sub" : "main"); }));
+  $$('[data-object-indicator-settings]').forEach((button) => button.addEventListener("click", () => openIndicatorSettings(button.dataset.objectIndicatorSettings)));
+  $$('[data-object-indicator-delete]').forEach((button) => button.addEventListener("click", () => toggleIndicator(button.dataset.objectIndicatorDelete)));
+  $$('[data-object-drawing]').forEach((row) => row.addEventListener("click", (event) => { if (!event.target.closest("button")) setSelectedDrawing(row.dataset.objectDrawing); }));
+  $$('[data-object-drawing-visible]').forEach((button) => button.addEventListener("click", () => { const slot = state.activeChartSlot, drawing = drawingStoreForSlot(slot).find((item) => item.id === button.dataset.objectDrawingVisible); if (!drawing) return; const before = drawingSnapshot(slot); drawing.hidden = !drawing.hidden; commitDrawingChange(before, slot); redraw(); }));
+  $$('[data-object-drawing-backward]').forEach((button) => button.addEventListener("click", () => moveDrawingLayer(button.dataset.objectDrawingBackward, "backward")));
+  $$('[data-object-drawing-forward]').forEach((button) => button.addEventListener("click", () => moveDrawingLayer(button.dataset.objectDrawingForward, "forward")));
+  $$('[data-object-drawing-lock]').forEach((button) => button.addEventListener("click", () => { const slot = state.activeChartSlot, drawing = drawingStoreForSlot(slot).find((item) => item.id === button.dataset.objectDrawingLock); if (!drawing) return; const before = drawingSnapshot(slot); drawing.locked = !drawing.locked; commitDrawingChange(before, slot); renderDrawingEditToolbar(); redraw(); }));
+  $$('[data-object-drawing-delete]').forEach((button) => button.addEventListener("click", () => { const id = button.dataset.objectDrawingDelete, slot = state.activeChartSlot, before = drawingSnapshot(slot); if (slot === 0) state.drawings = state.drawings.filter((item) => item.id !== id); else state.secondaryDrawings[slot - 1] = state.secondaryDrawings[slot - 1].filter((item) => item.id !== id); if (state.selectedDrawingId === id) state.selectedDrawingId = null; commitDrawingChange(before, slot); renderDrawingEditToolbar(); redraw(); }));
+}
+
+function renderIndicatorStack() {
+  const active = state.activeIndicators.map((id) => indicators.find((item) => item.id === id)).filter(Boolean);
+  $("#indicatorCount").textContent = active.length;
+  $("#indicatorStack").innerHTML = active.length ? active.map((item) => {
+    const settings = indicatorSetting(item.id, 0); const visible = settings.visible !== false; const pane = indicatorPane(item.id, 0);
+    return `<div class="indicator-row ${visible ? "" : "hidden-indicator"}" style="--indicator-color:${settings.color}" data-indicator-row="${item.id}">
+      <span class="indicator-drag" title="拖动排序">⠿</span><i class="indicator-swatch"></i><span class="indicator-name">${escapeHtml(item.shortName)}</span><span class="indicator-params">${indicatorParams(item.id, 0)} · ${indicatorPaneLabel(item.id, 0)}</span>
+      <span class="indicator-actions">
+        <button data-pane-toggle="${item.id}" title="移动到${pane === "main" ? "副图" : "主图"}">${pane === "main" ? "↓" : "↑"}</button>
+        <button data-visibility="${item.id}" title="${visible ? "隐藏" : "显示"}">${visible ? "◉" : "⊘"}</button>
+        ${item.custom ? `<button class="edit-script" data-edit-active-script="${item.id}" title="编辑指标脚本">&lt;/&gt;</button>` : ""}
+        <button data-settings="${item.id}" title="参数设置">⚙</button>
+        <button class="remove-indicator" data-remove="${item.id}" title="删除指标">×</button>
+      </span></div>`;
+  }).join("") : `<div class="indicator-row muted">尚未添加指标</div>`;
+  $$('[data-pane-toggle]').forEach((button) => button.addEventListener("click", () => { const id = button.dataset.paneToggle; setIndicatorPane(id, indicatorPane(id, 0) === "main" ? "sub" : "main", 0); }));
+  $$('[data-visibility]').forEach((button) => button.addEventListener("click", () => toggleIndicatorVisibility(button.dataset.visibility, 0)));
+  $$('[data-edit-active-script]').forEach((button) => button.addEventListener("click", () => openScriptEditor(button.dataset.editActiveScript)));
+  $$('[data-settings]').forEach((button) => button.addEventListener("click", () => openIndicatorSettings(button.dataset.settings, 0)));
+  $$('[data-remove]').forEach((button) => button.addEventListener("click", () => toggleIndicator(button.dataset.remove, 0)));
+  $$('[data-indicator-row]').forEach((row) => {
+    const handle = row.querySelector(".indicator-drag");
+    handle.addEventListener("pointerdown", (event) => { if (event.button !== 0) return; state.indicatorPointerDrag = { id: row.dataset.indicatorRow, changed: false }; row.classList.add("dragging"); row.setPointerCapture?.(event.pointerId); event.preventDefault(); });
+    row.addEventListener("pointermove", (event) => { const drag = state.indicatorPointerDrag; if (!drag) return; const target = document.elementFromPoint(event.clientX, event.clientY)?.closest("[data-indicator-row]"); $$(".indicator-row").forEach((item) => item.classList.toggle("drag-target", item === target && item.dataset.indicatorRow !== drag.id)); if (!target || target.dataset.indicatorRow === drag.id) return; const next = state.activeIndicators.filter((id) => id !== drag.id), targetIndex = next.indexOf(target.dataset.indicatorRow); next.splice(targetIndex < 0 ? next.length : targetIndex, 0, drag.id); state.activeIndicators = next; drag.changed = true; });
+    const finishIndicatorPointerDrag = (event) => { const drag = state.indicatorPointerDrag; if (!drag) return; state.indicatorPointerDrag = null; row.releasePointerCapture?.(event.pointerId); if (drag.changed) { saveIndicatorState(0); renderIndicatorStack(); redraw(); toast("指标顺序已更新"); } else $$(".indicator-row").forEach((item) => item.classList.remove("dragging", "drag-target")); };
+    row.addEventListener("pointerup", finishIndicatorPointerDrag); row.addEventListener("pointercancel", finishIndicatorPointerDrag);
+  });
+  renderObjectTree();
+}
+
+function renderIndicatorList(query = "") {
+  const filtered = indicators.filter((item) => `${item.name}${item.shortName}${item.id}`.toLowerCase().includes(query.toLowerCase()));
+  const store = indicatorStateForSlot(); $("#indicatorList").innerHTML = filtered.map((item) => { const active = store.active.includes(item.id); return `<button class="indicator-item ${active ? "added" : ""}" data-indicator="${item.id}"><span class="indicator-icon">${item.custom ? "&lt;/&gt;" : item.id}</span><span><strong>${escapeHtml(item.name)}</strong><small>${escapeHtml(item.shortName)} ${indicatorParams(item.id)} · ${indicatorPane(item.id) === "main" ? "主图" : "副图"}</small></span>${item.custom ? `<span class="edit-script" data-edit-script="${item.id}">编辑</span>` : ""}<span>${active ? "✓ 已添加" : "＋"}</span></button>`; }).join("");
+  $$("[data-indicator]").forEach((button) => button.addEventListener("click", () => { toggleIndicator(button.dataset.indicator); renderIndicatorList($("#indicatorSearch").value); }));
+  $$('[data-edit-script]').forEach((button) => button.addEventListener("click", (event) => { event.stopPropagation(); openScriptEditor(button.dataset.editScript); }));
+}
+
+const DEFAULT_CUSTOM_SCRIPT = `indicator("彩色均线告警", overlay=true)\n\nfastLength = input("快速周期", 9, min=1, max=100)\nslowLength = input("慢速周期", 21, min=2, max=300)\nshowSignals = input.bool("显示买卖信号", true)\nfastColor = input.color("快线颜色", "#2dd4bf")\nslowColor = input.color("慢线颜色", "#f59e0b")\n\nfast = ema(close, fastLength)\nslow = ema(close, slowLength)\nbuy = crossover(fast, slow)\nsell = crossunder(fast, slow)\n\nplot(fast, fastColor, 2, "line")\nplot(slow, slowColor, 2, "dashed")\nsignal(showSignals && buy, "买", "up", fastColor)\nsignal(showSignals && sell, "卖", "down", "#fb7185")\nalertcondition(showSignals && buy, "均线金叉", "快速均线上穿慢速均线")\nalertcondition(showSignals && sell, "均线死叉", "快速均线下穿慢速均线")`;
+function persistCustomIndicatorScripts() { localStorage.setItem("northstar.customIndicatorScripts", JSON.stringify(customIndicatorScripts)); }
+function showScriptDiagnostic(message, type = "") { const node = $("#scriptDiagnostics"); node.textContent = message; node.className = `script-diagnostics ${type}`.trim(); }
+function openScriptEditor(id = null) {
+  const definition = id ? indicators.find((item) => item.id === id && item.custom) : null; state.scriptTargetId = definition?.id || null;
+  $("#scriptEditorTitle").textContent = definition ? `编辑 · ${definition.name}` : "新建指标脚本"; $("#scriptSource").value = definition?.source || DEFAULT_CUSTOM_SCRIPT;
+  $("#deleteScript").hidden = !definition;
+  showScriptDiagnostic("脚本只在本机运行，不会上传。"); closeModals(); openModal($("#scriptEditorModal"));
+}
+function validateScriptEditor() {
+  try { const result = compileCustomScript($("#scriptSource").value, state.data); showScriptDiagnostic(`检查通过：${result.meta.title} · ${result.meta.overlay ? "主图" : "副图"} · ${result.meta.inputs.length} 个参数 · ${result.plots.length} 条绘图 · ${result.signals.length} 组信号 · ${result.alerts.length} 条告警`, "success"); return result; }
+  catch (error) { showScriptDiagnostic(error.message, "error"); return null; }
+}
+function saveScriptEditor() {
+  const compiled = validateScriptEditor(); if (!compiled) return; const source = $("#scriptSource").value.trim(); let definition = state.scriptTargetId ? indicators.find((item) => item.id === state.scriptTargetId) : null;
+  if (definition) {
+    definition.name = compiled.meta.title; definition.shortName = compiled.meta.title; definition.overlay = compiled.meta.overlay; definition.source = source;
+    const saved = customIndicatorScripts.find((item) => item.id === definition.id); if (saved) Object.assign(saved, { title: compiled.meta.title, overlay: compiled.meta.overlay, source, color: compiled.plots[0].color, updatedAt: Date.now() });
+  } else {
+    const id = `CUSTOM_${Date.now().toString(36).toUpperCase()}`, defaults = { visible: true, pane: compiled.meta.overlay ? "main" : "sub", color: compiled.plots[0].color, width: compiled.plots[0].width, ...Object.fromEntries(compiled.meta.inputs.map((input) => [`input_${input.key}`, input.defaultValue])) };
+    definition = { id, name: compiled.meta.title, shortName: compiled.meta.title, overlay: compiled.meta.overlay, custom: true, source, defaults }; indicators.push(definition);
+    customIndicatorScripts.push({ id, title: compiled.meta.title, overlay: compiled.meta.overlay, source, color: compiled.plots[0].color, updatedAt: Date.now() }); state.scriptTargetId = id;
+  }
+  definition.defaults = { ...definition.defaults, ...Object.fromEntries(compiled.meta.inputs.map((input) => [`input_${input.key}`, input.defaultValue])) };
+  for (let slot = 0; slot < 4; slot++) { const slotStore = indicatorStateForSlot(slot); if (!slotStore.settings[definition.id]) slotStore.settings[definition.id] = { ...definition.defaults }; else compiled.meta.inputs.forEach((input) => { const key = `input_${input.key}`; if (!(key in slotStore.settings[definition.id])) slotStore.settings[definition.id][key] = input.defaultValue; }); }
+  const activeStore = indicatorStateForSlot(); if (!activeStore.active.includes(definition.id)) activeStore.active.push(definition.id); persistCustomIndicatorScripts(); saveIndicatorState(); renderIndicatorStack(); renderObjectTree(); redraw(); closeModals(); toast(`${compiled.meta.title} 已保存并添加到图表`);
+}
+function deleteScriptEditor() {
+  const id = state.scriptTargetId, definition = indicators.find((item) => item.id === id && item.custom); if (!definition || !window.confirm(`删除自定义指标“${definition.name}”？`)) return;
+  const scriptIndex = customIndicatorScripts.findIndex((item) => item.id === id); if (scriptIndex >= 0) customIndicatorScripts.splice(scriptIndex, 1); const definitionIndex = indicators.findIndex((item) => item.id === id); if (definitionIndex >= 0) indicators.splice(definitionIndex, 1);
+  for (let slot = 0; slot < 4; slot++) { const store = indicatorStateForSlot(slot), activeIndex = store.active.indexOf(id); if (activeIndex >= 0) store.active.splice(activeIndex, 1); delete store.settings[id]; saveIndicatorState(slot); }
+  persistCustomIndicatorScripts(); state.scriptTargetId = null; renderIndicatorStack(); renderIndicatorList(); renderObjectTree(); redraw(); closeModals(); toast("自定义指标脚本已删除");
+}
+
+function exportCurrentScript() {
+  const source = $("#scriptSource").value.trim(); if (!source) { showScriptDiagnostic("没有可导出的脚本。", "error"); return; }
+  const compiled = validateScriptEditor(); if (!compiled) return;
+  const filename = `${compiled.meta.title.replace(/[\\/:*?"<>|]+/g, "-") || "northstar-indicator"}.nss`, blob = new Blob([source], { type: "text/plain;charset=utf-8" }), url = URL.createObjectURL(blob), link = document.createElement("a");
+  link.href = url; link.download = filename; document.body.appendChild(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 0); toast(`已导出 ${filename}`);
+}
+function importScriptFile(event) {
+  const file = event.target.files?.[0]; event.target.value = ""; if (!file) return;
+  if (file.size > 256 * 1024) { showScriptDiagnostic("脚本文件不能超过 256 KB。", "error"); return; }
+  const reader = new FileReader(); reader.onload = () => { state.scriptTargetId = null; $("#scriptEditorTitle").textContent = `导入 · ${file.name}`; $("#deleteScript").hidden = true; $("#scriptSource").value = String(reader.result || ""); showScriptDiagnostic("脚本已载入编辑器，保存前请先检查。", "success"); }; reader.onerror = () => showScriptDiagnostic("脚本文件读取失败。", "error"); reader.readAsText(file, "utf-8");
+}
+
+function renderScriptAlertCenter() {
+  const count = state.scriptAlertLog.length, button = $("#scriptAlertButton"), history = $("#scriptAlertHistory");
+  $("#scriptAlertCount").textContent = String(count); button.classList.toggle("has-alerts", count > 0);
+  history.innerHTML = count ? state.scriptAlertLog.map((item) => `<article class="alert-row"><i></i><div><strong>${escapeHtml(item.title)}</strong><small>${escapeHtml(item.indicator)} · ${escapeHtml(item.symbol)} · ${escapeHtml(item.timeframe)} · ${escapeHtml(item.message)}</small></div><time>${new Date(item.triggeredAt).toLocaleString("zh-CN", { hour12: false })}</time></article>`).join("") : `<div class="alert-empty">暂无触发记录。最新一根 K 线满足脚本条件时，每根 K 线最多记录一次。</div>`;
+}
+function evaluateCustomAlerts() {
+  if (!state.data.length || state.dataSource === "正在载入行情") { renderScriptAlertCenter(); return; }
+  const last = state.data.at(-1), store = indicatorStateForSlot(0); let changed = false;
+  store.active.filter((id) => indicatorVisible(id, 0)).forEach((id) => {
+    const definition = indicators.find((item) => item.id === id && item.custom); if (!definition) return;
+    try {
+      const compiled = compileCustomScript(definition.source, state.data, store.settings[id]);
+      compiled.alerts.forEach((alert) => { if (!alert.values.at(-1)) return; const key = `${id}:${alert.title}:${last.time.getTime()}`; if (state.scriptAlertSeen.has(key)) return; state.scriptAlertSeen.add(key); state.scriptAlertLog.unshift({ key, indicator: definition.name, title: alert.title, message: alert.message, symbol: state.symbol, timeframe: state.timeframe, barTime: last.time.getTime(), triggeredAt: Date.now() }); state.scriptAlertLog = state.scriptAlertLog.slice(0, 50); changed = true; toast(`告警 · ${alert.title}：${alert.message}`); });
+    } catch {}
+  });
+  if (changed) localStorage.setItem("northstar.scriptAlertLog", JSON.stringify(state.scriptAlertLog)); renderScriptAlertCenter();
+}
+
+function numberField(label, name, value, min = 1, max = 500, step = 1) {
+  return `<label class="setting-field"><span>${label}</span><input type="number" name="${name}" value="${value}" min="${min}" max="${max}" step="${step}" required></label>`;
+}
+
+function settingsFieldsFor(id, settings, slot = state.activeChartSlot) {
+  let fields = `<label class="setting-field"><span>显示窗格</span><select name="pane"><option value="main" ${indicatorPane(id, slot) === "main" ? "selected" : ""}>主图</option><option value="sub" ${indicatorPane(id, slot) === "sub" ? "selected" : ""}>副图</option></select></label>`;
+  const definition = indicators.find((item) => item.id === id);
+  if (definition?.custom) { try { const symbol = slot === 0 ? state.symbol : state.secondarySymbols[slot - 1], timeframe = slot === 0 ? state.timeframe : (state.chartsLinked ? state.timeframe : state.secondaryTimeframes[slot - 1]), compiled = compileCustomScript(definition.source, dataForSymbol(symbol, timeframe), settings); compiled.meta.inputs.forEach((input) => { if (input.type === "bool") fields += `<label class="setting-field boolean-field"><span>${escapeHtml(input.label)}</span><input type="checkbox" name="input_${input.key}" data-script-bool ${input.value ? "checked" : ""}></label>`; else if (input.type === "color") fields += `<label class="setting-field"><span>${escapeHtml(input.label)}</span><input type="color" name="input_${input.key}" value="${input.value}"></label>`; else fields += numberField(escapeHtml(input.label), `input_${input.key}`, input.value, input.min, input.max, input.step); }); } catch {} return fields + `<div class="setting-note">输入参数可在这里调整；绘图样式、条件、信号和告警由脚本控制。点击指标行的 &lt;/&gt; 可继续编辑源码。</div>`; }
+  if (["MA20", "MA50", "EMA12", "VWAP"].includes(id)) fields += numberField("周期长度", "period", settings.period, 1, 500);
+  if (id === "BB") fields += numberField("周期长度", "period", settings.period, 2, 500) + numberField("标准差倍数", "multiplier", settings.multiplier, .1, 10, .1);
+  if (id === "RSI") fields += numberField("RSI 周期", "period", settings.period, 2, 100) + numberField("超买线", "upper", settings.upper, 1, 99) + numberField("超卖线", "lower", settings.lower, 1, 99);
+  if (id === "MACD") fields += numberField("快速周期", "fast", settings.fast, 1, 200) + numberField("慢速周期", "slow", settings.slow, 2, 500) + numberField("信号周期", "signal", settings.signal, 1, 200);
+  if (id === "VOL") fields += numberField("成交量均线周期", "maPeriod", settings.maPeriod, 1, 500);
+  fields += `<label class="setting-field"><span>线条颜色</span><input type="color" name="color" value="${settings.color}"></label>`;
+  fields += numberField("线条粗细", "width", settings.width, .5, 5, .1);
+  return fields;
+}
+
+function openIndicatorSettings(id, slot = state.activeChartSlot) {
+  const item = indicators.find((entry) => entry.id === id); if (!item) return;
+  state.settingsTarget = id; state.settingsTargetSlot = slot; $("#settingsTitle").textContent = `${item.name} · ${item.shortName} · 图表 ${slot + 1}`;
+  $("#settingsFields").innerHTML = settingsFieldsFor(id, indicatorSetting(id, slot), slot); openModal($("#settingsModal"));
+}
+
+function renderSymbolResultItems(items, loading = false) {
+  $("#symbolResults").innerHTML = items.map((item) => `<button class="symbol-result" data-symbol-result="${item.code}"><span class="indicator-icon">${item.code.replace(/[^A-Z0-9]/gi, "").slice(0, 3)}</span><span><strong>${item.code}</strong><small>${item.name}</small></span><span class="exchange">${item.type || item.exchange}</span></button>`).join("") + (loading ? '<div class="object-empty">正在搜索美股与商品市场…</div>' : items.length ? "" : '<div class="object-empty">没有找到匹配品种</div>');
+  $$('[data-symbol-result]').forEach((button) => button.addEventListener("click", () => { selectSymbol(button.dataset.symbolResult); closeModals(); }));
+}
+async function renderSymbolResults(query = "") {
+  const normalized = query.trim().toLowerCase(), sequence = ++symbolSearchSequence, local = symbols.filter((item) => `${item.code}${item.name}${item.exchange}${item.type || ""}${item.aliases || ""}`.toLowerCase().includes(normalized)).slice(0, 18); renderSymbolResultItems(local, normalized.length > 0);
+  if (!normalized) return;
+  try {
+    const response = await fetch(`/api/search?q=${encodeURIComponent(query.trim())}`), payload = await response.json(); if (sequence !== symbolSearchSequence) return; const remote = (payload.results || []).map((item) => upsertSymbol(item)), seen = new Set(), merged = [...local, ...remote].filter((item) => !seen.has(item.code) && seen.add(item.code)).slice(0, 24); renderSymbolResultItems(merged, false);
+  } catch { if (sequence === symbolSearchSequence) renderSymbolResultItems(local, false); }
+}
+
+function updateHeader() {
+  const item = symbolDefinition(state.symbol), last = state.data.at(-1), meta = marketMetaCache.get(marketCacheKey(state.symbol, state.timeframe)), previous = meta?.regularMarketPreviousClose || item.previousClose, price = last?.close ?? item.price, percent = previous ? (price - previous) / previous * 100 : item.change, absolute = previous ? price - previous : price * percent / (100 + percent || 100); $("#symbolTitle").textContent = item.name; $("#lastPrice").textContent = formatPrice(price);
+  const change = $("#priceChange"); change.textContent = `${absolute >= 0 ? "+" : ""}${absolute.toFixed(2)}  ${percent >= 0 ? "+" : ""}${percent.toFixed(2)}%`; change.className = `price-change ${percent >= 0 ? "positive" : "negative"}`;
+  if (last) $("#ohlc").innerHTML = `<span>开 <b>${formatPrice(last.open)}</b></span><span>高 <b>${formatPrice(last.high)}</b></span><span>低 <b>${formatPrice(last.low)}</b></span><span>收 <b>${formatPrice(last.close)}</b></span>`; updateFeedStatus(); updateCorporateEventsUI(); updateActiveChartControls();
+}
+
+function updateViewportStatus() {
+  const realtime = $("#goRealtime");
+  if (realtime) {
+    const activeView = state.activeChartSlot > 0 && !state.chartsLinked ? miniView(state.activeChartSlot) : { end: state.viewEnd };
+    const miniTotal = state.activeChartSlot > 0 ? dataForSymbol(activeChartSymbol(), activeChartTimeframe()).length : state.data.length, realtimeEnd = (state.activeChartSlot > 0 && !state.chartsLinked ? miniTotal : state.data.length) + REALTIME_MARGIN_BARS;
+    realtime.hidden = Math.abs(activeView.end - realtimeEnd) < 1;
+  }
+  const activePrice = priceStateForSlot(); const price = $("#resetPriceScale"); if (price) price.classList.toggle("active", Math.abs(activePrice.scale - 1) > .001 || Math.abs(activePrice.offset) > .001);
+}
+function updateChartTypeUI() {
+  const activeType = chartTypeForSlot(), glyphs = { candles: "▥", hollow: "♙", line: "⌁", area: "▰" }; $("#chartTypeButton").textContent = glyphs[activeType] || "▥";
+  $$('[data-chart-type]').forEach((button) => button.classList.toggle("active", button.dataset.chartType === activeType));
+}
+function setChartType(type) { if (state.activeChartSlot === 0) { state.chartType = type; localStorage.setItem("northstar.chartType", type); drawChart(); } else { state.secondaryChartTypes[state.activeChartSlot - 1] = type; localStorage.setItem("northstar.secondaryChartTypes", JSON.stringify(state.secondaryChartTypes)); drawMiniCharts(); } updateChartTypeUI(); $("#chartTypeMenu").hidden = true; toast(`图表类型：${$(`[data-chart-type="${type}"] b`)?.textContent || type}`); }
+function resetPriceScale(slot = state.activeChartSlot) { setPriceStateForSlot(slot, 1, 0, true); updateViewportStatus(); slot === 0 ? drawChart() : drawMiniCharts(); }
+function resetViewState(bars = null) { const view = bars == null ? rangeViewForData(state.data) : { start: Math.max(0, state.data.length + REALTIME_MARGIN_BARS - bars), end: state.data.length + REALTIME_MARGIN_BARS }; state.viewStart = view.start; state.viewEnd = view.end; state.hoverIndex = null; state.hoverPoint = null; state.priceScale = 1; state.priceOffset = 0; updateViewportStatus(); }
+function selectSymbol(code) {
+  upsertSymbol(symbolDefinition(code)); if (state.activeChartSlot > 0) { const slot = state.activeChartSlot, index = slot - 1; state.secondarySymbols[index] = code; state.selectedDrawingId = null; renderDrawingEditToolbar(); setPriceStateForSlot(slot, 1, 0, true); localStorage.setItem("northstar.secondarySymbols", JSON.stringify(state.secondarySymbols)); updateActiveChartControls(); renderWatchlist(); renderSymbolDetail(); redraw(); loadMarketDataForSlot(slot, true); toast(`图表 ${slot + 1} 已切换为 ${code}`); return; }
+  state.symbol = code; state.data = dataForSymbol(code, state.timeframe); state.selectedDrawingId = null; resetViewState(); localStorage.setItem("northstar.symbol", code); updateHeader(); renderWatchlist(); renderDrawingEditToolbar(); renderObjectTree(); redraw(); loadMarketDataForSlot(0, true);
+}
+function selectTimeframe(timeframe) {
+  if (state.chartsLinked || state.activeChartSlot === 0) { state.timeframe = timeframe; state.data = dataForSymbol(state.symbol, timeframe); state.selectedDrawingId = null; resetViewState(); localStorage.setItem("northstar.timeframe", timeframe); if (state.chartsLinked) { state.secondaryTimeframes = state.secondaryTimeframes.map(() => timeframe); localStorage.setItem("northstar.secondaryTimeframes", JSON.stringify(state.secondaryTimeframes)); } updateHeader(); renderDrawingEditToolbar(); renderObjectTree(); redraw(); loadMarketDataForSlot(0, true); if (state.chartsLinked) miniCharts.forEach((entry) => loadMarketDataForSlot(entry.slot, true)); return; }
+  const slot = state.activeChartSlot, index = slot - 1, data = dataForSymbol(state.secondarySymbols[index], timeframe), end = data.length + REALTIME_MARGIN_BARS; state.secondaryTimeframes[index] = timeframe; state.secondaryViews[index] = clampMiniView(end - 120, end, data.length); state.selectedDrawingId = null; renderDrawingEditToolbar(); setPriceStateForSlot(slot, 1, 0, true); localStorage.setItem("northstar.secondaryTimeframes", JSON.stringify(state.secondaryTimeframes)); persistSecondaryViews(); updateActiveChartControls(); renderSymbolDetail(); redraw(); loadMarketDataForSlot(slot, true); toast(`图表 ${slot + 1} 周期：${timeframe}`);
+}
+function toggleSessionMode() {
+  state.sessionMode = state.sessionMode === "regular" ? "extended" : "regular";
+  localStorage.setItem("northstar.sessionMode", state.sessionMode);
+  state.data = dataForSymbol(state.symbol, state.timeframe);
+  resetViewState(); updateHeader(); redraw();
+  loadMarketDataForSlot(0, true);
+  miniCharts.forEach((entry) => loadMarketDataForSlot(entry.slot, true));
+  toast(state.sessionMode === "extended" ? "正在重取扩展时段 K 线（ETH）" : "正在重取常规时段 K 线（RTH）");
+}
+function toggleIndicator(id, slot = state.activeChartSlot) {
+  const store = indicatorStateForSlot(slot), index = store.active.indexOf(id); index >= 0 ? store.active.splice(index, 1) : store.active.push(id);
+  if (!store.settings[id]) store.settings[id] = { ...indicators.find((item) => item.id === id).defaults };
+  saveIndicatorState(slot); renderIndicatorStack(); renderObjectTree(); redraw();
+}
+function toggleIndicatorVisibility(id, slot = state.activeChartSlot) {
+  const store = indicatorStateForSlot(slot); store.settings[id].visible = !indicatorVisible(id, slot); saveIndicatorState(slot); renderIndicatorStack(); renderObjectTree(); redraw();
+}
+function redraw() { drawChart(); drawSubchart(); drawMiniCharts(); evaluateCustomAlerts(); }
+function openModal(modal) { modal.hidden = false; setTimeout(() => modal.querySelector("input")?.focus(), 30); }
+function closeModals() { $$(".modal-backdrop").forEach((modal) => modal.hidden = true); }
+function toast(message) { const node = $("#toast"); node.textContent = message; node.classList.add("show"); clearTimeout(toast.timer); toast.timer = setTimeout(() => node.classList.remove("show"), 1800); }
+function closeChartContextMenu() { $("#chartContextMenu").hidden = true; }
+function openChartContextMenu(event, drawing = null) {
+  const menu = $("#chartContextMenu"); const definition = drawing ? findDrawingTool(drawing.type) : null, slot = state.activeChartSlot;
+  menu.innerHTML = drawing ? `<div class="context-menu-title">${definition?.name || "绘图对象"}</div>
+    <button data-context-action="lock"><span>${drawing.locked ? "▣" : "▢"}</span><b>${drawing.locked ? "解锁对象" : "锁定对象"}</b></button>
+    <button data-context-action="clone"><span>⧉</span><b>复制对象</b><kbd>Ctrl+D</kbd></button>
+    <div class="context-menu-separator"></div>
+    <button data-context-action="forward"><span>↑</span><b>上移一层</b></button><button data-context-action="backward"><span>↓</span><b>下移一层</b></button>
+    <button data-context-action="front"><span>⇈</span><b>置于顶层</b></button><button data-context-action="back"><span>⇊</span><b>置于底层</b></button>
+    <div class="context-menu-separator"></div><button class="danger" data-context-action="delete"><span>⌫</span><b>删除对象</b><kbd>Del</kbd></button>`
+    : `<div class="context-menu-title">图表 ${slot + 1} · ${activeChartSymbol()}</div><button data-context-action="reset-view"><span>⌗</span><b>复位图表视图</b></button><button data-context-action="realtime"><span>↦</span><b>回到实时</b></button><button data-context-action="reset-price"><span>↕</span><b>恢复自动价格刻度</b></button><div class="context-menu-separator"></div><button data-context-action="toggle-drawings"><span>◉</span><b>${state.drawingsHidden ? "显示全部绘图" : "隐藏全部绘图"}</b></button><button class="danger" data-context-action="clear"><span>⌫</span><b>清除当前图表绘图</b></button>`;
+  menu.hidden = false; const margin = 8, rect = menu.getBoundingClientRect(); menu.style.left = `${Math.max(margin, Math.min(window.innerWidth - rect.width - margin, event.clientX))}px`; menu.style.top = `${Math.max(margin, Math.min(window.innerHeight - rect.height - margin, event.clientY))}px`;
+}
+function resetActiveChartView() {
+  const slot = state.activeChartSlot; if (slot === 0 || state.chartsLinked) setVisibleBars(120); else { const end = dataForSymbol(activeChartSymbol(), activeChartTimeframe()).length + REALTIME_MARGIN_BARS; setMiniView(slot, end - 120, end, true); }
+  resetPriceScale(slot);
+}
+function goActiveChartRealtime() {
+  const slot = state.activeChartSlot; if (slot === 0 || state.chartsLinked) { const width = state.viewEnd - state.viewStart, end = state.data.length + REALTIME_MARGIN_BARS; setView(end - width, end); }
+  else { const view = miniView(slot), width = view.end - view.start, end = dataForSymbol(activeChartSymbol(), activeChartTimeframe()).length + REALTIME_MARGIN_BARS; setMiniView(slot, end - width, end, true); }
+}
+function runChartContextAction(action) {
+  const drawing = selectedDrawing(), slot = state.activeChartSlot; closeChartContextMenu();
+  if (action === "lock" && drawing) { const before = drawingSnapshot(slot); drawing.locked = !drawing.locked; commitDrawingChange(before, slot); renderDrawingEditToolbar(); redraw(); toast(drawing.locked ? "对象已锁定" : "对象已解锁"); }
+  if (action === "clone") cloneSelectedDrawingObject();
+  if (["forward", "backward", "front", "back"].includes(action) && drawing) moveDrawingLayer(drawing.id, action);
+  if (action === "delete") deleteSelectedDrawing();
+  if (action === "reset-view") { resetActiveChartView(); toast(`图表 ${slot + 1}：视图已复位`); }
+  if (action === "realtime") { goActiveChartRealtime(); toast(`图表 ${slot + 1}：已回到最新 K 线`); }
+  if (action === "reset-price") { resetPriceScale(slot); toast(`图表 ${slot + 1}：价格刻度已恢复自动`); }
+  if (action === "toggle-drawings") { state.drawingsHidden = !state.drawingsHidden; updateGlobalToolButtons(); redraw(); toast(state.drawingsHidden ? "已隐藏全部绘图" : "已显示全部绘图"); }
+  if (action === "clear") $("#clearDrawings").click();
+}
+
+chart.addEventListener("mousemove", (event) => {
+  if (!chart._metrics || state.isPanning || state.drawingInteraction || state.axisInteraction) return; const rect = chart.getBoundingClientRect(); const x = event.clientX - rect.left, y = event.clientY - rect.top; const overTimeAxis = y >= chart._metrics.height - chart._metrics.pad.bottom, overPriceAxis = !overTimeAxis && x >= chart._metrics.width - chart._metrics.pad.right; chart.classList.toggle("axis-time-hover", overTimeAxis); chart.classList.toggle("axis-price-hover", overPriceAxis); const visibleCount = state.viewEnd - state.viewStart; const localIndex = Math.max(0, Math.min(visibleCount - 1, Math.floor((x - chart._metrics.pad.left) / chart._metrics.slot))); const index = state.viewStart + localIndex; state.hoverIndex = index; state.linkedHoverIndex = index; state.hoverPoint = { x: Math.max(chart._metrics.pad.left, Math.min(chart._metrics.pad.left + chart._metrics.plotWidth, x)), y: Math.max(chart._metrics.pad.top, Math.min(chart._metrics.pad.top + chart._metrics.plotHeight, y)) };
+  const bar = state.data[index], eventMarker = hitTestCorporateEvent(x, y); const hoverTime = bar?.time || timeAtDataIndex(index); const tooltip = $("#chartTooltip"); tooltip.hidden = false; tooltip.style.left = `${Math.min(rect.width - 155, x + 13)}px`; tooltip.style.top = `${Math.max(8, event.clientY - rect.top - 65)}px`; tooltip.innerHTML = eventMarker ? `<b>${corporateEventLabel(eventMarker.event)}</b><br>${new Date(eventMarker.event.time).toLocaleDateString("zh-CN")}<br><span class="muted">公司事件 · Yahoo Finance</span>` : bar ? `<b>${bar.time.toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}</b><br>开 ${formatPrice(bar.open)}　高 ${formatPrice(bar.high)}<br>低 ${formatPrice(bar.low)}　收 ${formatPrice(bar.close)}<br>量 ${(bar.volume / 1e6).toFixed(2)}M` : `<b>${hoverTime.toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}</b><br>未来时间区域`; redraw();
+});
+chart.addEventListener("mouseleave", () => { state.hoverIndex = null; state.hoverPoint = null; state.linkedHoverIndex = null; chart.classList.remove("axis-time-hover", "axis-price-hover"); $("#chartTooltip").hidden = true; redraw(); });
+chart.addEventListener("wheel", (event) => {
+  event.preventDefault(); if (!chart._metrics || state.tool !== "cursor") return;
+  const currentWidth = state.viewEnd - state.viewStart; const direction = event.deltaY < 0 ? -1 : 1; const amount = Math.max(3, Math.round(currentWidth * .12)); const nextWidth = Math.max(12, Math.min(state.data.length, currentWidth + direction * amount));
+  const rect = chart.getBoundingClientRect(); const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left - chart._metrics.pad.left) / chart._metrics.plotWidth)); const anchor = state.viewStart + currentWidth * ratio; const nextStart = Math.round(anchor - nextWidth * ratio);
+  setView(nextStart, nextStart + nextWidth);
+}, { passive: false });
+chart.addEventListener("pointerdown", (event) => {
+  if (event.button === 0) setActiveChartSlot(0); if (event.button !== 0 || state.tool !== "cursor" || !chart._metrics) return;
+  const rect = chart.getBoundingClientRect(); const localX = event.clientX - rect.left, localY = event.clientY - rect.top; const metrics = chart._metrics;
+  if (localY >= metrics.height - metrics.pad.bottom) {
+    const width = state.viewEnd - state.viewStart; const ratio = Math.max(0, Math.min(1, (localX - metrics.pad.left) / metrics.plotWidth)); state.axisInteraction = { type: "time", originX: event.clientX, width, start: state.viewStart, anchor: state.viewStart + width * ratio, ratio };
+    chart.classList.add("time-scaling"); chart.setPointerCapture?.(event.pointerId); $("#chartTooltip").hidden = true; return;
+  }
+  if (localX >= metrics.width - metrics.pad.right) {
+    state.axisInteraction = { type: "price", originY: event.clientY, scale: state.priceScale, offset: state.priceOffset };
+    chart.classList.add("price-scaling"); chart.setPointerCapture?.(event.pointerId); $("#chartTooltip").hidden = true; return;
+  }
+  const eventMarker = hitTestCorporateEvent(localX, localY);
+  if (eventMarker) { toast(`${new Date(eventMarker.event.time).toLocaleDateString("zh-CN")} · ${corporateEventLabel(eventMarker.event)}`); return; }
+  const hit = hitTestDrawing(localX, localY);
+  if (hit) {
+    setSelectedDrawing(hit.drawing.id); if (hit.drawing.locked || state.drawingsLocked) return;
+    state.drawingInteraction = { drawingId: hit.drawing.id, part: hit.part, startPoint: eventToDrawingPoint(event, false), before: drawingSnapshot(), originalP1: { ...hit.drawing.p1 }, originalP2: { ...hit.drawing.p2 }, originalPoints: hit.drawing.points?.map((point) => ({ ...point })) || null, moved: false };
+    chart.classList.add("editing-drawing"); chart.setPointerCapture?.(event.pointerId); $("#chartTooltip").hidden = true; return;
+  }
+  state.isPanning = true; state.panOrigin = { x: event.clientX, start: state.viewStart, end: state.viewEnd, moved: false }; chart.classList.add("panning"); chart.setPointerCapture?.(event.pointerId); $("#chartTooltip").hidden = true;
+});
+chart.addEventListener("pointermove", (event) => {
+  if (state.axisInteraction && chart._metrics) {
+    const interaction = state.axisInteraction;
+    if (interaction.type === "price") state.priceScale = Math.max(.18, Math.min(8, interaction.scale * Math.exp((event.clientY - interaction.originY) * .006)));
+    if (interaction.type === "time") { const nextWidth = Math.max(12, Math.min(state.data.length, Math.round(interaction.width * Math.exp(-(event.clientX - interaction.originX) * .006)))); const next = clampView(Math.round(interaction.anchor - nextWidth * interaction.ratio), Math.round(interaction.anchor + nextWidth * (1 - interaction.ratio))); state.viewStart = next.start; state.viewEnd = next.end; }
+    state.hoverIndex = null; state.hoverPoint = null; updateViewportStatus(); redraw(); return;
+  }
+  if (state.drawingInteraction && chart._metrics) {
+    const interaction = state.drawingInteraction; const drawing = state.drawings.find((item) => item.id === interaction.drawingId); if (!drawing) return;
+    const point = eventToDrawingPoint(event, interaction.part !== "body" && state.magnet);
+    if (interaction.part.startsWith("point:")) { const pointIndex = Number(interaction.part.split(":")[1]); drawing.points[pointIndex] = point; drawing.p1 = drawing.points[0]; drawing.p2 = drawing.points.at(-1); }
+    else if (interaction.part === "p1" || interaction.part === "p2") drawing[interaction.part] = point;
+    else { const timeDelta = point.time - interaction.startPoint.time, priceDelta = point.price - interaction.startPoint.price; drawing.p1 = { time: interaction.originalP1.time + timeDelta, price: interaction.originalP1.price + priceDelta }; drawing.p2 = { time: interaction.originalP2.time + timeDelta, price: interaction.originalP2.price + priceDelta }; if (interaction.originalPoints) drawing.points = interaction.originalPoints.map((item) => ({ time: item.time + timeDelta, price: item.price + priceDelta })); }
+    interaction.moved = true; drawChart(); return;
+  }
+  if (!state.isPanning || !state.panOrigin || !chart._metrics) return;
+  // 与 TradingView 一致：画布向右拖，视窗向历史方向（更小索引）移动。
+  const deltaBars = Math.round((state.panOrigin.x - event.clientX) / chart._metrics.slot); if (Math.abs(event.clientX - state.panOrigin.x) > 3) state.panOrigin.moved = true; const next = clampView(state.panOrigin.start + deltaBars, state.panOrigin.end + deltaBars); state.viewStart = next.start; state.viewEnd = next.end; state.hoverIndex = null; state.hoverPoint = null; updateViewportStatus(); redraw();
+});
+function finishPointerAction(event) {
+  if (state.axisInteraction) { state.axisInteraction = null; chart.classList.remove("price-scaling", "time-scaling"); updateViewportStatus(); if (event?.pointerId != null) chart.releasePointerCapture?.(event.pointerId); return; }
+  if (state.drawingInteraction) { const interaction = state.drawingInteraction; state.drawingInteraction = null; chart.classList.remove("editing-drawing"); if (interaction.moved) commitDrawingChange(interaction.before); renderDrawingEditToolbar(); drawChart(); if (event?.pointerId != null) chart.releasePointerCapture?.(event.pointerId); return; }
+  if (!state.isPanning) return; const moved = state.panOrigin?.moved; state.isPanning = false; state.panOrigin = null; chart.classList.remove("panning"); if (!moved) setSelectedDrawing(null); if (event?.pointerId != null) chart.releasePointerCapture?.(event.pointerId);
+}
+chart.addEventListener("pointerup", finishPointerAction); chart.addEventListener("pointercancel", finishPointerAction);
+chart.addEventListener("dblclick", (event) => {
+  if (state.tool !== "cursor" || !chart._metrics) return; const rect = chart.getBoundingClientRect(); const x = event.clientX - rect.left, y = event.clientY - rect.top;
+  if (x >= chart._metrics.width - chart._metrics.pad.right) { resetPriceScale(); toast("价格刻度已恢复自动"); return; }
+  if (y >= chart._metrics.height - chart._metrics.pad.bottom) { setVisibleBars(120); toast("时间刻度已复位"); return; }
+  setVisibleBars(120); resetPriceScale(); toast("图表视图已复位");
+});
+chart.addEventListener("contextmenu", (event) => {
+  event.preventDefault(); if (!chart._metrics) return; const rect = chart.getBoundingClientRect(); const hit = hitTestDrawing(event.clientX - rect.left, event.clientY - rect.top);
+  if (hit) setSelectedDrawing(hit.drawing.id); else setSelectedDrawing(null); openChartContextMenu(event, hit?.drawing || null);
+});
+chart.addEventListener("click", (event) => {
+  if (state.tool === "cursor" || state.drawingsLocked || !chart._metrics) return; const point = eventToDrawingPoint(event);
+  const requiredPoints = multiPointRequirements[state.tool];
+  if (requiredPoints) {
+    state.pendingPoints.push(point); drawChart();
+    if (state.pendingPoints.length < requiredPoints) { toast(`${findDrawingTool(state.tool)?.name || "形态"}：已选 ${state.pendingPoints.length}/${requiredPoints} 个点`); return; }
+    const before = drawingSnapshot(), points = state.pendingPoints.map((item) => ({ ...item })); const drawing = { id: `drawing-${state.nextDrawingId++}`, symbol: state.symbol, timeframe: state.timeframe, type: state.tool, p1: points[0], p2: points.at(-1), points, color: "#8aa3ff", width: 1.5, locked: false, hidden: false };
+    state.drawings.push(drawing); state.pendingPoints = []; state.selectedDrawingId = drawing.id; commitDrawingChange(before); renderDrawingEditToolbar(); drawChart(); if (!state.keepDrawing) selectDrawingTool("cursor"); return;
+  }
+  if (!state.pendingPoint) { state.pendingPoint = point; toast("选择终点"); return; }
+  if (["horizontal", "horizontal-ray", "anchored-vwap", "volume-profile"].includes(state.tool)) point.price = state.pendingPoint.price;
+  if (state.tool === "vertical") point.time = state.pendingPoint.time;
+  const before = drawingSnapshot(); const drawing = { id: `drawing-${state.nextDrawingId++}`, symbol: state.symbol, timeframe: state.timeframe, type: state.tool, p1: state.pendingPoint, p2: point, color: "#8aa3ff", width: 1.5, locked: false, hidden: false };
+  state.drawings.push(drawing); state.pendingPoint = null; state.pendingPoints = []; state.selectedDrawingId = drawing.id; commitDrawingChange(before); renderDrawingEditToolbar(); drawChart();
+  if (!state.keepDrawing) selectDrawingTool("cursor");
+});
+
+function findDrawingTool(id) {
+  for (const [family, definition] of Object.entries(drawingFamilies)) {
+    for (const section of definition.sections) {
+      const tool = section.tools.find((item) => item.id === id);
+      if (tool) return { family, ...tool };
+    }
+  }
+  return null;
+}
+
+function closeDrawingMenu() {
+  $("#drawingMenu").hidden = true;
+  $$('[data-family-row]').forEach((row) => row.classList.remove("menu-open"));
+}
+
+function selectDrawingTool(id, family = null) {
+  const definition = findDrawingTool(id);
+  state.tool = id; state.pendingPoint = null; state.pendingPoints = []; state.drawingFamily = family || definition?.family || null;
+  $$('[data-tool]').forEach((button) => button.classList.toggle("active", button.dataset.tool === id));
+  if (definition) {
+    const primary = $(`[data-family-row="${definition.family}"] .family-primary`);
+    const icon = $(`[data-family-icon="${definition.family}"]`);
+    if (primary && icon) { primary.dataset.tool = id; primary.title = definition.name; icon.textContent = definition.glyph; primary.classList.add("active"); }
+  }
+  chart.classList.toggle("pan-ready", id === "cursor"); closeDrawingMenu();
+  const required = multiPointRequirements[id]; toast(id === "cursor" ? "光标模式：拖动平移，滚轮缩放" : `${definition?.name || id}：在图表上选择${required ? `${required}个` : "两个"}点`);
+}
+
+function renderDrawingMenu(family) {
+  const definition = drawingFamilies[family]; if (!definition) return;
+  state.drawingFamily = family; $("#drawingMenuTitle").textContent = definition.title;
+  $("#drawingMenuList").innerHTML = definition.sections.map((section) => `
+    <div class="drawing-section-title">${section.title}</div>
+    ${section.tools.map((tool) => `<div class="drawing-tool-row ${state.tool === tool.id ? "selected" : ""}" data-select-drawing="${tool.id}">
+      <span class="tool-glyph">${tool.glyph}</span><span>${tool.name}</span><span class="shortcut">${tool.shortcut || ""}</span>
+      <button class="favorite-tool ${state.drawingFavorites.includes(tool.id) ? "on" : ""}" data-favorite-drawing="${tool.id}" title="收藏">★</button>
+    </div>`).join("")}`).join("") + `<div class="drawing-menu-note">工具采用“家族入口 → 二级选择 → 收藏”的结构；当前原型先打通选择、绘制和状态持久化。</div>`;
+  $("#drawingMenu").hidden = false; $$('[data-family-row]').forEach((row) => row.classList.toggle("menu-open", row.dataset.familyRow === family));
+}
+
+function updateGlobalToolButtons() {
+  const flags = { magnet: state.magnet, keep: state.keepDrawing, lock: state.drawingsLocked, hide: state.drawingsHidden };
+  $$('[data-global-tool]').forEach((button) => { const on = flags[button.dataset.globalTool]; button.classList.toggle("active", on); button.setAttribute("aria-pressed", String(on)); });
+}
+
+$("#indicatorButton").addEventListener("click", () => { renderIndicatorList(); openModal($("#indicatorModal")); });
+$("#openScriptEditor").addEventListener("click", () => openScriptEditor());
+$("#loadScriptExample").addEventListener("click", () => { $("#scriptSource").value = DEFAULT_CUSTOM_SCRIPT; showScriptDiagnostic("已载入彩色均线告警示例，点击“检查脚本”可先验证。"); });
+$("#importScript").addEventListener("click", () => $("#scriptFileInput").click());
+$("#scriptFileInput").addEventListener("change", importScriptFile);
+$("#exportScript").addEventListener("click", exportCurrentScript);
+$("#checkScript").addEventListener("click", validateScriptEditor);
+$("#saveScript").addEventListener("click", saveScriptEditor);
+$("#deleteScript").addEventListener("click", deleteScriptEditor);
+$("#scriptAlertButton").addEventListener("click", () => { renderScriptAlertCenter(); openModal($("#scriptAlertModal")); });
+$("#clearScriptAlerts").addEventListener("click", () => { state.scriptAlertLog = []; state.scriptAlertSeen.clear(); localStorage.removeItem("northstar.scriptAlertLog"); renderScriptAlertCenter(); toast("本地告警记录已清空"); });
+$("#layoutButton").addEventListener("click", (event) => { event.stopPropagation(); $("#layoutMenu").hidden = !$("#layoutMenu").hidden; updateLayoutUI(); });
+$$("#layoutMenu [data-layout]").forEach((button) => button.addEventListener("click", () => setChartLayout(button.dataset.layout)));
+$("#linkChartsButton").addEventListener("click", () => { state.chartsLinked = !state.chartsLinked; localStorage.setItem("northstar.chartsLinked", String(state.chartsLinked)); updateLayoutUI(); redraw(); toast(state.chartsLinked ? "图表联动已开启" : "图表联动已关闭"); });
+$$("[data-chart-slot]").forEach((panel) => panel.addEventListener("pointerdown", () => setActiveChartSlot(Number(panel.dataset.chartSlot)), { capture: true }));
+$$('[data-mini-cycle]').forEach((button) => button.addEventListener("click", (event) => { event.stopPropagation(); cycleMiniSymbol(Number(button.dataset.miniCycle)); }));
+miniCharts.forEach((entry) => {
+  entry.canvas.addEventListener("click", (event) => { setActiveChartSlot(entry.slot); handleMiniDrawingClick(entry, event); });
+  entry.canvas.addEventListener("contextmenu", (event) => { event.preventDefault(); if (!entry.metrics) return; setActiveChartSlot(entry.slot); const rect = entry.canvas.getBoundingClientRect(), hit = hitTestMiniDrawing(entry, event.clientX - rect.left, event.clientY - rect.top); if (hit) setSelectedDrawing(hit.drawing.id); else setSelectedDrawing(null); openChartContextMenu(event, hit?.drawing || null); });
+  entry.canvas.addEventListener("dblclick", (event) => { if (!entry.metrics) return; const rect = entry.canvas.getBoundingClientRect(); if (event.clientX - rect.left >= entry.metrics.width - entry.metrics.pad.right) { resetPriceScale(entry.slot); toast("价格刻度已恢复自动"); return; } promoteMiniChart(entry.slot); });
+  entry.canvas.addEventListener("wheel", (event) => zoomMiniChart(entry, event), { passive: false });
+  entry.canvas.addEventListener("pointerdown", (event) => { if (event.button !== 0 || !entry.metrics) return; setActiveChartSlot(entry.slot); if (state.tool !== "cursor") return; const rect = entry.canvas.getBoundingClientRect(), localX = event.clientX - rect.left, localY = event.clientY - rect.top, view = miniView(entry.slot), priceState = priceStateForSlot(entry.slot); if (localX >= entry.metrics.width - entry.metrics.pad.right) entry.interaction = { type: "price", originY: event.clientY, scale: priceState.scale, offset: priceState.offset, moved: false }; else { const hit = hitTestMiniDrawing(entry, localX, localY); if (hit) { setSelectedDrawing(hit.drawing.id); if (hit.drawing.locked || state.drawingsLocked) return; entry.interaction = { type: "drawing", drawingId: hit.drawing.id, part: hit.part, startPoint: miniEventToDrawingPoint(entry, event, false), before: drawingSnapshot(entry.slot), originalP1: { ...hit.drawing.p1 }, originalP2: { ...hit.drawing.p2 }, originalPoints: hit.drawing.points?.map((point) => ({ ...point })) || null, moved: false }; } else entry.interaction = { type: "pan", originX: event.clientX, start: view.start, end: view.end, moved: false }; } entry.canvas.setPointerCapture?.(event.pointerId); event.preventDefault(); });
+  entry.canvas.addEventListener("pointermove", (event) => { if (!entry.interaction || !entry.metrics) { moveMiniCrosshair(entry, event); return; } if (entry.interaction.type === "price") { if (Math.abs(event.clientY - entry.interaction.originY) > 3) entry.interaction.moved = true; const scale = Math.max(.18, Math.min(8, entry.interaction.scale * Math.exp((event.clientY - entry.interaction.originY) * .006))); setPriceStateForSlot(entry.slot, scale, entry.interaction.offset); updateViewportStatus(); drawMiniCharts(); return; } if (entry.interaction.type === "drawing") { const interaction = entry.interaction, drawing = state.secondaryDrawings[entry.slot - 1].find((item) => item.id === interaction.drawingId); if (!drawing) return; const point = miniEventToDrawingPoint(entry, event, interaction.part !== "body" && state.magnet); if (interaction.part.startsWith("point:")) { const pointIndex = Number(interaction.part.split(":")[1]); drawing.points[pointIndex] = point; drawing.p1 = drawing.points[0]; drawing.p2 = drawing.points.at(-1); } else if (interaction.part === "p1" || interaction.part === "p2") drawing[interaction.part] = point; else { const timeDelta = point.time - interaction.startPoint.time, priceDelta = point.price - interaction.startPoint.price; drawing.p1 = { time: interaction.originalP1.time + timeDelta, price: interaction.originalP1.price + priceDelta }; drawing.p2 = { time: interaction.originalP2.time + timeDelta, price: interaction.originalP2.price + priceDelta }; if (interaction.originalPoints) drawing.points = interaction.originalPoints.map((item) => ({ time: item.time + timeDelta, price: item.price + priceDelta })); } interaction.moved = true; drawMiniCharts(); return; } const deltaBars = Math.round((entry.interaction.originX - event.clientX) / entry.metrics.slot); if (Math.abs(event.clientX - entry.interaction.originX) > 3) entry.interaction.moved = true; if (state.chartsLinked) { const next = clampView(entry.interaction.start + deltaBars, entry.interaction.end + deltaBars); state.viewStart = next.start; state.viewEnd = next.end; updateViewportStatus(); redraw(); } else setMiniView(entry.slot, entry.interaction.start + deltaBars, entry.interaction.end + deltaBars); });
+  const finishMiniPointer = (event) => { if (!entry.interaction) return; const moved = entry.interaction.moved, type = entry.interaction.type, before = entry.interaction.before; entry.interaction = null; if (moved && type === "price") setPriceStateForSlot(entry.slot, state.secondaryPriceScales[entry.slot - 1], state.secondaryPriceOffsets[entry.slot - 1], true); if (!state.chartsLinked && moved && type === "pan") persistSecondaryViews(); if (moved && type === "drawing") commitDrawingChange(before, entry.slot); if (event?.pointerId != null) entry.canvas.releasePointerCapture?.(event.pointerId); redraw(); };
+  entry.canvas.addEventListener("pointerup", finishMiniPointer); entry.canvas.addEventListener("pointercancel", finishMiniPointer);
+  entry.canvas.addEventListener("mouseleave", () => { entry.canvas.classList.remove("price-axis"); if (!entry.interaction) { state.linkedHoverIndex = null; if (state.chartsLinked) redraw(); } });
+});
+$("#chartTypeButton").addEventListener("click", (event) => { event.stopPropagation(); $("#chartTypeMenu").hidden = !$("#chartTypeMenu").hidden; updateChartTypeUI(); });
+$$('[data-chart-type]').forEach((button) => button.addEventListener("click", () => setChartType(button.dataset.chartType)));
+$("#stackAddIndicator").addEventListener("click", () => { setActiveChartSlot(0); renderIndicatorList(); openModal($("#indicatorModal")); });
+$("#collapseIndicators").addEventListener("click", () => $("#indicatorStackWrap").classList.toggle("collapsed"));
+$("#symbolSearch").addEventListener("click", () => { renderSymbolResults(); openModal($("#symbolModal")); });
+$("#addSymbol").addEventListener("click", () => { renderSymbolResults(); openModal($("#symbolModal")); });
+$("#indicatorSearch").addEventListener("input", (event) => renderIndicatorList(event.target.value));
+$("#symbolInput").addEventListener("input", (event) => renderSymbolResults(event.target.value));
+$("#settingsForm").addEventListener("submit", (event) => {
+  event.preventDefault(); const id = state.settingsTarget, slot = state.settingsTargetSlot; if (!id) return; const store = indicatorStateForSlot(slot);
+  const next = { ...store.settings[id] };
+  for (const [key, value] of new FormData(event.currentTarget).entries()) { const field = event.currentTarget.elements.namedItem(key); if (field?.matches?.("[data-script-bool]")) continue; next[key] = ["color", "pane"].includes(key) || field?.type === "color" ? value : Number(value); }
+  event.currentTarget.querySelectorAll("[data-script-bool]").forEach((input) => { next[input.name] = input.checked; });
+  if (id === "RSI" && next.lower >= next.upper) { toast("超卖线必须低于超买线"); return; }
+  if (id === "MACD" && next.fast >= next.slow) { toast("快速周期必须小于慢速周期"); return; }
+  store.settings[id] = next; saveIndicatorState(slot); renderIndicatorStack(); renderObjectTree(); redraw(); closeModals(); toast(`图表 ${slot + 1} 指标参数已更新`);
+});
+$("#resetSettings").addEventListener("click", () => {
+  const item = indicators.find((entry) => entry.id === state.settingsTarget), slot = state.settingsTargetSlot; if (!item) return; const store = indicatorStateForSlot(slot);
+  const visible = store.settings[item.id].visible, pane = indicatorPane(item.id, slot), subPane = indicatorSubPane(item.id, slot); store.settings[item.id] = { ...item.defaults, visible, pane, subPane };
+  $("#settingsFields").innerHTML = settingsFieldsFor(item.id, store.settings[item.id], slot);
+});
+$$('[data-close-modal]').forEach((button) => button.addEventListener("click", closeModals));
+$$('.modal-backdrop').forEach((modal) => modal.addEventListener("click", (event) => { if (event.target === modal) closeModals(); }));
+$$('[data-timeframe]').forEach((button) => button.addEventListener("click", () => selectTimeframe(button.dataset.timeframe)));
+$$('[data-tool]').forEach((button) => button.addEventListener("click", () => selectDrawingTool(button.dataset.tool)));
+$$('[data-tool-menu]').forEach((button) => button.addEventListener("click", (event) => { event.stopPropagation(); const family = button.dataset.toolMenu; const reopening = !$("#drawingMenu").hidden && state.drawingFamily === family; if (reopening) closeDrawingMenu(); else renderDrawingMenu(family); }));
+$("#closeDrawingMenu").addEventListener("click", closeDrawingMenu);
+$("#drawingMenuList").addEventListener("click", (event) => {
+  const favorite = event.target.closest("[data-favorite-drawing]");
+  if (favorite) { event.stopPropagation(); const id = favorite.dataset.favoriteDrawing; state.drawingFavorites = state.drawingFavorites.includes(id) ? state.drawingFavorites.filter((item) => item !== id) : [...state.drawingFavorites, id]; localStorage.setItem("northstar.drawingFavorites", JSON.stringify(state.drawingFavorites)); renderDrawingMenu(state.drawingFamily); return; }
+  const row = event.target.closest("[data-select-drawing]"); if (row) selectDrawingTool(row.dataset.selectDrawing, state.drawingFamily);
+});
+$("#undoDrawing").addEventListener("click", undoDrawings);
+$("#redoDrawing").addEventListener("click", redoDrawings);
+$("#deleteSelectedDrawing").addEventListener("click", deleteSelectedDrawing);
+$("#drawingColor").addEventListener("change", (event) => { const drawing = selectedDrawing(); if (!drawing) return; const before = drawingSnapshot(); drawing.color = event.target.value; commitDrawingChange(before); redraw(); });
+$("#drawingWidth").addEventListener("change", (event) => { const drawing = selectedDrawing(); if (!drawing) return; const before = drawingSnapshot(); drawing.width = Number(event.target.value); commitDrawingChange(before); redraw(); });
+$("#toggleSelectedDrawingLock").addEventListener("click", () => { const drawing = selectedDrawing(); if (!drawing) return; const before = drawingSnapshot(); drawing.locked = !drawing.locked; commitDrawingChange(before); renderDrawingEditToolbar(); redraw(); toast(drawing.locked ? "对象已锁定" : "对象已解锁"); });
+$("#cloneSelectedDrawing").addEventListener("click", cloneSelectedDrawingObject);
+$("#sendSelectedDrawingBackward").addEventListener("click", () => { const drawing = selectedDrawing(); if (drawing) moveDrawingLayer(drawing.id, "backward"); });
+$("#bringSelectedDrawingForward").addEventListener("click", () => { const drawing = selectedDrawing(); if (drawing) moveDrawingLayer(drawing.id, "forward"); });
+$("#chartContextMenu").addEventListener("click", (event) => { const button = event.target.closest("[data-context-action]"); if (button) runChartContextAction(button.dataset.contextAction); });
+$$('[data-global-tool]').forEach((button) => button.addEventListener("click", () => {
+  const key = button.dataset.globalTool;
+  if (key === "magnet") { state.magnet = !state.magnet; localStorage.setItem("northstar.magnet", String(state.magnet)); }
+  if (key === "keep") { state.keepDrawing = !state.keepDrawing; localStorage.setItem("northstar.keepDrawing", String(state.keepDrawing)); }
+  if (key === "lock") state.drawingsLocked = !state.drawingsLocked;
+  if (key === "hide") { state.drawingsHidden = !state.drawingsHidden; redraw(); }
+  updateGlobalToolButtons(); toast(`${button.title}${button.classList.contains("active") ? "：开启" : "：关闭"}`);
+}));
+$("#clearDrawings").addEventListener("click", () => { const slot = state.activeChartSlot, store = drawingStoreForSlot(slot), currentIds = new Set((slot === 0 ? store.filter(drawingBelongsToCurrentChart) : store.filter((item) => (!item.symbol || item.symbol === activeChartSymbol()) && (!item.timeframe || item.timeframe === activeChartTimeframe()))).map((item) => item.id)); if (!currentIds.size) return; const before = drawingSnapshot(slot); if (slot === 0) state.drawings = store.filter((item) => !currentIds.has(item.id)); else state.secondaryDrawings[slot - 1] = store.filter((item) => !currentIds.has(item.id)); state.pendingPoint = null; state.pendingPoints = []; state.selectedDrawingId = null; commitDrawingChange(before, slot); renderDrawingEditToolbar(); redraw(); toast("当前图表绘图已清除"); });
+$("#saveButton").addEventListener("click", () => { localStorage.setItem("northstar.savedAt", new Date().toISOString()); toast("布局已保存到本机"); });
+$("#themeButton").addEventListener("click", () => { state.theme = state.theme === "dark" ? "light" : "dark"; document.documentElement.dataset.theme = state.theme; localStorage.setItem("northstar.theme", state.theme); redraw(); });
+$$("[data-range]").forEach((button) => button.addEventListener("click", () => setActiveVisibleRange(button.dataset.range)));
+$("#goRealtime").addEventListener("click", () => {
+  if (state.activeChartSlot > 0 && !state.chartsLinked) {
+    const view = miniView(state.activeChartSlot), end = dataForSymbol(activeChartSymbol(), activeChartTimeframe()).length + REALTIME_MARGIN_BARS;
+    setMiniView(state.activeChartSlot, end - (view.end - view.start), end, true);
+  } else {
+    const width = state.viewEnd - state.viewStart, end = state.data.length + REALTIME_MARGIN_BARS;
+    setView(end - width, end);
+  }
+  toast("已回到最新 K 线");
+});
+$("#sessionToggle").addEventListener("click", toggleSessionMode);
+$("#eventButton").addEventListener("click", (event) => { event.stopPropagation(); $("#eventMenu").hidden = !$("#eventMenu").hidden; });
+$("#eventMenu").addEventListener("click", (event) => event.stopPropagation());
+$$('[data-corporate-event]').forEach((input) => input.addEventListener("change", () => { state.corporateEvents[input.dataset.corporateEvent] = input.checked; localStorage.setItem("northstar.corporateEvents", JSON.stringify(state.corporateEvents)); updateCorporateEventsUI(); drawChart(); }));
+$("#resetPriceScale").addEventListener("click", () => { resetPriceScale(); toast("价格刻度已恢复自动"); });
+const subchartResizeHandle = $("#subchartResizeHandle");
+subchartResizeHandle.addEventListener("pointerdown", (event) => {
+  if (event.button !== 0) return; state.subchartResize = { originY: event.clientY, height: state.subchartHeight }; subchartResizeHandle.classList.add("dragging"); subchartResizeHandle.setPointerCapture?.(event.pointerId); event.preventDefault();
+});
+subchartResizeHandle.addEventListener("pointermove", (event) => {
+  if (!state.subchartResize) return; const panelHeight = $(".chart-panel").clientHeight; const maxHeight = Math.max(120, Math.min(360, panelHeight - 330)); state.subchartHeight = Math.max(72, Math.min(maxHeight, state.subchartResize.height - (event.clientY - state.subchartResize.originY))); $(".chart-panel").style.setProperty("--subchart-height", `${Math.round(state.subchartHeight)}px`); redraw();
+});
+function finishSubchartResize(event) { if (!state.subchartResize) return; state.subchartResize = null; subchartResizeHandle.classList.remove("dragging"); localStorage.setItem("northstar.subchartHeight", String(Math.round(state.subchartHeight))); if (event?.pointerId != null) subchartResizeHandle.releasePointerCapture?.(event.pointerId); redraw(); }
+subchartResizeHandle.addEventListener("pointerup", finishSubchartResize); subchartResizeHandle.addEventListener("pointercancel", finishSubchartResize);
+const subchartPaneControls = $("#subchartPaneControls");
+subchartPaneControls.addEventListener("click", (event) => {
+  const split = event.target.closest("[data-subpane-split]"), merge = event.target.closest("[data-subpane-merge]"), close = event.target.closest("[data-subpane-close]");
+  if (split) splitIndicatorSubPane(split.dataset.subpaneSplit, 0); if (merge) mergeIndicatorSubPane(merge.dataset.subpaneMerge, 0); if (close) closeIndicatorSubPane(close.dataset.subpaneClose, 0);
+});
+subchartPaneControls.addEventListener("pointerdown", (event) => {
+  const divider = event.target.closest("[data-subpane-divider]"); if (!divider || event.button !== 0) return; const paneIndex = Number(divider.dataset.subpaneDivider), layout = subPaneLayout(0, subchart.clientHeight), upper = layout[paneIndex - 1], lower = layout[paneIndex]; if (!upper || !lower) return;
+  state.subPaneResize = { originY: event.clientY, upperKey: upper.key, lowerKey: lower.key, upperHeight: upper.height, lowerHeight: lower.height }; divider.classList.add("dragging"); subchartPaneControls.setPointerCapture?.(event.pointerId); event.preventDefault();
+});
+subchartPaneControls.addEventListener("pointermove", (event) => {
+  if (!state.subPaneResize) return; const resize = state.subPaneResize, delta = event.clientY - resize.originY, pairHeight = resize.upperHeight + resize.lowerHeight, upper = Math.max(32, Math.min(pairHeight - 32, resize.upperHeight + delta)); state.subPaneWeights[0][resize.upperKey] = upper; state.subPaneWeights[0][resize.lowerKey] = pairHeight - upper; redraw();
+});
+function finishSubPaneResize(event) { if (!state.subPaneResize) return; state.subPaneResize = null; persistSubPaneWeights(); if (event?.pointerId != null) subchartPaneControls.releasePointerCapture?.(event.pointerId); redraw(); }
+subchartPaneControls.addEventListener("pointerup", finishSubPaneResize); subchartPaneControls.addEventListener("pointercancel", finishSubPaneResize);
+$("#panelButton").addEventListener("click", () => { state.panelClosed = !state.panelClosed; $(".workspace").classList.toggle("panel-closed", state.panelClosed); localStorage.setItem("northstar.panelClosed", String(state.panelClosed)); setTimeout(redraw, 30); });
+$$('[data-panel-tab]').forEach((button) => button.addEventListener("click", () => {
+  $$('[data-panel-tab]').forEach((item) => item.classList.toggle("active", item === button));
+  $$('[data-panel-view]').forEach((view) => { const active = view.dataset.panelView === button.dataset.panelTab; view.hidden = !active; view.classList.toggle("active", active); });
+  if (button.dataset.panelTab === "details") renderSymbolDetail();
+  if (button.dataset.panelTab === "objects") renderObjectTree();
+}));
+document.addEventListener("click", (event) => { if (!event.target.closest("#drawingMenu") && !event.target.closest("[data-tool-menu]")) closeDrawingMenu(); if (!event.target.closest(".chart-type-control")) $("#chartTypeMenu").hidden = true; if (!event.target.closest(".layout-control")) $("#layoutMenu").hidden = true; if (!event.target.closest(".event-control")) $("#eventMenu").hidden = true; if (!event.target.closest("#chartContextMenu")) closeChartContextMenu(); });
+document.addEventListener("keydown", (event) => {
+  const key = event.key.toLowerCase();
+  if ((event.ctrlKey || event.metaKey) && key === "k") { event.preventDefault(); renderSymbolResults(); openModal($("#symbolModal")); return; }
+  if ((event.ctrlKey || event.metaKey) && key === "z" && !event.shiftKey) { event.preventDefault(); undoDrawings(); return; }
+  if ((event.ctrlKey || event.metaKey) && (key === "y" || (key === "z" && event.shiftKey))) { event.preventDefault(); redoDrawings(); return; }
+  if ((event.ctrlKey || event.metaKey) && key === "d" && state.selectedDrawingId) { event.preventDefault(); cloneSelectedDrawingObject(); return; }
+  if (event.altKey && key === "t") { event.preventDefault(); selectDrawingTool("trend", "trend"); return; }
+  if (event.altKey && key === "h") { event.preventDefault(); selectDrawingTool("horizontal", "trend"); return; }
+  if (event.altKey && key === "j") { event.preventDefault(); selectDrawingTool("horizontal-ray", "trend"); return; }
+  if (event.altKey && key === "v") { event.preventDefault(); selectDrawingTool("vertical", "trend"); return; }
+  if (event.altKey && key === "c") { event.preventDefault(); selectDrawingTool("crossline", "trend"); return; }
+  if ((event.key === "Delete" || event.key === "Backspace") && state.selectedDrawingId && !event.target.matches("input, textarea")) { event.preventDefault(); deleteSelectedDrawing(); return; }
+  if (event.key === "Escape") { closeModals(); closeDrawingMenu(); closeChartContextMenu(); state.pendingPoint = null; state.pendingPoints = []; setSelectedDrawing(null); selectDrawingTool("cursor"); }
+});
+window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(redraw, 80); });
+document.addEventListener("visibilitychange", () => { if (!document.hidden) { refreshActiveMarketData(); refreshWatchlistQuotes(); } });
+
+document.documentElement.dataset.theme = state.theme;
+state.drawings = state.drawings.filter((item) => item?.p1 && item?.p2 && Number.isFinite(item.p1.time) && Number.isFinite(item.p1.price) && Number.isFinite(item.p2.time) && Number.isFinite(item.p2.price));
+state.secondaryDrawings = [0, 1, 2].map((index) => (Array.isArray(state.secondaryDrawings[index]) ? state.secondaryDrawings[index] : []).filter((item) => item?.p1 && item?.p2 && Number.isFinite(item.p1.time) && Number.isFinite(item.p1.price) && Number.isFinite(item.p2.time) && Number.isFinite(item.p2.price)));
+if (!["single", "split-v", "split-h", "grid"].includes(state.chartLayout)) state.chartLayout = "single";
+state.secondarySymbols = [0, 1, 2].map((index) => symbols.some((item) => item.code === state.secondarySymbols[index]) ? state.secondarySymbols[index] : ["QQQ", "SPY", "TSLA"][index]);
+state.secondaryTimeframes = [0, 1, 2].map((index) => ["1m", "5m", "15m", "1h", "1D", "1W"].includes(state.secondaryTimeframes[index]) ? state.secondaryTimeframes[index] : "1D");
+state.secondaryViews = [0, 1, 2].map((index) => { const view = state.secondaryViews[index]; return view && Number.isFinite(view.start) && Number.isFinite(view.end) ? clampMiniView(view.start, view.end) : { start: 608, end: 728 }; });
+state.secondaryChartTypes = [0, 1, 2].map((index) => ["candles", "hollow", "line", "area"].includes(state.secondaryChartTypes[index]) ? state.secondaryChartTypes[index] : "candles");
+state.secondaryPriceScales = [0, 1, 2].map((index) => Number.isFinite(state.secondaryPriceScales[index]) ? Math.max(.18, Math.min(8, state.secondaryPriceScales[index])) : 1);
+state.secondaryPriceOffsets = [0, 1, 2].map((index) => Number.isFinite(state.secondaryPriceOffsets[index]) ? state.secondaryPriceOffsets[index] : 0);
+state.subPaneWeights = [0, 1, 2, 3].map((index) => state.subPaneWeights[index] && typeof state.subPaneWeights[index] === "object" ? state.subPaneWeights[index] : {});
+state.activeIndicators = [...new Set(state.activeIndicators)].filter((id) => indicators.some((item) => item.id === id));
+state.secondaryIndicators = [0, 1, 2].map((index) => [...new Set(Array.isArray(state.secondaryIndicators[index]) ? state.secondaryIndicators[index] : [])].filter((id) => indicators.some((item) => item.id === id)));
+state.secondaryIndicatorSettings = [0, 1, 2].map((index) => Object.fromEntries(indicators.map((item) => [item.id, { ...item.defaults, ...(state.secondaryIndicatorSettings[index]?.[item.id] || {}) }])));
+if (!Number.isInteger(state.activeChartSlot) || state.activeChartSlot < 0 || state.activeChartSlot > 3) state.activeChartSlot = 0;
+state.data = dataForSymbol(state.symbol, state.timeframe);
+resetViewState(); $(".workspace").classList.toggle("panel-closed", state.panelClosed); $(".chart-panel").style.setProperty("--subchart-height", `${Math.round(state.subchartHeight)}px`); chart.classList.add("pan-ready");
+updateLayoutUI(); updateChartTypeUI(); renderWatchlist(); renderIndicatorStack(); renderScriptAlertCenter(); updateHeader(); redraw();
+updateGlobalToolButtons();
+updateHistoryButtons();
+$$('[data-range]').forEach((button) => button.classList.toggle("active", button.dataset.range === state.activeRange));
+loadMarketDataForSlot(0, true); miniCharts.forEach((entry) => loadMarketDataForSlot(entry.slot, true));
+startLiveRefresh();
+refreshWatchlistQuotes(); startWatchlistRefresh();

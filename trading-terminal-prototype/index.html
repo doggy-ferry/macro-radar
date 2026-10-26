@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#0b0e14" />
+  <title>Northstar Terminal · 本地看盘原型</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <button class="brand" aria-label="Northstar 首页">
+        <span class="brand-mark">N</span><span>NORTHSTAR</span>
+      </button>
+      <button class="symbol-search" id="symbolSearch" aria-label="搜索品种">
+        <span class="search-icon">⌕</span>
+        <span id="activeSymbol">NASDAQ: NVDA</span>
+        <kbd>Ctrl K</kbd>
+      </button>
+      <nav class="timeframes" aria-label="时间周期">
+        <button data-timeframe="1m">1分</button>
+        <button data-timeframe="5m">5分</button>
+        <button data-timeframe="15m">15分</button>
+        <button data-timeframe="1h">1时</button>
+        <button class="active" data-timeframe="1D">日</button>
+        <button data-timeframe="1W">周</button>
+      </nav>
+      <div class="top-actions">
+        <div class="layout-control">
+          <button class="icon-button" id="layoutButton" title="图表布局">▦</button>
+          <div class="layout-menu" id="layoutMenu" hidden>
+            <button data-layout="single"><span>▣</span><b>单图</b></button>
+            <button data-layout="split-v"><span>▥</span><b>左右双图</b></button>
+            <button data-layout="split-h"><span>▤</span><b>上下双图</b></button>
+            <button data-layout="grid"><span>▦</span><b>四宫格</b></button>
+          </div>
+        </div>
+        <button class="icon-button" id="linkChartsButton" title="联动周期、时间范围与十字光标">⌁</button>
+        <div class="chart-type-control">
+          <button class="icon-button" id="chartTypeButton" title="图表类型">▥</button>
+          <div class="chart-type-menu" id="chartTypeMenu" hidden>
+            <button data-chart-type="candles"><span>▥</span><b>K 线</b></button>
+            <button data-chart-type="hollow"><span>♙</span><b>空心 K 线</b></button>
+            <button data-chart-type="line"><span>⌁</span><b>线图</b></button>
+            <button data-chart-type="area"><span>▰</span><b>面积图</b></button>
+          </div>
+        </div>
+        <button class="tool-button" id="indicatorButton"><span>⌁</span> 指标</button>
+        <button class="icon-button" id="undoDrawing" title="撤销绘图" disabled>↶</button>
+        <button class="icon-button" id="redoDrawing" title="重做绘图" disabled>↷</button>
+        <button class="icon-button" id="panelButton" title="显示或隐藏右侧工作台">▥</button>
+        <button class="icon-button" id="saveButton" title="保存布局">⌑</button>
+        <button class="icon-button" id="themeButton" title="切换明暗主题">◐</button>
+        <button class="primary-button">模拟交易</button>
+      </div>
+    </header>
+
+    <aside class="drawing-bar" aria-label="绘图工具">
+      <button class="active single-tool" data-tool="cursor" title="十字光标">⌖</button>
+      <div class="draw-tool-pair" data-family-row="trend">
+        <button class="family-primary" data-tool="trend" title="趋势线"><span data-family-icon="trend">╱</span></button>
+        <button class="family-menu-button" data-tool-menu="trend" title="趋势工具">›</button>
+      </div>
+      <div class="draw-tool-pair" data-family-row="fib">
+        <button class="family-primary" data-tool="fib" title="斐波那契回撤"><span data-family-icon="fib">≡</span></button>
+        <button class="family-menu-button" data-tool-menu="fib" title="江恩和斐波那契工具">›</button>
+      </div>
+      <div class="draw-tool-pair" data-family-row="pattern">
+        <button class="family-primary" data-tool="pattern" title="形态"><span data-family-icon="pattern">◇</span></button>
+        <button class="family-menu-button" data-tool-menu="pattern" title="形态工具">›</button>
+      </div>
+      <div class="draw-tool-pair" data-family-row="forecast">
+        <button class="family-primary" data-tool="measure" title="多头仓位"><span data-family-icon="forecast">↔</span></button>
+        <button class="family-menu-button" data-tool-menu="forecast" title="预测和测量工具">›</button>
+      </div>
+      <div class="draw-tool-pair" data-family-row="shape">
+        <button class="family-primary" data-tool="brush" title="画笔"><span data-family-icon="shape">⌁</span></button>
+        <button class="family-menu-button" data-tool-menu="shape" title="几何图形">›</button>
+      </div>
+      <div class="draw-tool-pair" data-family-row="annotation">
+        <button class="family-primary" data-tool="note" title="文字"><span data-family-icon="annotation">T</span></button>
+        <button class="family-menu-button" data-tool-menu="annotation" title="文字和注释">›</button>
+      </div>
+      <span class="divider"></span>
+      <button class="single-tool" data-global-tool="magnet" title="磁吸到最近的 OHLC">∩</button>
+      <button class="single-tool" data-global-tool="keep" title="保持绘图模式">✎</button>
+      <button class="single-tool" data-global-tool="lock" title="锁定绘图">▣</button>
+      <button class="single-tool" data-global-tool="hide" title="隐藏全部绘图">◉</button>
+      <button class="single-tool" id="clearDrawings" title="清除绘图">⌫</button>
+    </aside>
+
+    <section class="drawing-menu" id="drawingMenu" hidden aria-label="绘图工具菜单">
+      <header><strong id="drawingMenuTitle">趋势工具</strong><button id="closeDrawingMenu" aria-label="关闭">×</button></header>
+      <div class="drawing-menu-list" id="drawingMenuList"></div>
+    </section>
+
+    <main class="workspace">
+      <div class="chart-grid" id="chartGrid" data-layout="single">
+        <section class="chart-panel" data-chart-slot="0">
+        <div class="instrument-strip">
+          <div>
+            <div class="instrument-title">
+              <strong id="symbolTitle">NVIDIA Corporation</strong>
+              <span class="market-pill" id="marketSource">NASDAQ · 正在载入行情</span>
+            </div>
+            <div class="quote-line">
+              <span class="last-price" id="lastPrice">187.62</span>
+              <span class="price-change positive" id="priceChange">+3.41  +1.85%</span>
+              <span class="market-state" id="marketState"><i></i> 延迟行情</span>
+            </div>
+          </div>
+          <div class="ohlc" id="ohlc">
+            <span>开 <b>184.60</b></span><span>高 <b>188.14</b></span>
+            <span>低 <b>183.92</b></span><span>收 <b>187.62</b></span>
+          </div>
+        </div>
+
+        <div class="chart-wrap" id="chartWrap">
+          <div class="indicator-stack-wrap" id="indicatorStackWrap">
+            <div class="indicator-stack-head">
+              <button id="collapseIndicators" title="折叠指标列表">⌃</button>
+              <span>图表指标</span><b id="indicatorCount">0</b>
+            </div>
+            <div class="indicator-stack" id="indicatorStack"></div>
+            <button class="stack-add" id="stackAddIndicator">＋ 添加指标</button>
+          </div>
+          <canvas id="chartCanvas" aria-label="K线图"></canvas>
+          <div class="chart-tooltip" id="chartTooltip" hidden></div>
+          <div class="drawing-edit-toolbar" id="drawingEditToolbar" hidden>
+            <span class="drawing-edit-name" id="drawingEditName">趋势线</span>
+            <label title="线条颜色"><input type="color" id="drawingColor" value="#8aa3ff" /></label>
+            <select id="drawingWidth" title="线条粗细">
+              <option value="1">1 px</option><option value="1.5" selected>1.5 px</option><option value="2">2 px</option><option value="3">3 px</option>
+            </select>
+            <button id="toggleSelectedDrawingLock" title="锁定对象">▢</button>
+            <button id="cloneSelectedDrawing" title="复制对象">⧉</button>
+            <button id="sendSelectedDrawingBackward" title="下移一层">↓</button>
+            <button id="bringSelectedDrawingForward" title="上移一层">↑</button>
+            <button id="deleteSelectedDrawing" title="删除对象">⌫</button>
+          </div>
+        </div>
+        <div class="subchart" id="subchartPanel">
+          <div class="subchart-resize-handle" id="subchartResizeHandle" title="拖动调整副图高度"></div>
+          <div class="subchart-label" id="subchartLabel">RSI 14 <b>58.4</b></div>
+          <div class="subchart-pane-controls" id="subchartPaneControls"></div>
+          <canvas id="subchartCanvas" aria-label="副图指标"></canvas>
+        </div>
+        <div class="rangebar">
+          <div class="range-options">
+            <button data-range="1d">1日</button><button data-range="5d">5日</button><button data-range="1mo">1月</button><button data-range="3mo">3月</button>
+            <button class="active" data-range="6mo">6月</button><button data-range="ytd">年初至今</button><button data-range="1y">1年</button><button data-range="all">全部</button>
+          </div>
+          <div class="status-items">
+            <button id="goRealtime" hidden>回到实时</button>
+            <div class="event-control">
+              <button id="eventButton" title="公司事件显示设置">事件</button>
+              <div class="event-menu" id="eventMenu" hidden>
+                <strong>公司事件</strong>
+                <label><input type="checkbox" data-corporate-event="dividend" checked><span><b>D</b> 分红</span></label>
+                <label><input type="checkbox" data-corporate-event="split" checked><span><b>S</b> 拆股</span></label>
+                <label class="unavailable"><input type="checkbox" disabled><span><b>E</b> 财报</span><small>当前数据源不可用</small></label>
+              </div>
+            </div>
+            <button id="scriptAlertButton" title="查看脚本告警">告警 <b id="scriptAlertCount">0</b></button>
+            <button id="sessionToggle" hidden>RTH</button><span id="exchangeTimezone" title="交易所时区">交易所时区</span><span class="feed-status" id="feedStatus">● 正在载入行情</span><button id="resetPriceScale" title="恢复自动价格刻度">自动</button>
+          </div>
+        </div>
+        </section>
+
+        <section class="mini-chart-panel" data-chart-slot="1" hidden>
+          <header><div><strong data-mini-symbol="1">QQQ</strong><span data-mini-timeframe="1">1D</span></div><button data-mini-cycle="1" title="切换品种">↻</button></header>
+          <canvas class="mini-chart-canvas" id="miniChart1" aria-label="第二图表"></canvas><span class="mini-chart-hint">单击选择 · 双击主图</span>
+        </section>
+        <section class="mini-chart-panel" data-chart-slot="2" hidden>
+          <header><div><strong data-mini-symbol="2">SPY</strong><span data-mini-timeframe="2">1D</span></div><button data-mini-cycle="2" title="切换品种">↻</button></header>
+          <canvas class="mini-chart-canvas" id="miniChart2" aria-label="第三图表"></canvas><span class="mini-chart-hint">单击选择 · 双击主图</span>
+        </section>
+        <section class="mini-chart-panel" data-chart-slot="3" hidden>
+          <header><div><strong data-mini-symbol="3">TSLA</strong><span data-mini-timeframe="3">1D</span></div><button data-mini-cycle="3" title="切换品种">↻</button></header>
+          <canvas class="mini-chart-canvas" id="miniChart3" aria-label="第四图表"></canvas><span class="mini-chart-hint">单击选择 · 双击主图</span>
+        </section>
+      </div>
+
+      <aside class="watchlist-panel">
+        <div class="panel-tabs"><button class="active" data-panel-tab="watchlist">自选</button><button data-panel-tab="details">详情</button><button data-panel-tab="objects">对象</button></div>
+        <div class="panel-view active" data-panel-view="watchlist">
+          <div class="watchlist-head">
+            <div><strong>我的观察列表</strong><small id="watchlistCount">10 个品种</small><small id="watchlistStatus">正在刷新报价…</small></div>
+            <button id="addSymbol" title="添加品种">＋</button>
+          </div>
+          <div class="watchlist-columns"><span>代码</span><span>最新价</span><span>涨跌幅</span></div>
+          <div class="watchlist" id="watchlist"></div>
+          <div class="market-summary">
+            <div class="summary-title"><strong>市场概览</strong><span>行情可能延迟</span></div>
+            <div class="summary-grid">
+              <article><small>恐慌指数</small><strong>17.42</strong><span class="negative">+2.17%</span></article>
+              <article><small>市场广度</small><strong>63%</strong><span class="positive">偏多</span></article>
+              <article><small>美元指数</small><strong>98.72</strong><span class="negative">-0.21%</span></article>
+              <article><small>10年美债</small><strong>4.18%</strong><span class="muted">+2bp</span></article>
+            </div>
+          </div>
+        </div>
+        <div class="panel-view" data-panel-view="details" hidden>
+          <div class="side-view-head"><strong id="detailCode">NVDA</strong><small id="detailExchange">NASDAQ</small></div>
+          <div class="symbol-detail" id="symbolDetail"></div>
+        </div>
+        <div class="panel-view" data-panel-view="objects" hidden>
+          <div class="side-view-head"><strong>对象树</strong><small>当前图表</small></div>
+          <div class="object-tree" id="objectTree"></div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <div class="modal-backdrop" id="indicatorModal" hidden>
+    <section class="modal" role="dialog" aria-modal="true" aria-labelledby="indicatorTitle">
+      <header><div><small>本地指标库</small><h2 id="indicatorTitle">添加指标</h2></div><button class="close-button" data-close-modal>×</button></header>
+      <div class="freedom-note"><span>∞</span><div><strong>指标数量不限</strong><small>全部在你的设备上计算，不设付费墙。</small></div></div>
+      <button class="script-entry" id="openScriptEditor"><span>&lt;/&gt;</span><span><strong>指标脚本编辑器</strong><small>编写、运行并保存自己的指标</small></span><b>打开 →</b></button>
+      <input class="modal-search" id="indicatorSearch" placeholder="搜索指标，例如 RSI、均线、布林带…" />
+      <div class="indicator-list" id="indicatorList"></div>
+    </section>
+  </div>
+
+  <div class="modal-backdrop" id="scriptEditorModal" hidden>
+    <section class="modal script-editor-modal" role="dialog" aria-modal="true" aria-labelledby="scriptEditorTitle">
+      <header><div><small>Northstar Script · 本地执行</small><h2 id="scriptEditorTitle">新建指标脚本</h2></div><button class="close-button" data-close-modal>×</button></header>
+      <div class="script-toolbar"><span>支持参数 · 多样式绘图 · 信号 · 本地告警</span><span class="script-toolbar-actions"><button type="button" class="secondary-button" id="importScript">导入</button><button type="button" class="secondary-button" id="exportScript">导出</button><button type="button" class="secondary-button" id="loadScriptExample">载入信号示例</button></span></div>
+      <input type="file" id="scriptFileInput" accept=".nss,.txt,text/plain" hidden>
+      <textarea id="scriptSource" class="script-source" spellcheck="false" aria-label="指标脚本源代码"></textarea>
+      <div class="script-help"><code>length = input("周期", 20, min=1)</code><code>trend = close &gt; sma(close, length)</code><code>signal(trend, "多", "up", "#2dd4bf")</code></div>
+      <div class="script-diagnostics" id="scriptDiagnostics">脚本只在本机运行，不会上传。</div>
+      <footer class="settings-footer script-footer">
+        <button type="button" class="secondary-button danger-button" id="deleteScript" hidden>删除脚本</button><button type="button" class="secondary-button" id="checkScript">检查脚本</button><span></span><button type="button" class="secondary-button" data-close-modal>取消</button><button type="button" class="primary-button" id="saveScript">保存并添加到图表</button>
+      </footer>
+    </section>
+  </div>
+
+  <div class="modal-backdrop" id="scriptAlertModal" hidden>
+    <section class="modal alert-modal" role="dialog" aria-modal="true" aria-labelledby="scriptAlertTitle">
+      <header><div><small>本地指标告警</small><h2 id="scriptAlertTitle">告警记录</h2></div><button class="close-button" data-close-modal>×</button></header>
+      <div class="alert-note">仅在本地页面运行期间检测，不会发送到云端或系统通知。</div>
+      <div class="alert-history" id="scriptAlertHistory"></div>
+      <footer class="settings-footer alert-footer"><button type="button" class="secondary-button" id="clearScriptAlerts">清空记录</button><span></span><button type="button" class="primary-button" data-close-modal>完成</button></footer>
+    </section>
+  </div>
+
+  <div class="modal-backdrop" id="symbolModal" hidden>
+    <section class="modal symbol-modal" role="dialog" aria-modal="true" aria-labelledby="symbolModalTitle">
+      <header><div><small>品种搜索</small><h2 id="symbolModalTitle">切换图表</h2></div><button class="close-button" data-close-modal>×</button></header>
+      <input class="modal-search" id="symbolInput" placeholder="输入代码或名称…" />
+      <div class="symbol-results" id="symbolResults"></div>
+    </section>
+  </div>
+
+  <div class="modal-backdrop" id="settingsModal" hidden>
+    <section class="modal settings-modal" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+      <header><div><small>指标参数</small><h2 id="settingsTitle">设置指标</h2></div><button class="close-button" data-close-modal>×</button></header>
+      <form id="settingsForm">
+        <div class="settings-fields" id="settingsFields"></div>
+        <footer class="settings-footer">
+          <button type="button" class="secondary-button" id="resetSettings">恢复默认</button>
+          <span></span>
+          <button type="button" class="secondary-button" data-close-modal>取消</button>
+          <button type="submit" class="primary-button">应用</button>
+        </footer>
+      </form>
+    </section>
+  </div>
+
+  <div class="chart-context-menu" id="chartContextMenu" hidden></div>
+  <div class="toast" id="toast" role="status"></div>
+  <script src="app.js"></script>
+</body>
+</html>
