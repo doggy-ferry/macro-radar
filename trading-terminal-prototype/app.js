@@ -430,6 +430,23 @@ function compileCustomScript(source, data, inputValues = {}) {
   return { meta, plots, signals, alerts };
 }
 
+const customScriptCache = new WeakMap();
+function customScriptCacheKey(source, inputValues) {
+  const normalizedSettings = Object.fromEntries(Object.entries(inputValues || {}).sort(([left], [right]) => left.localeCompare(right)));
+  return `${source}\u0000${JSON.stringify(normalizedSettings)}`;
+}
+function cachedCompileCustomScript(source, data, inputValues = {}) {
+  if (!Array.isArray(data)) return compileCustomScript(source, data, inputValues);
+  let entries = customScriptCache.get(data);
+  if (!entries) { entries = new Map(); customScriptCache.set(data, entries); }
+  const key = customScriptCacheKey(source, inputValues);
+  if (entries.has(key)) return entries.get(key);
+  const compiled = compileCustomScript(source, data, inputValues);
+  entries.set(key, compiled);
+  if (entries.size > 32) entries.delete(entries.keys().next().value);
+  return compiled;
+}
+
 function fitCanvas(canvas, context) {
   const rect = canvas.getBoundingClientRect();
   const ratio = window.devicePixelRatio || 1;
@@ -473,7 +490,7 @@ function saveIndicatorState(slot = state.activeChartSlot) {
 function indicatorParams(id, slot = state.activeChartSlot) {
   const value = indicatorSetting(id, slot);
   const definition = indicators.find((item) => item.id === id);
-  if (definition?.custom) { try { const compiled = compileCustomScript(definition.source, dataForSymbol(activeChartSymbol(), activeChartTimeframe()), value), inputSummary = compiled.meta.inputs.filter((item) => item.type === "number").map((item) => item.value).join("/"); return `脚本${inputSummary ? ` ${inputSummary}` : ""} · ${compiled.plots.length} plots${compiled.signals.length ? ` · ${compiled.signals.length} signals` : ""}${compiled.alerts.length ? ` · ${compiled.alerts.length} alerts` : ""}`; } catch { return "脚本错误"; } }
+  if (definition?.custom) { try { const compiled = cachedCompileCustomScript(definition.source, dataForSymbol(activeChartSymbol(), activeChartTimeframe()), value), inputSummary = compiled.meta.inputs.filter((item) => item.type === "number").map((item) => item.value).join("/"); return `脚本${inputSummary ? ` ${inputSummary}` : ""} · ${compiled.plots.length} plots${compiled.signals.length ? ` · ${compiled.signals.length} signals` : ""}${compiled.alerts.length ? ` · ${compiled.alerts.length} alerts` : ""}`; } catch { return "脚本错误"; } }
   if (["MA20", "MA50", "EMA12"].includes(id)) return `${value.period} close`;
   if (id === "BB") return `${value.period} ${value.multiplier}`;
   if (id === "VWAP") return `${value.period}`;
@@ -485,7 +502,7 @@ function indicatorParams(id, slot = state.activeChartSlot) {
 function indicatorSeries(id, data, slot = state.activeChartSlot) {
   const s = indicatorSetting(id, slot);
   const definition = indicators.find((item) => item.id === id);
-  if (definition?.custom) { try { return compileCustomScript(definition.source, data, s).plots[0].values; } catch { return data.map(() => null); } }
+  if (definition?.custom) { try { return cachedCompileCustomScript(definition.source, data, s).plots[0].values; } catch { return data.map(() => null); } }
   if (["MA20", "MA50"].includes(id)) return movingAverage(data, s.period);
   if (id === "EMA12") return ema(data, s.period);
   if (id === "BB" || id === "VWAP") return movingAverage(data, s.period);
@@ -496,14 +513,14 @@ function indicatorSeries(id, data, slot = state.activeChartSlot) {
 }
 function indicatorPlots(id, data, slot = state.activeChartSlot) {
   const definition = indicators.find((item) => item.id === id), setting = indicatorSetting(id, slot);
-  if (definition?.custom) { try { return compileCustomScript(definition.source, data, setting).plots; } catch { return []; } }
+  if (definition?.custom) { try { return cachedCompileCustomScript(definition.source, data, setting).plots; } catch { return []; } }
   return [{ label: definition?.shortName || id, values: indicatorSeries(id, data, slot), color: setting.color, width: setting.width, dash: id === "VWAP" || id === "MACD" ? [3, 2] : [] }];
 }
 function drawCustomSignalMarkers(ctx, data, start, end, xFor, yFor, slot, plotTop, plotBottom) {
   const store = indicatorStateForSlot(slot); ctx.save();
   store.active.filter((id) => indicatorVisible(id, slot) && indicators.find((item) => item.id === id)?.custom).forEach((id) => {
     const definition = indicators.find((item) => item.id === id); let signals = [];
-    try { signals = compileCustomScript(definition.source, data, indicatorSetting(id, slot)).signals; } catch { return; }
+    try { signals = cachedCompileCustomScript(definition.source, data, indicatorSetting(id, slot)).signals; } catch { return; }
     signals.forEach((signal) => { const first = Math.max(0, Math.floor(start)), last = Math.min(data.length, Math.ceil(end));
       for (let absoluteIndex = first; absoluteIndex < last; absoluteIndex++) { if (!signal.values[absoluteIndex]) continue; const bar = data[absoluteIndex], x = xFor(absoluteIndex - start), anchor = signal.direction === "up" ? yFor(bar.low) + 9 : yFor(bar.high) - 9, y = Math.max(plotTop + 8, Math.min(plotBottom - 8, anchor)); ctx.fillStyle = signal.color; ctx.beginPath(); if (signal.direction === "up") { ctx.moveTo(x, y - 6); ctx.lineTo(x - 5, y + 3); ctx.lineTo(x + 5, y + 3); } else { ctx.moveTo(x, y + 6); ctx.lineTo(x - 5, y - 3); ctx.lineTo(x + 5, y - 3); } ctx.closePath(); ctx.fill(); ctx.font = "bold 8px ui-monospace, monospace"; ctx.textAlign = "center"; ctx.fillText(signal.label, x, signal.direction === "up" ? y + 13 : y - 8); }
     });
@@ -1062,7 +1079,7 @@ function openScriptEditor(id = null) {
   showScriptDiagnostic("脚本只在本机运行，不会上传。"); closeModals(); openModal($("#scriptEditorModal"));
 }
 function validateScriptEditor() {
-  try { const result = compileCustomScript($("#scriptSource").value, state.data); showScriptDiagnostic(`检查通过：${result.meta.title} · ${result.meta.overlay ? "主图" : "副图"} · ${result.meta.inputs.length} 个参数 · ${result.plots.length} 条绘图 · ${result.signals.length} 组信号 · ${result.alerts.length} 条告警`, "success"); return result; }
+  try { const result = cachedCompileCustomScript($("#scriptSource").value, state.data); showScriptDiagnostic(`检查通过：${result.meta.title} · ${result.meta.overlay ? "主图" : "副图"} · ${result.meta.inputs.length} 个参数 · ${result.plots.length} 条绘图 · ${result.signals.length} 组信号 · ${result.alerts.length} 条告警`, "success"); return result; }
   catch (error) { showScriptDiagnostic(error.message, "error"); return null; }
 }
 function saveScriptEditor() {
@@ -1109,7 +1126,7 @@ function evaluateCustomAlerts() {
   store.active.filter((id) => indicatorVisible(id, 0)).forEach((id) => {
     const definition = indicators.find((item) => item.id === id && item.custom); if (!definition) return;
     try {
-      const compiled = compileCustomScript(definition.source, state.data, store.settings[id]);
+      const compiled = cachedCompileCustomScript(definition.source, state.data, store.settings[id]);
       compiled.alerts.forEach((alert) => { if (!alert.values.at(-1)) return; const key = `${id}:${alert.title}:${last.time.getTime()}`; if (state.scriptAlertSeen.has(key)) return; state.scriptAlertSeen.add(key); state.scriptAlertLog.unshift({ key, indicator: definition.name, title: alert.title, message: alert.message, symbol: state.symbol, timeframe: state.timeframe, barTime: last.time.getTime(), triggeredAt: Date.now() }); state.scriptAlertLog = state.scriptAlertLog.slice(0, 50); changed = true; toast(`告警 · ${alert.title}：${alert.message}`); });
     } catch {}
   });
@@ -1133,7 +1150,7 @@ function numberField(label, name, value, min = 1, max = 500, step = 1) {
 function settingsFieldsFor(id, settings, slot = state.activeChartSlot) {
   let fields = `<label class="setting-field"><span>显示窗格</span><select name="pane"><option value="main" ${indicatorPane(id, slot) === "main" ? "selected" : ""}>主图</option><option value="sub" ${indicatorPane(id, slot) === "sub" ? "selected" : ""}>副图</option></select></label>`;
   const definition = indicators.find((item) => item.id === id);
-  if (definition?.custom) { try { const symbol = slot === 0 ? state.symbol : state.secondarySymbols[slot - 1], timeframe = slot === 0 ? state.timeframe : (state.chartsLinked ? state.timeframe : state.secondaryTimeframes[slot - 1]), compiled = compileCustomScript(definition.source, dataForSymbol(symbol, timeframe), settings); compiled.meta.inputs.forEach((input) => { if (input.type === "bool") fields += `<label class="setting-field boolean-field"><span>${escapeHtml(input.label)}</span><input type="checkbox" name="input_${input.key}" data-script-bool ${input.value ? "checked" : ""}></label>`; else if (input.type === "color") fields += `<label class="setting-field"><span>${escapeHtml(input.label)}</span><input type="color" name="input_${input.key}" value="${input.value}"></label>`; else fields += numberField(escapeHtml(input.label), `input_${input.key}`, input.value, input.min, input.max, input.step); }); } catch {} return fields + `<div class="setting-note">输入参数可在这里调整；绘图样式、条件、信号和告警由脚本控制。点击指标行的 &lt;/&gt; 可继续编辑源码。</div>`; }
+  if (definition?.custom) { try { const symbol = slot === 0 ? state.symbol : state.secondarySymbols[slot - 1], timeframe = slot === 0 ? state.timeframe : (state.chartsLinked ? state.timeframe : state.secondaryTimeframes[slot - 1]), compiled = cachedCompileCustomScript(definition.source, dataForSymbol(symbol, timeframe), settings); compiled.meta.inputs.forEach((input) => { if (input.type === "bool") fields += `<label class="setting-field boolean-field"><span>${escapeHtml(input.label)}</span><input type="checkbox" name="input_${input.key}" data-script-bool ${input.value ? "checked" : ""}></label>`; else if (input.type === "color") fields += `<label class="setting-field"><span>${escapeHtml(input.label)}</span><input type="color" name="input_${input.key}" value="${input.value}"></label>`; else fields += numberField(escapeHtml(input.label), `input_${input.key}`, input.value, input.min, input.max, input.step); }); } catch {} return fields + `<div class="setting-note">输入参数可在这里调整；绘图样式、条件、信号和告警由脚本控制。点击指标行的 &lt;/&gt; 可继续编辑源码。</div>`; }
   if (["MA20", "MA50", "EMA12", "VWAP"].includes(id)) fields += numberField("周期长度", "period", settings.period, 1, 500);
   if (id === "BB") fields += numberField("周期长度", "period", settings.period, 2, 500) + numberField("标准差倍数", "multiplier", settings.multiplier, .1, 10, .1);
   if (id === "RSI") fields += numberField("RSI 周期", "period", settings.period, 2, 100) + numberField("超买线", "upper", settings.upper, 1, 99) + numberField("超卖线", "lower", settings.lower, 1, 99);
