@@ -238,16 +238,20 @@ async function fetchMarketData(code, timeframe, options = {}) {
   const session = sessionForTimeframe(timeframe);
   const token = marketSeriesRegistry.beginRequest(key, mode);
   if (mode === "history") marketSeriesStatus.set(key, { state: "loading", error: null });
-  const request = fetch(`/api/chart?symbol=${encodeURIComponent(providerSymbol(code))}&timeframe=${encodeURIComponent(timeframe)}&session=${session}${options.refresh ? "&refresh=1" : ""}`, { cache: "no-store" }).then(async (response) => {
+  const query = new URLSearchParams({ symbol: providerSymbol(code), timeframe, session });
+  if (options.refresh) query.set("refresh", "1");
+  if (options.prepend && Number.isFinite(options.before)) query.set("before", String(Math.trunc(options.before)));
+  const request = fetch(`/api/chart?${query}`, { cache: "no-store" }).then(async (response) => {
     const payload = await response.json();
     if (!response.ok || payload.error) throw new Error(payload.error || `HTTP ${response.status}`);
     const { bars = [], events = [], ...metadata } = payload;
+    const previousData = dataForSymbol(code, timeframe);
     const result = marketSeriesRegistry.applyResponse(token, { mode, bars, events, metadata });
     const snapshot = marketSeriesRegistry.snapshot(key);
     if (snapshot.bars.length < 2) throw new Error("返回的有效 K 线数量不足");
     const data = dataForSymbol(code, timeframe), meta = { ...snapshot.metadata, events: snapshot.events };
     if (result.accepted) { marketSeriesStatus.set(key, { state: "ready", error: null }); updateSymbolQuote(code, meta, data); }
-    return { data, meta, accepted: result.accepted, changed: Boolean(result.changed), barsChanged: Boolean(result.bars?.added || result.bars?.replaced), key };
+    return { data, previousData, meta, accepted: result.accepted, changed: Boolean(result.changed), barsChanged: Boolean(result.bars?.added || result.bars?.replaced), key };
   }).catch((error) => {
     if (mode === "history" || !marketSeriesRegistry.snapshot(key).bars.length) marketSeriesStatus.set(key, { state: "error", error: error.message });
     throw error;
@@ -262,13 +266,13 @@ function flashMarketTick(previous, latest) {
 async function loadMarketDataForSlot(slot = state.activeChartSlot, resetView = true, options = {}) {
   const code = slot === 0 ? state.symbol : state.secondarySymbols[slot - 1], timeframe = slot === 0 ? state.timeframe : (state.chartsLinked ? state.timeframe : state.secondaryTimeframes[slot - 1]); if (!code) return;
   const requestedKey = marketCacheKey(code, timeframe);
-  if (slot === 0 && !options.refresh) { state.dataError = null; state.dataSource = "正在载入行情"; updateFeedStatus(); }
+  if (slot === 0 && !options.refresh && !options.prepend) { state.dataError = null; state.dataSource = "正在载入行情"; updateFeedStatus(); }
   try {
     const previousClose = (slot === 0 ? state.data : dataForSymbol(code, timeframe)).at(-1)?.close;
-    const { data, meta, accepted, barsChanged } = await fetchMarketData(code, timeframe, options);
+    const { data, previousData, meta, accepted, barsChanged } = await fetchMarketData(code, timeframe, options);
     const currentCode = slot === 0 ? state.symbol : state.secondarySymbols[slot - 1], currentTimeframe = slot === 0 ? state.timeframe : (state.chartsLinked ? state.timeframe : state.secondaryTimeframes[slot - 1]);
     if (marketCacheKey(currentCode, currentTimeframe) !== requestedKey || !accepted) return;
-    const currentData = slot === 0 ? state.data : dataForSymbol(code, timeframe), currentView = slot === 0 ? { start: state.viewStart, end: state.viewEnd } : miniView(slot), currentTotal = currentData.length, wasRealtime = Math.abs(currentView.end - (currentTotal + REALTIME_MARGIN_BARS)) < 1.5, viewportAnchor = captureViewportAnchor(currentData, currentView);
+    const currentData = previousData, currentView = slot === 0 ? { start: state.viewStart, end: state.viewEnd } : miniView(slot), currentTotal = currentData.length, wasRealtime = Math.abs(currentView.end - (currentTotal + REALTIME_MARGIN_BARS)) < 1.5, viewportAnchor = captureViewportAnchor(currentData, currentView);
     state.lastMarketUpdate = Date.now();
     if (slot === 0) {
       state.data = data; state.dataSource = meta.source || "市场数据"; state.dataError = null;
@@ -286,10 +290,18 @@ async function loadMarketDataForSlot(slot = state.activeChartSlot, resetView = t
   } catch (error) {
     const currentCode = slot === 0 ? state.symbol : state.secondarySymbols[slot - 1], currentTimeframe = slot === 0 ? state.timeframe : (state.chartsLinked ? state.timeframe : state.secondaryTimeframes[slot - 1]);
     if (marketCacheKey(currentCode, currentTimeframe) !== requestedKey) return;
+    if (options.prepend) { if (slot === 0) toast(`更早历史加载失败：${error.message}`); return; }
     if (options.refresh) { if (slot === 0) { state.dataError = `自动刷新暂缓：${error.message}`; updateFeedStatus(); } return; }
     if (slot === 0) { state.data = []; state.dataSource = "行情不可用"; state.dataError = error.message; resetViewState(); updateHeader(); redraw(); updateFeedStatus(); toast("行情暂不可用，未使用模拟 K 线"); }
     else drawMiniCharts();
   }
+}
+function loadOlderHistoryForSlot(slot = state.activeChartSlot) {
+  const code = slot === 0 ? state.symbol : state.secondarySymbols[slot - 1], timeframe = slot === 0 ? state.timeframe : (state.chartsLinked ? state.timeframe : state.secondaryTimeframes[slot - 1]);
+  const data = slot === 0 ? state.data : dataForSymbol(code, timeframe); if (!data.length) return;
+  const key = marketCacheKey(code, timeframe), pagination = marketMetaForSymbol(code, timeframe).pagination;
+  if (pagination?.mayHaveMore === false || marketDataRequests.has(`${key}|prepend`)) return;
+  loadMarketDataForSlot(slot, false, { prepend: true, before: data[0].time.getTime() });
 }
 function updateFeedStatus() {
   const feed = $("#feedStatus"), source = $("#marketSource"), marketState = $("#marketState"), sessionToggle = $("#sessionToggle"), timezone = $("#exchangeTimezone"), item = symbolDefinition(state.symbol); if (!feed || !source || !marketState) return;
@@ -1372,7 +1384,7 @@ chart.addEventListener("wheel", (event) => {
   event.preventDefault(); if (!chart._metrics || state.tool !== "cursor") return;
   const currentWidth = state.viewEnd - state.viewStart; const direction = event.deltaY < 0 ? -1 : 1; const amount = Math.max(3, Math.round(currentWidth * .12)); const nextWidth = Math.max(12, Math.min(state.data.length, currentWidth + direction * amount));
   const rect = chart.getBoundingClientRect(); const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left - chart._metrics.pad.left) / chart._metrics.plotWidth)); const anchor = state.viewStart + currentWidth * ratio; const nextStart = Math.round(anchor - nextWidth * ratio);
-  setView(nextStart, nextStart + nextWidth);
+  setView(nextStart, nextStart + nextWidth); if (state.viewStart <= 3) loadOlderHistoryForSlot(0);
 }, { passive: false });
 chart.addEventListener("pointerdown", (event) => {
   if (event.button === 0) setActiveChartSlot(0); if (event.button !== 0 || state.tool !== "cursor" || !chart._metrics) return;
@@ -1415,9 +1427,9 @@ chart.addEventListener("pointermove", (event) => {
   const deltaBars = Math.round((state.panOrigin.x - event.clientX) / chart._metrics.slot); if (Math.abs(event.clientX - state.panOrigin.x) > 3) state.panOrigin.moved = true; const next = clampView(state.panOrigin.start + deltaBars, state.panOrigin.end + deltaBars); state.viewStart = next.start; state.viewEnd = next.end; state.hoverIndex = null; state.hoverPoint = null; updateViewportStatus(); redraw();
 });
 function finishPointerAction(event) {
-  if (state.axisInteraction) { state.axisInteraction = null; chart.classList.remove("price-scaling", "time-scaling"); updateViewportStatus(); if (event?.pointerId != null) chart.releasePointerCapture?.(event.pointerId); return; }
+  if (state.axisInteraction) { const type = state.axisInteraction.type; state.axisInteraction = null; chart.classList.remove("price-scaling", "time-scaling"); updateViewportStatus(); if (type === "time" && state.viewStart <= 3) loadOlderHistoryForSlot(0); if (event?.pointerId != null) chart.releasePointerCapture?.(event.pointerId); return; }
   if (state.drawingInteraction) { const interaction = state.drawingInteraction; state.drawingInteraction = null; chart.classList.remove("editing-drawing"); if (interaction.moved) commitDrawingChange(interaction.before); renderDrawingEditToolbar(); drawChart(); if (event?.pointerId != null) chart.releasePointerCapture?.(event.pointerId); return; }
-  if (!state.isPanning) return; const moved = state.panOrigin?.moved; state.isPanning = false; state.panOrigin = null; chart.classList.remove("panning"); if (!moved) setSelectedDrawing(null); if (event?.pointerId != null) chart.releasePointerCapture?.(event.pointerId);
+  if (!state.isPanning) return; const moved = state.panOrigin?.moved; state.isPanning = false; state.panOrigin = null; chart.classList.remove("panning"); if (!moved) setSelectedDrawing(null); else if (state.viewStart <= 3) loadOlderHistoryForSlot(0); if (event?.pointerId != null) chart.releasePointerCapture?.(event.pointerId);
 }
 chart.addEventListener("pointerup", finishPointerAction); chart.addEventListener("pointercancel", finishPointerAction);
 chart.addEventListener("dblclick", (event) => {
@@ -1512,10 +1524,10 @@ miniCharts.forEach((entry) => {
   entry.canvas.addEventListener("click", (event) => { setActiveChartSlot(entry.slot); handleMiniDrawingClick(entry, event); });
   entry.canvas.addEventListener("contextmenu", (event) => { event.preventDefault(); if (!entry.metrics) return; setActiveChartSlot(entry.slot); const rect = entry.canvas.getBoundingClientRect(), hit = hitTestMiniDrawing(entry, event.clientX - rect.left, event.clientY - rect.top); if (hit) setSelectedDrawing(hit.drawing.id); else setSelectedDrawing(null); openChartContextMenu(event, hit?.drawing || null); });
   entry.canvas.addEventListener("dblclick", (event) => { if (!entry.metrics) return; const rect = entry.canvas.getBoundingClientRect(); if (event.clientX - rect.left >= entry.metrics.width - entry.metrics.pad.right) { resetPriceScale(entry.slot); toast("价格刻度已恢复自动"); return; } promoteMiniChart(entry.slot); });
-  entry.canvas.addEventListener("wheel", (event) => zoomMiniChart(entry, event), { passive: false });
+  entry.canvas.addEventListener("wheel", (event) => { zoomMiniChart(entry, event); if (miniView(entry.slot).start <= 3) loadOlderHistoryForSlot(entry.slot); }, { passive: false });
   entry.canvas.addEventListener("pointerdown", (event) => { if (event.button !== 0 || !entry.metrics) return; setActiveChartSlot(entry.slot); if (state.tool !== "cursor") return; const rect = entry.canvas.getBoundingClientRect(), localX = event.clientX - rect.left, localY = event.clientY - rect.top, view = miniView(entry.slot), priceState = priceStateForSlot(entry.slot); if (localX >= entry.metrics.width - entry.metrics.pad.right) entry.interaction = { type: "price", originY: event.clientY, scale: priceState.scale, offset: priceState.offset, moved: false }; else { const hit = hitTestMiniDrawing(entry, localX, localY); if (hit) { setSelectedDrawing(hit.drawing.id); if (hit.drawing.locked || state.drawingsLocked) return; entry.interaction = { type: "drawing", drawingId: hit.drawing.id, part: hit.part, startPoint: miniEventToDrawingPoint(entry, event, false), before: drawingSnapshot(entry.slot), originalP1: { ...hit.drawing.p1 }, originalP2: { ...hit.drawing.p2 }, originalPoints: hit.drawing.points?.map((point) => ({ ...point })) || null, moved: false }; } else entry.interaction = { type: "pan", originX: event.clientX, start: view.start, end: view.end, moved: false }; } entry.canvas.setPointerCapture?.(event.pointerId); event.preventDefault(); });
   entry.canvas.addEventListener("pointermove", (event) => { if (!entry.interaction || !entry.metrics) { moveMiniCrosshair(entry, event); return; } if (entry.interaction.type === "price") { if (Math.abs(event.clientY - entry.interaction.originY) > 3) entry.interaction.moved = true; const scale = Math.max(.18, Math.min(8, entry.interaction.scale * Math.exp((event.clientY - entry.interaction.originY) * .006))); setPriceStateForSlot(entry.slot, scale, entry.interaction.offset); updateViewportStatus(); drawMiniCharts(); return; } if (entry.interaction.type === "drawing") { const interaction = entry.interaction, drawing = state.secondaryDrawings[entry.slot - 1].find((item) => item.id === interaction.drawingId); if (!drawing) return; const point = miniEventToDrawingPoint(entry, event, interaction.part !== "body" && state.magnet); if (interaction.part.startsWith("point:")) { const pointIndex = Number(interaction.part.split(":")[1]); drawing.points[pointIndex] = point; drawing.p1 = drawing.points[0]; drawing.p2 = drawing.points.at(-1); } else if (interaction.part === "p1" || interaction.part === "p2") drawing[interaction.part] = point; else { const timeDelta = point.time - interaction.startPoint.time, priceDelta = point.price - interaction.startPoint.price; drawing.p1 = { time: interaction.originalP1.time + timeDelta, price: interaction.originalP1.price + priceDelta }; drawing.p2 = { time: interaction.originalP2.time + timeDelta, price: interaction.originalP2.price + priceDelta }; if (interaction.originalPoints) drawing.points = interaction.originalPoints.map((item) => ({ time: item.time + timeDelta, price: item.price + priceDelta })); } interaction.moved = true; drawMiniCharts(); return; } const deltaBars = Math.round((entry.interaction.originX - event.clientX) / entry.metrics.slot); if (Math.abs(event.clientX - entry.interaction.originX) > 3) entry.interaction.moved = true; if (state.chartsLinked) { const next = clampView(entry.interaction.start + deltaBars, entry.interaction.end + deltaBars); state.viewStart = next.start; state.viewEnd = next.end; updateViewportStatus(); redraw(); } else setMiniView(entry.slot, entry.interaction.start + deltaBars, entry.interaction.end + deltaBars); });
-  const finishMiniPointer = (event) => { if (!entry.interaction) return; const moved = entry.interaction.moved, type = entry.interaction.type, before = entry.interaction.before; entry.interaction = null; if (moved && type === "price") setPriceStateForSlot(entry.slot, state.secondaryPriceScales[entry.slot - 1], state.secondaryPriceOffsets[entry.slot - 1], true); if (!state.chartsLinked && moved && type === "pan") persistSecondaryViews(); if (moved && type === "drawing") commitDrawingChange(before, entry.slot); if (event?.pointerId != null) entry.canvas.releasePointerCapture?.(event.pointerId); redraw(); };
+  const finishMiniPointer = (event) => { if (!entry.interaction) return; const moved = entry.interaction.moved, type = entry.interaction.type, before = entry.interaction.before; entry.interaction = null; if (moved && type === "price") setPriceStateForSlot(entry.slot, state.secondaryPriceScales[entry.slot - 1], state.secondaryPriceOffsets[entry.slot - 1], true); if (!state.chartsLinked && moved && type === "pan") persistSecondaryViews(); if (moved && type === "pan" && miniView(entry.slot).start <= 3) loadOlderHistoryForSlot(entry.slot); if (moved && type === "drawing") commitDrawingChange(before, entry.slot); if (event?.pointerId != null) entry.canvas.releasePointerCapture?.(event.pointerId); redraw(); };
   entry.canvas.addEventListener("pointerup", finishMiniPointer); entry.canvas.addEventListener("pointercancel", finishMiniPointer);
   entry.canvas.addEventListener("mouseleave", () => { entry.canvas.classList.remove("price-axis"); if (!entry.interaction) { state.linkedHoverIndex = null; if (state.chartsLinked) redraw(); } });
 });
