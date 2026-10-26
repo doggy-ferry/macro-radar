@@ -1,5 +1,6 @@
 import { loadWorkspace } from "./src/storage/index.js";
 import { computeIndicator } from "./src/indicators/index.js";
+import { MarketSeriesRegistry } from "./src/data/index.js";
 import { captureViewportAnchor, restoreViewportAnchor } from "./src/chart/viewport-anchor.js";
 
 const DEBUG_MODE = new URLSearchParams(window.location.search).has("debug");
@@ -200,9 +201,9 @@ let liveRefreshInFlight = false;
 let watchlistRefreshTimer;
 let watchlistRefreshInFlight = false;
 let symbolSearchSequence = 0;
-const marketDataCache = new Map();
+const marketSeriesRegistry = new MarketSeriesRegistry();
+const marketDataViewCache = new Map();
 const marketDataRequests = new Map();
-const marketMetaCache = new Map();
 const watchlistFlashes = new Map();
 
 function seededRandom(seed) {
@@ -240,8 +241,20 @@ function generateData(symbol, timeframe) {
 function symbolDefinition(code) { return symbols.find((item) => item.code === code) || { code, name: code, exchange: "US", price: 100, change: 0, type: "股票" }; }
 function providerSymbol(code) { const item = symbolDefinition(code); return item.providerCode || item.code; }
 function sessionForTimeframe(timeframe) { return ["1m", "5m", "15m", "1h"].includes(timeframe) ? state.sessionMode : "regular"; }
-function marketCacheKey(code, timeframe) { return `${providerSymbol(code)}|${timeframe}|${sessionForTimeframe(timeframe)}`; }
-function dataForSymbol(code, timeframe) { return marketDataCache.get(marketCacheKey(code, timeframe)) || generateData(code, timeframe); }
+function marketCacheKey(code, timeframe) {
+  return marketSeriesRegistry.ensureSeries({ symbol: providerSymbol(code), timeframe, session: sessionForTimeframe(timeframe), adjust: "none", dataVersion: "yahoo-v1" }, { timeframeMs: timeframeStepMs(timeframe) });
+}
+function marketSnapshot(code, timeframe, options) { return marketSeriesRegistry.snapshot(marketCacheKey(code, timeframe), options); }
+function marketMetaForSymbol(code, timeframe) { const snapshot = marketSnapshot(code, timeframe); return { ...snapshot.metadata, events: snapshot.events }; }
+function dataForSymbol(code, timeframe) {
+  const key = marketCacheKey(code, timeframe), snapshot = marketSeriesRegistry.snapshot(key);
+  if (!snapshot.bars.length) return generateData(code, timeframe);
+  const cached = marketDataViewCache.get(key);
+  if (cached?.version === snapshot.version) return cached.data;
+  const data = snapshot.bars.map((bar) => ({ ...bar, time: new Date(bar.time) }));
+  marketDataViewCache.set(key, { version: snapshot.version, data });
+  return data;
+}
 function upsertSymbol(definition) {
   const existing = symbols.find((item) => item.code === definition.code); if (existing) { Object.assign(existing, definition); return existing; }
   const item = { price: 100, change: 0, type: "股票", ...definition }; symbols.push(item); return item;
@@ -252,9 +265,20 @@ function updateSymbolQuote(code, meta, data) {
   if (Number.isFinite(last)) item.price = last; if (Number.isFinite(last) && Number.isFinite(previous) && previous !== 0) item.change = (last - previous) / previous * 100;
 }
 async function fetchMarketData(code, timeframe, options = {}) {
-  const key = marketCacheKey(code, timeframe), requestKey = `${key}|${options.refresh ? "refresh" : "history"}`; if (marketDataRequests.has(requestKey)) return marketDataRequests.get(requestKey);
+  const key = marketCacheKey(code, timeframe), mode = options.prepend ? "prepend" : options.refresh ? "refresh" : "history", requestKey = `${key}|${mode}`; if (marketDataRequests.has(requestKey)) return marketDataRequests.get(requestKey);
   const session = sessionForTimeframe(timeframe);
-  const request = fetch(`/api/chart?symbol=${encodeURIComponent(providerSymbol(code))}&timeframe=${encodeURIComponent(timeframe)}&session=${session}${options.refresh ? "&refresh=1" : ""}`, { cache: "no-store" }).then(async (response) => { const payload = await response.json(); if (!response.ok || payload.error) throw new Error(payload.error || `HTTP ${response.status}`); const incoming = (payload.bars || []).map((bar) => ({ ...bar, time: new Date(bar.time) })).filter((bar) => Number.isFinite(bar.open) && Number.isFinite(bar.high) && Number.isFinite(bar.low) && Number.isFinite(bar.close)); if (incoming.length < 2) throw new Error("返回的 K 线数量不足"); const existing = options.refresh ? marketDataCache.get(key) || [] : [], merged = new Map(existing.map((bar) => [bar.time.getTime(), bar])); incoming.forEach((bar) => merged.set(bar.time.getTime(), bar)); const data = [...merged.values()].sort((a, b) => a.time - b.time); const priorMeta = marketMetaCache.get(key), eventMap = new Map([...(priorMeta?.events || []), ...(payload.events || [])].map((item) => [`${item.type}:${item.time}`, item])); payload.events = [...eventMap.values()].sort((a, b) => a.time - b.time); marketDataCache.set(key, data); marketMetaCache.set(key, payload); updateSymbolQuote(code, payload, data); return { data, meta: payload }; }).finally(() => marketDataRequests.delete(requestKey));
+  const token = marketSeriesRegistry.beginRequest(key, mode);
+  const request = fetch(`/api/chart?symbol=${encodeURIComponent(providerSymbol(code))}&timeframe=${encodeURIComponent(timeframe)}&session=${session}${options.refresh ? "&refresh=1" : ""}`, { cache: "no-store" }).then(async (response) => {
+    const payload = await response.json();
+    if (!response.ok || payload.error) throw new Error(payload.error || `HTTP ${response.status}`);
+    const { bars = [], events = [], ...metadata } = payload;
+    const result = marketSeriesRegistry.applyResponse(token, { mode, bars, events, metadata });
+    const snapshot = marketSeriesRegistry.snapshot(key);
+    if (snapshot.bars.length < 2) throw new Error("返回的有效 K 线数量不足");
+    const data = dataForSymbol(code, timeframe), meta = { ...snapshot.metadata, events: snapshot.events };
+    if (result.accepted) updateSymbolQuote(code, meta, data);
+    return { data, meta, accepted: result.accepted };
+  }).finally(() => marketDataRequests.delete(requestKey));
   marketDataRequests.set(requestKey, request); return request;
 }
 function flashMarketTick(previous, latest) {
@@ -278,7 +302,7 @@ async function loadMarketDataForSlot(slot = state.activeChartSlot, resetView = t
 }
 function updateFeedStatus() {
   const feed = $("#feedStatus"), source = $("#marketSource"), marketState = $("#marketState"), sessionToggle = $("#sessionToggle"), timezone = $("#exchangeTimezone"), item = symbolDefinition(state.symbol); if (!feed || !source || !marketState) return;
-  const meta = marketMetaCache.get(marketCacheKey(state.symbol, state.timeframe));
+  const meta = marketMetaForSymbol(state.symbol, state.timeframe);
   const updated = state.lastMarketUpdate ? new Date(state.lastMarketUpdate).toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "";
   const phaseLabels = { pre: "盘前", regular: "盘中", post: "盘后", closed: "已收盘" }, phase = meta?.marketPhase || "closed";
   source.textContent = `${meta?.exchange || item.exchange} · ${state.dataSource === "Yahoo Finance" ? "Yahoo 延迟行情" : state.dataSource}`; feed.textContent = state.dataError ? "● 自动刷新暂缓" : state.dataSource === "正在载入行情" ? "● 正在载入行情" : state.dataSource === "Yahoo Finance" ? `● 12秒轮询${updated ? ` · ${updated}` : ""}` : "● 行情数据正常"; feed.title = state.dataError || "当前适配器按订阅逻辑更新当前 K 线；Yahoo 数据本身可能延迟"; feed.classList.toggle("negative", Boolean(state.dataError)); marketState.innerHTML = `<i></i> ${phaseLabels[phase]} · ${state.dataSource === "Yahoo Finance" ? "延迟" : state.dataSource}`; marketState.dataset.phase = phase;
@@ -532,7 +556,7 @@ function builtInIndicatorRequest(id, slot) {
   if (id === "VOL") return { type: "VOL", params: { maLength: setting.maPeriod } };
   if (id === "VWAP") {
     const symbol = slot === 0 ? state.symbol : state.secondarySymbols[slot - 1], timeframe = slot === 0 ? state.timeframe : (state.chartsLinked ? state.timeframe : state.secondaryTimeframes[slot - 1]);
-    const timezone = marketMetaCache.get(marketCacheKey(symbol, timeframe))?.timezone || "UTC";
+    const timezone = marketMetaForSymbol(symbol, timeframe)?.timezone || "UTC";
     return { type: "VWAP", params: { anchor: setting.anchor === "cumulative" ? "cumulative" : "session", source: ["open", "high", "low", "close", "hl2", "hlc3", "ohlc4"].includes(setting.source) ? setting.source : "hlc3", timeZone: timezone, sessionStartMinute: 0 } };
   }
   return null;
@@ -653,7 +677,7 @@ function corporateEventLabel(event) {
   return `拆股${ratio ? ` · ${ratio}` : ""}`;
 }
 function activeCorporateEvents() {
-  const meta = marketMetaCache.get(marketCacheKey(state.symbol, state.timeframe));
+  const meta = marketMetaForSymbol(state.symbol, state.timeframe);
   return (meta?.events || []).filter((event) => state.corporateEvents[event.type] !== false && Number.isFinite(Number(event.time)));
 }
 function drawCorporateEventMarkers(ctx, metrics) {
@@ -675,7 +699,7 @@ function hitTestCorporateEvent(x, y) {
   return (chart._eventMarkers || []).find((marker) => Math.hypot(x - marker.x, y - marker.y) <= marker.radius) || null;
 }
 function updateCorporateEventsUI() {
-  const meta = marketMetaCache.get(marketCacheKey(state.symbol, state.timeframe)), events = meta?.events || [], visibleCount = events.filter((event) => state.corporateEvents[event.type] !== false).length, button = $("#eventButton");
+  const meta = marketMetaForSymbol(state.symbol, state.timeframe), events = meta?.events || [], visibleCount = events.filter((event) => state.corporateEvents[event.type] !== false).length, button = $("#eventButton");
   if (button) { button.textContent = `事件${visibleCount ? ` ${visibleCount}` : ""}`; button.classList.toggle("active", visibleCount > 0); button.title = events.length ? `已载入 ${events.length} 个公司事件` : "当前历史范围没有公司事件"; }
   $$('[data-corporate-event]').forEach((input) => { input.checked = state.corporateEvents[input.dataset.corporateEvent] !== false; });
 }
@@ -961,7 +985,7 @@ function setActiveChartSlot(slot) { const panel = $(`[data-chart-slot="${slot}"]
 
 function drawMiniChart(entry) {
   const index = entry.slot - 1, symbol = state.secondarySymbols[index] || symbols[(entry.slot) % symbols.length].code;
-  const timeframe = state.chartsLinked ? state.timeframe : (state.secondaryTimeframes[index] || "1D"), data = dataForSymbol(symbol, timeframe), cacheKey = marketCacheKey(symbol, timeframe); if (!marketDataCache.has(cacheKey) && !marketDataRequests.has(`${cacheKey}|history`)) loadMarketDataForSlot(entry.slot, true);
+  const timeframe = state.chartsLinked ? state.timeframe : (state.secondaryTimeframes[index] || "1D"), data = dataForSymbol(symbol, timeframe), cacheKey = marketCacheKey(symbol, timeframe); if (!marketSeriesRegistry.snapshot(cacheKey).bars.length && !marketDataRequests.has(`${cacheKey}|history`)) loadMarketDataForSlot(entry.slot, true);
   const rect = fitCanvas(entry.canvas, entry.context), width = rect.width, height = rect.height, ctx = entry.context; ctx.clearRect(0, 0, width, height); drawGrid(ctx, width, height, 4, 5);
   const view = miniView(entry.slot), start = view.start, end = view.end;
   const visible = data.slice(start, Math.min(data.length, end)); if (!visible.length) return; const viewWidth = end - start; const pad = { top: 16, right: 54, bottom: 17, left: 7 }, plotWidth = width - pad.left - pad.right, activeIds = indicatorStateForSlot(entry.slot).active, subPanes = subPaneGroups(entry.slot), subAreaHeight = subPanes.length ? Math.min(height * .42, Math.max(42, subPanes.length * 38)) : 0, plotHeight = height - pad.top - pad.bottom - subAreaHeight;
@@ -1229,7 +1253,7 @@ async function renderSymbolResults(query = "") {
 }
 
 function updateHeader() {
-  const item = symbolDefinition(state.symbol), last = state.data.at(-1), meta = marketMetaCache.get(marketCacheKey(state.symbol, state.timeframe)), previous = meta?.regularMarketPreviousClose || item.previousClose, price = last?.close ?? item.price, percent = previous ? (price - previous) / previous * 100 : item.change, absolute = previous ? price - previous : price * percent / (100 + percent || 100); $("#symbolTitle").textContent = item.name; $("#lastPrice").textContent = formatPrice(price);
+  const item = symbolDefinition(state.symbol), last = state.data.at(-1), meta = marketMetaForSymbol(state.symbol, state.timeframe), previous = meta?.regularMarketPreviousClose || item.previousClose, price = last?.close ?? item.price, percent = previous ? (price - previous) / previous * 100 : item.change, absolute = previous ? price - previous : price * percent / (100 + percent || 100); $("#symbolTitle").textContent = item.name; $("#lastPrice").textContent = formatPrice(price);
   const change = $("#priceChange"); change.textContent = `${absolute >= 0 ? "+" : ""}${absolute.toFixed(2)}  ${percent >= 0 ? "+" : ""}${percent.toFixed(2)}%`; change.className = `price-change ${percent >= 0 ? "positive" : "negative"}`;
   if (last) $("#ohlc").innerHTML = `<span>开 <b>${formatPrice(last.open)}</b></span><span>高 <b>${formatPrice(last.high)}</b></span><span>低 <b>${formatPrice(last.low)}</b></span><span>收 <b>${formatPrice(last.close)}</b></span>`; updateFeedStatus(); updateCorporateEventsUI(); updateActiveChartControls();
 }
