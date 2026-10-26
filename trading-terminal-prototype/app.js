@@ -1,3 +1,11 @@
+import { loadWorkspace } from "./src/storage/index.js";
+
+const DEBUG_MODE = new URLSearchParams(window.location.search).has("debug");
+if (DEBUG_MODE) {
+  window.addEventListener("error", (event) => { document.title = `Northstar Error · ${event.message}`; });
+  window.addEventListener("unhandledrejection", (event) => { document.title = `Northstar Rejection · ${event.reason?.message || event.reason}`; });
+}
+
 const symbols = [
   { code: "NVDA", name: "NVIDIA Corporation", exchange: "NASDAQ", price: 187.62, change: 1.85, type: "股票" },
   { code: "QQQ", name: "Invesco QQQ Trust", exchange: "NASDAQ", price: 621.48, change: .74, type: "ETF" },
@@ -87,12 +95,13 @@ const drawingFamilies = {
 };
 const multiPointRequirements = { pattern: 5, cypher: 5, "head-shoulders": 5, triangle: 3, "elliott-impulse": 6, "elliott-correction": 4, polyline: 4 };
 
-function loadJson(key, fallback) {
-  try { return JSON.parse(localStorage.getItem(key) || JSON.stringify(fallback)); }
-  catch { return fallback; }
-}
+const initialWorkspaceResult = loadWorkspace(localStorage, { persistMigration: false });
+const initialWorkspace = initialWorkspaceResult.workspace;
+const initialCharts = initialWorkspace.charts;
+if (initialWorkspaceResult.warnings.length) console.warn("Northstar workspace recovery:", initialWorkspaceResult.warnings);
+if (DEBUG_MODE) document.title = `Northstar Debug · ${initialWorkspaceResult.source} · ${initialCharts[0].indicators.length} indicators`;
 
-const customIndicatorScripts = loadJson("northstar.customIndicatorScripts", []).filter((item) => item?.id && item?.source);
+const customIndicatorScripts = initialWorkspace.customIndicatorScripts.filter((item) => item?.id && item?.source);
 customIndicatorScripts.forEach((item) => indicators.push({
   id: item.id,
   name: item.title || "自定义指标",
@@ -103,38 +112,38 @@ customIndicatorScripts.forEach((item) => indicators.push({
   defaults: { visible: true, pane: item.overlay === false ? "sub" : "main", color: item.color || "#6d8dff", width: 1.5 },
 }));
 
-const savedSettings = loadJson("northstar.indicatorSettings", {});
+const savedSettings = initialCharts[0].indicatorSettings;
 const initialSettings = Object.fromEntries(indicators.map((item) => [item.id, { ...item.defaults, ...(savedSettings[item.id] || {}) }]));
-const savedSecondarySettings = loadJson("northstar.secondaryIndicatorSettings", [{}, {}, {}]);
+const savedSecondarySettings = initialCharts.slice(1).map((chartState) => chartState.indicatorSettings);
 const initialSecondarySettings = [0, 1, 2].map((slot) => Object.fromEntries(indicators.map((item) => [item.id, { ...item.defaults, ...(savedSecondarySettings[slot]?.[item.id] || {}) }])));
 
 const state = {
-  symbol: localStorage.getItem("northstar.symbol") || "NVDA",
-  timeframe: localStorage.getItem("northstar.timeframe") || "1D",
-  activeIndicators: loadJson("northstar.indicators", ["MA20", "MA50", "VOL", "RSI"]),
+  symbol: initialCharts[0].symbol,
+  timeframe: initialCharts[0].timeframe,
+  activeIndicators: initialCharts[0].indicators,
   indicatorSettings: initialSettings,
-  secondaryIndicators: loadJson("northstar.secondaryIndicators", [[], [], []]),
+  secondaryIndicators: initialCharts.slice(1).map((chartState) => chartState.indicators),
   secondaryIndicatorSettings: initialSecondarySettings,
   indicatorPointerDrag: null,
   settingsTarget: null,
   settingsTargetSlot: 0,
   scriptTargetId: null,
-  scriptAlertLog: loadJson("northstar.scriptAlertLog", []),
+  scriptAlertLog: initialWorkspace.scriptAlertLog,
   scriptAlertSeen: new Set(),
-  theme: localStorage.getItem("northstar.theme") || "dark",
-  chartType: localStorage.getItem("northstar.chartType") || "candles",
-  secondaryChartTypes: loadJson("northstar.secondaryChartTypes", ["candles", "candles", "candles"]),
+  theme: initialWorkspace.preferences.theme,
+  chartType: initialCharts[0].chartType,
+  secondaryChartTypes: initialCharts.slice(1).map((chartState) => chartState.chartType),
   tool: "cursor",
-  drawings: loadJson("northstar.drawings", []),
-  secondaryDrawings: loadJson("northstar.secondaryDrawings", [[], [], []]),
+  drawings: initialCharts[0].drawings,
+  secondaryDrawings: initialCharts.slice(1).map((chartState) => chartState.drawings),
   selectedDrawingId: null,
   drawingInteraction: null,
   drawingHistories: Array.from({ length: 4 }, () => ({ undo: [], redo: [] })),
-  nextDrawingId: Number(localStorage.getItem("northstar.nextDrawingId")) || 1,
+  nextDrawingId: initialWorkspace.nextDrawingId,
   drawingFamily: null,
-  drawingFavorites: loadJson("northstar.drawingFavorites", ["trend", "horizontal"]),
-  magnet: localStorage.getItem("northstar.magnet") === "true",
-  keepDrawing: localStorage.getItem("northstar.keepDrawing") === "true",
+  drawingFavorites: initialWorkspace.preferences.drawingFavorites,
+  magnet: initialWorkspace.preferences.magnet,
+  keepDrawing: initialWorkspace.preferences.keepDrawing,
   drawingsLocked: false,
   drawingsHidden: false,
   pendingPoint: null,
@@ -142,9 +151,9 @@ const state = {
   data: [],
   dataSource: "模拟数据",
   dataError: null,
-  sessionMode: localStorage.getItem("northstar.sessionMode") === "extended" ? "extended" : "regular",
-  corporateEvents: { dividend: true, split: true, ...loadJson("northstar.corporateEvents", {}) },
-  activeRange: localStorage.getItem("northstar.activeRange") || "6mo",
+  sessionMode: initialWorkspace.preferences.sessionMode,
+  corporateEvents: initialWorkspace.preferences.corporateEvents,
+  activeRange: initialWorkspace.preferences.activeRange,
   lastMarketUpdate: 0,
   watchlistUpdatedAt: 0,
   watchlistError: null,
@@ -157,19 +166,19 @@ const state = {
   axisInteraction: null,
   priceScale: 1,
   priceOffset: 0,
-  secondaryPriceScales: loadJson("northstar.secondaryPriceScales", [1, 1, 1]),
-  secondaryPriceOffsets: loadJson("northstar.secondaryPriceOffsets", [0, 0, 0]),
-  subchartHeight: Math.max(72, Math.min(360, Number(localStorage.getItem("northstar.subchartHeight")) || 128)),
+  secondaryPriceScales: initialCharts.slice(1).map((chartState) => chartState.priceScale),
+  secondaryPriceOffsets: initialCharts.slice(1).map((chartState) => chartState.priceOffset),
+  subchartHeight: initialWorkspace.preferences.subchartHeight,
   subchartResize: null,
-  subPaneWeights: loadJson("northstar.subPaneWeights", [{}, {}, {}, {}]),
+  subPaneWeights: initialCharts.map((chartState) => chartState.subPaneWeights),
   subPaneResize: null,
-  panelClosed: localStorage.getItem("northstar.panelClosed") === "true",
-  chartLayout: localStorage.getItem("northstar.chartLayout") || "single",
-  chartsLinked: localStorage.getItem("northstar.chartsLinked") !== "false",
-  secondarySymbols: loadJson("northstar.secondarySymbols", ["QQQ", "SPY", "TSLA"]),
-  secondaryTimeframes: loadJson("northstar.secondaryTimeframes", ["1D", "1D", "1D"]),
-  secondaryViews: loadJson("northstar.secondaryViews", [{ start: 608, end: 728 }, { start: 608, end: 728 }, { start: 608, end: 728 }]),
-  activeChartSlot: Number(localStorage.getItem("northstar.activeChartSlot")) || 0,
+  panelClosed: initialWorkspace.preferences.panelClosed,
+  chartLayout: initialWorkspace.layout.chartLayout,
+  chartsLinked: initialWorkspace.layout.chartsLinked,
+  secondarySymbols: initialCharts.slice(1).map((chartState) => chartState.symbol),
+  secondaryTimeframes: initialCharts.slice(1).map((chartState) => chartState.timeframe),
+  secondaryViews: initialCharts.slice(1).map((chartState) => chartState.view),
+  activeChartSlot: initialWorkspace.layout.activeChartSlot,
   linkedHoverIndex: null,
 };
 
