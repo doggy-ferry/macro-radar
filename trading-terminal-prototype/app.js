@@ -204,39 +204,8 @@ let symbolSearchSequence = 0;
 const marketSeriesRegistry = new MarketSeriesRegistry();
 const marketDataViewCache = new Map();
 const marketDataRequests = new Map();
+const marketSeriesStatus = new Map();
 const watchlistFlashes = new Map();
-
-function seededRandom(seed) {
-  let value = seed % 2147483647;
-  if (value <= 0) value += 2147483646;
-  return () => (value = value * 16807 % 2147483647) / 2147483647;
-}
-
-function generateData(symbol, timeframe) {
-  const item = symbols.find((entry) => entry.code === symbol) || symbols[0];
-  const seed = [...`${symbol}${timeframe}`].reduce((sum, char) => sum + char.charCodeAt(0), 0);
-  const random = seededRandom(seed);
-  // 保留足够长的本地历史，让用户向右拖动时能持续查看更早的K线。
-  const count = 720;
-  const result = [];
-  let close = item.price * (0.72 + random() * .08);
-  const volatility = symbol === "BTCUSD" ? .025 : symbol.includes("USD") ? .006 : .018;
-  const trend = (item.price - close) / count;
-  const stepMs = timeframeStepMs(timeframe);
-  for (let i = 0; i < count; i++) {
-    const open = close;
-    const movement = trend + (random() - .47) * close * volatility;
-    close = Math.max(.01, open + movement);
-    const spread = close * volatility * (.35 + random() * .8);
-    const high = Math.max(open, close) + spread * random();
-    const low = Math.min(open, close) - spread * random();
-    const volume = Math.round((.35 + random() * 1.5) * 1_000_000);
-    result.push({ open, high, low, close, volume, time: new Date(Date.now() - (count - i) * stepMs) });
-  }
-  const factor = item.price / result.at(-1).close;
-  result.forEach((bar) => { bar.open *= factor; bar.high *= factor; bar.low *= factor; bar.close *= factor; });
-  return result;
-}
 
 function symbolDefinition(code) { return symbols.find((item) => item.code === code) || { code, name: code, exchange: "US", price: 100, change: 0, type: "股票" }; }
 function providerSymbol(code) { const item = symbolDefinition(code); return item.providerCode || item.code; }
@@ -248,11 +217,11 @@ function marketSnapshot(code, timeframe, options) { return marketSeriesRegistry.
 function marketMetaForSymbol(code, timeframe) { const snapshot = marketSnapshot(code, timeframe); return { ...snapshot.metadata, events: snapshot.events }; }
 function dataForSymbol(code, timeframe) {
   const key = marketCacheKey(code, timeframe), snapshot = marketSeriesRegistry.snapshot(key);
-  if (!snapshot.bars.length) return generateData(code, timeframe);
+  if (!snapshot.bars.length) return [];
   const cached = marketDataViewCache.get(key);
-  if (cached?.version === snapshot.version) return cached.data;
+  if (cached?.version === snapshot.barsVersion) return cached.data;
   const data = snapshot.bars.map((bar) => ({ ...bar, time: new Date(bar.time) }));
-  marketDataViewCache.set(key, { version: snapshot.version, data });
+  marketDataViewCache.set(key, { version: snapshot.barsVersion, data });
   return data;
 }
 function upsertSymbol(definition) {
@@ -268,6 +237,7 @@ async function fetchMarketData(code, timeframe, options = {}) {
   const key = marketCacheKey(code, timeframe), mode = options.prepend ? "prepend" : options.refresh ? "refresh" : "history", requestKey = `${key}|${mode}`; if (marketDataRequests.has(requestKey)) return marketDataRequests.get(requestKey);
   const session = sessionForTimeframe(timeframe);
   const token = marketSeriesRegistry.beginRequest(key, mode);
+  if (mode === "history") marketSeriesStatus.set(key, { state: "loading", error: null });
   const request = fetch(`/api/chart?symbol=${encodeURIComponent(providerSymbol(code))}&timeframe=${encodeURIComponent(timeframe)}&session=${session}${options.refresh ? "&refresh=1" : ""}`, { cache: "no-store" }).then(async (response) => {
     const payload = await response.json();
     if (!response.ok || payload.error) throw new Error(payload.error || `HTTP ${response.status}`);
@@ -276,8 +246,11 @@ async function fetchMarketData(code, timeframe, options = {}) {
     const snapshot = marketSeriesRegistry.snapshot(key);
     if (snapshot.bars.length < 2) throw new Error("返回的有效 K 线数量不足");
     const data = dataForSymbol(code, timeframe), meta = { ...snapshot.metadata, events: snapshot.events };
-    if (result.accepted) updateSymbolQuote(code, meta, data);
-    return { data, meta, accepted: result.accepted };
+    if (result.accepted) { marketSeriesStatus.set(key, { state: "ready", error: null }); updateSymbolQuote(code, meta, data); }
+    return { data, meta, accepted: result.accepted, changed: Boolean(result.changed), barsChanged: Boolean(result.bars?.added || result.bars?.replaced), key };
+  }).catch((error) => {
+    if (mode === "history" || !marketSeriesRegistry.snapshot(key).bars.length) marketSeriesStatus.set(key, { state: "error", error: error.message });
+    throw error;
   }).finally(() => marketDataRequests.delete(requestKey));
   marketDataRequests.set(requestKey, request); return request;
 }
@@ -288,16 +261,34 @@ function flashMarketTick(previous, latest) {
 }
 async function loadMarketDataForSlot(slot = state.activeChartSlot, resetView = true, options = {}) {
   const code = slot === 0 ? state.symbol : state.secondarySymbols[slot - 1], timeframe = slot === 0 ? state.timeframe : (state.chartsLinked ? state.timeframe : state.secondaryTimeframes[slot - 1]); if (!code) return;
+  const requestedKey = marketCacheKey(code, timeframe);
   if (slot === 0 && !options.refresh) { state.dataError = null; state.dataSource = "正在载入行情"; updateFeedStatus(); }
   try {
-    const oldData = slot === 0 ? state.data : dataForSymbol(code, timeframe), previousClose = oldData.at(-1)?.close, oldTotal = oldData.length, oldView = slot === 0 ? { start: state.viewStart, end: state.viewEnd } : miniView(slot), wasRealtime = Math.abs(oldView.end - (oldTotal + REALTIME_MARGIN_BARS)) < 1.5, viewportAnchor = captureViewportAnchor(oldData, oldView);
-    const { data, meta } = await fetchMarketData(code, timeframe, options); const currentCode = slot === 0 ? state.symbol : state.secondarySymbols[slot - 1], currentTimeframe = slot === 0 ? state.timeframe : (state.chartsLinked ? state.timeframe : state.secondaryTimeframes[slot - 1]); if (currentCode !== code || currentTimeframe !== timeframe) return;
+    const previousClose = (slot === 0 ? state.data : dataForSymbol(code, timeframe)).at(-1)?.close;
+    const { data, meta, accepted, barsChanged } = await fetchMarketData(code, timeframe, options);
+    const currentCode = slot === 0 ? state.symbol : state.secondarySymbols[slot - 1], currentTimeframe = slot === 0 ? state.timeframe : (state.chartsLinked ? state.timeframe : state.secondaryTimeframes[slot - 1]);
+    if (marketCacheKey(currentCode, currentTimeframe) !== requestedKey || !accepted) return;
+    const currentData = slot === 0 ? state.data : dataForSymbol(code, timeframe), currentView = slot === 0 ? { start: state.viewStart, end: state.viewEnd } : miniView(slot), currentTotal = currentData.length, wasRealtime = Math.abs(currentView.end - (currentTotal + REALTIME_MARGIN_BARS)) < 1.5, viewportAnchor = captureViewportAnchor(currentData, currentView);
     state.lastMarketUpdate = Date.now();
-    if (slot === 0) { state.data = data; state.dataSource = meta.source || "市场数据"; state.dataError = null; if (resetView) resetViewState(); else if (wasRealtime) { const width = Math.max(12, oldView.end - oldView.start), end = data.length + REALTIME_MARGIN_BARS; const next = clampView(end - width, end); state.viewStart = next.start; state.viewEnd = next.end; } else { const anchored = restoreViewportAnchor(data, viewportAnchor); if (anchored) { const next = clampView(anchored.start, anchored.end); state.viewStart = next.start; state.viewEnd = next.end; } } updateHeader(); renderWatchlist(); renderSymbolDetail(); redraw(); scheduleAlertEvaluation(); updateFeedStatus(); flashMarketTick(previousClose, data.at(-1)?.close); }
-    else { const index = slot - 1, nextRange = resetView ? rangeViewForData(data) : null, anchored = restoreViewportAnchor(data, viewportAnchor), width = Math.max(12, oldView.end - oldView.start), end = data.length + REALTIME_MARGIN_BARS; state.secondaryViews[index] = nextRange ? clampMiniView(nextRange.start, nextRange.end, data.length) : wasRealtime ? clampMiniView(end - width, end, data.length) : anchored ? clampMiniView(anchored.start, anchored.end, data.length) : clampMiniView(oldView.start, oldView.end, data.length); persistSecondaryViews(); drawMiniCharts(); renderSymbolDetail(); if (slot === state.activeChartSlot) { updateHeader(); renderWatchlist(); updateFeedStatus(); flashMarketTick(previousClose, data.at(-1)?.close); } }
+    if (slot === 0) {
+      state.data = data; state.dataSource = meta.source || "市场数据"; state.dataError = null;
+      if (resetView) resetViewState();
+      else if (barsChanged && wasRealtime) { const width = Math.max(12, currentView.end - currentView.start), end = data.length + REALTIME_MARGIN_BARS, next = clampView(end - width, end); state.viewStart = next.start; state.viewEnd = next.end; }
+      else if (barsChanged) { const anchored = restoreViewportAnchor(data, viewportAnchor); if (anchored) { const next = clampView(anchored.start, anchored.end); state.viewStart = next.start; state.viewEnd = next.end; } }
+      updateHeader(); renderWatchlist(); renderSymbolDetail(); redraw(); if (barsChanged) scheduleAlertEvaluation(); updateFeedStatus(); flashMarketTick(previousClose, data.at(-1)?.close);
+    } else {
+      const index = slot - 1, nextRange = resetView ? rangeViewForData(data) : null, anchored = restoreViewportAnchor(data, viewportAnchor), width = Math.max(12, currentView.end - currentView.start), end = data.length + REALTIME_MARGIN_BARS;
+      if (nextRange) state.secondaryViews[index] = clampMiniView(nextRange.start, nextRange.end, data.length);
+      else if (barsChanged && wasRealtime) state.secondaryViews[index] = clampMiniView(end - width, end, data.length);
+      else if (barsChanged && anchored) state.secondaryViews[index] = clampMiniView(anchored.start, anchored.end, data.length);
+      persistSecondaryViews(); drawMiniCharts(); renderSymbolDetail(); if (slot === state.activeChartSlot) { updateHeader(); renderWatchlist(); updateFeedStatus(); flashMarketTick(previousClose, data.at(-1)?.close); }
+    }
   } catch (error) {
-    if (options.refresh) { state.dataError = `自动刷新暂缓：${error.message}`; updateFeedStatus(); return; }
-    if (slot === 0 && state.symbol === code && state.timeframe === timeframe) { state.data = generateData(code, timeframe); state.dataSource = "模拟回退"; state.dataError = error.message; resetViewState(); updateHeader(); redraw(); scheduleAlertEvaluation(); updateFeedStatus(); toast("行情暂不可用，已切换到模拟数据"); }
+    const currentCode = slot === 0 ? state.symbol : state.secondarySymbols[slot - 1], currentTimeframe = slot === 0 ? state.timeframe : (state.chartsLinked ? state.timeframe : state.secondaryTimeframes[slot - 1]);
+    if (marketCacheKey(currentCode, currentTimeframe) !== requestedKey) return;
+    if (options.refresh) { if (slot === 0) { state.dataError = `自动刷新暂缓：${error.message}`; updateFeedStatus(); } return; }
+    if (slot === 0) { state.data = []; state.dataSource = "行情不可用"; state.dataError = error.message; resetViewState(); updateHeader(); redraw(); updateFeedStatus(); toast("行情暂不可用，未使用模拟 K 线"); }
+    else drawMiniCharts();
   }
 }
 function updateFeedStatus() {
@@ -305,7 +296,7 @@ function updateFeedStatus() {
   const meta = marketMetaForSymbol(state.symbol, state.timeframe);
   const updated = state.lastMarketUpdate ? new Date(state.lastMarketUpdate).toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "";
   const phaseLabels = { pre: "盘前", regular: "盘中", post: "盘后", closed: "已收盘" }, phase = meta?.marketPhase || "closed";
-  source.textContent = `${meta?.exchange || item.exchange} · ${state.dataSource === "Yahoo Finance" ? "Yahoo 延迟行情" : state.dataSource}`; feed.textContent = state.dataError ? "● 自动刷新暂缓" : state.dataSource === "正在载入行情" ? "● 正在载入行情" : state.dataSource === "Yahoo Finance" ? `● 12秒轮询${updated ? ` · ${updated}` : ""}` : "● 行情数据正常"; feed.title = state.dataError || "当前适配器按订阅逻辑更新当前 K 线；Yahoo 数据本身可能延迟"; feed.classList.toggle("negative", Boolean(state.dataError)); marketState.innerHTML = `<i></i> ${phaseLabels[phase]} · ${state.dataSource === "Yahoo Finance" ? "延迟" : state.dataSource}`; marketState.dataset.phase = phase;
+  source.textContent = `${meta?.exchange || item.exchange} · ${state.dataSource === "Yahoo Finance" ? "Yahoo 延迟行情" : state.dataSource}`; feed.textContent = state.dataError ? (state.data.length ? "● 自动刷新暂缓" : "● 行情载入失败") : state.dataSource === "正在载入行情" ? "● 正在载入行情" : state.dataSource === "Yahoo Finance" ? `● 12秒轮询${updated ? ` · ${updated}` : ""}` : "● 行情数据正常"; feed.title = state.dataError || "当前适配器按订阅逻辑更新当前 K 线；Yahoo 数据本身可能延迟"; feed.classList.toggle("negative", Boolean(state.dataError)); marketState.innerHTML = `<i></i> ${phaseLabels[phase]} · ${state.dataSource === "Yahoo Finance" ? "延迟" : state.dataSource}`; marketState.dataset.phase = phase;
   if (timezone) { timezone.textContent = meta?.exchangeTimezoneShortName || meta?.timezone || "交易所时区"; timezone.title = meta?.timezone || "等待品种元数据"; }
   if (sessionToggle) { const intraday = ["1m", "5m", "15m", "1h"].includes(state.timeframe); sessionToggle.hidden = !(intraday && meta?.hasExtendedHours); sessionToggle.textContent = state.sessionMode === "extended" ? "ETH" : "RTH"; sessionToggle.classList.toggle("active", state.sessionMode === "extended"); sessionToggle.title = state.sessionMode === "extended" ? "当前显示盘前、常规与盘后；点击切换到常规时段" : "当前仅显示常规时段；点击加入盘前和盘后"; }
 }
@@ -657,6 +648,14 @@ function drawGrid(ctx, width, height, rows = 5, columns = 7) {
   for (let i = 1; i < columns; i++) { const x = Math.round(i * width / columns) + .5; ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, height); ctx.stroke(); }
 }
 
+function drawDataState(ctx, width, height, status, fallback = "暂无行情数据") {
+  const loading = status?.state === "loading";
+  ctx.save(); ctx.fillStyle = themeColor("--muted-2"); ctx.font = "12px system-ui"; ctx.textAlign = "center";
+  ctx.fillText(loading ? "正在载入行情…" : status?.error ? "行情暂不可用" : fallback, width / 2, height / 2 - 4);
+  if (status?.error) { ctx.font = "9px system-ui"; ctx.fillText(String(status.error).slice(0, 80), width / 2, height / 2 + 15); }
+  ctx.restore();
+}
+
 function drawLineSeries(ctx, values, xFor, yFor, color, lineWidth = 1.4, dash = []) {
   ctx.strokeStyle = color; ctx.lineWidth = lineWidth; ctx.setLineDash(dash); ctx.beginPath();
   let started = false;
@@ -867,7 +866,7 @@ function drawDrawingObject(ctx, drawing, metrics) {
 function drawChart() {
   const rect = fitCanvas(chart, chartCtx); const width = rect.width; const height = rect.height;
   chartCtx.clearRect(0, 0, width, height); drawGrid(chartCtx, width, height);
-  const data = visibleData(); if (!data.length) return; const viewWidth = state.viewEnd - state.viewStart;
+  const data = visibleData(); if (!data.length) { drawDataState(chartCtx, width, height, marketSeriesStatus.get(marketCacheKey(state.symbol, state.timeframe))); return; } const viewWidth = state.viewEnd - state.viewStart;
   const pad = { top: 13, right: 61, bottom: 20, left: 8 };
   const volumeHeight = indicatorVisible("VOL", 0) && indicatorPane("VOL", 0) === "main" ? Math.min(62, height * .2) : 0;
   const plotHeight = height - pad.top - pad.bottom - volumeHeight;
@@ -985,10 +984,10 @@ function setActiveChartSlot(slot) { const panel = $(`[data-chart-slot="${slot}"]
 
 function drawMiniChart(entry) {
   const index = entry.slot - 1, symbol = state.secondarySymbols[index] || symbols[(entry.slot) % symbols.length].code;
-  const timeframe = state.chartsLinked ? state.timeframe : (state.secondaryTimeframes[index] || "1D"), data = dataForSymbol(symbol, timeframe), cacheKey = marketCacheKey(symbol, timeframe); if (!marketSeriesRegistry.snapshot(cacheKey).bars.length && !marketDataRequests.has(`${cacheKey}|history`)) loadMarketDataForSlot(entry.slot, true);
+  const timeframe = state.chartsLinked ? state.timeframe : (state.secondaryTimeframes[index] || "1D"), data = dataForSymbol(symbol, timeframe), cacheKey = marketCacheKey(symbol, timeframe);
   const rect = fitCanvas(entry.canvas, entry.context), width = rect.width, height = rect.height, ctx = entry.context; ctx.clearRect(0, 0, width, height); drawGrid(ctx, width, height, 4, 5);
   const view = miniView(entry.slot), start = view.start, end = view.end;
-  const visible = data.slice(start, Math.min(data.length, end)); if (!visible.length) return; const viewWidth = end - start; const pad = { top: 16, right: 54, bottom: 17, left: 7 }, plotWidth = width - pad.left - pad.right, activeIds = indicatorStateForSlot(entry.slot).active, subPanes = subPaneGroups(entry.slot), subAreaHeight = subPanes.length ? Math.min(height * .42, Math.max(42, subPanes.length * 38)) : 0, plotHeight = height - pad.top - pad.bottom - subAreaHeight;
+  const visible = data.slice(start, Math.min(data.length, end)); if (!visible.length) { drawDataState(ctx, width, height, marketSeriesStatus.get(cacheKey)); entry.metrics = null; return; } const viewWidth = end - start; const pad = { top: 16, right: 54, bottom: 17, left: 7 }, plotWidth = width - pad.left - pad.right, activeIds = indicatorStateForSlot(entry.slot).active, subPanes = subPaneGroups(entry.slot), subAreaHeight = subPanes.length ? Math.min(height * .42, Math.max(42, subPanes.length * 38)) : 0, plotHeight = height - pad.top - pad.bottom - subAreaHeight;
   const low = Math.min(...visible.map((bar) => bar.low)), high = Math.max(...visible.map((bar) => bar.high)), pricePad = (high - low || 1) * .08, autoMin = low - pricePad, autoMax = high + pricePad, autoRange = autoMax - autoMin || 1, priceState = priceStateForSlot(entry.slot), priceRange = autoRange * priceState.scale, priceCenter = (autoMin + autoMax) / 2 + priceState.offset * autoRange, yMin = priceCenter - priceRange / 2, yMax = priceCenter + priceRange / 2; const slot = plotWidth / viewWidth, xFor = (i) => pad.left + i * slot + slot / 2, yFor = (price) => pad.top + (yMax - price) / (yMax - yMin) * plotHeight, candleWidth = Math.max(1, Math.min(5, slot * .62)), chartType = chartTypeForSlot(entry.slot);
   if (["candles", "hollow"].includes(chartType)) visible.forEach((bar, i) => { const rising = bar.close >= bar.open, color = rising ? themeColor("--green") : themeColor("--red"), x = xFor(i); ctx.strokeStyle = color; ctx.fillStyle = color; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(x + .5, yFor(bar.high)); ctx.lineTo(x + .5, yFor(bar.low)); ctx.stroke(); const top = yFor(Math.max(bar.open, bar.close)), bodyHeight = Math.max(1, Math.abs(yFor(bar.open) - yFor(bar.close))); if (chartType === "hollow" && rising) ctx.strokeRect(x - candleWidth / 2, top, candleWidth, bodyHeight); else ctx.fillRect(x - candleWidth / 2, top, candleWidth, bodyHeight); });
   if (["line", "area"].includes(chartType)) { ctx.beginPath(); visible.forEach((bar, i) => i ? ctx.lineTo(xFor(i), yFor(bar.close)) : ctx.moveTo(xFor(i), yFor(bar.close))); if (chartType === "area") { ctx.lineTo(xFor(visible.length - 1), pad.top + plotHeight); ctx.lineTo(xFor(0), pad.top + plotHeight); ctx.closePath(); const gradient = ctx.createLinearGradient(0, pad.top, 0, pad.top + plotHeight); gradient.addColorStop(0, "rgba(109,141,255,.24)"); gradient.addColorStop(1, "rgba(109,141,255,.01)"); ctx.fillStyle = gradient; ctx.fill(); ctx.beginPath(); visible.forEach((bar, i) => i ? ctx.lineTo(xFor(i), yFor(bar.close)) : ctx.moveTo(xFor(i), yFor(bar.close))); } ctx.strokeStyle = themeColor("--accent-strong"); ctx.lineWidth = 1.6; ctx.stroke(); }
