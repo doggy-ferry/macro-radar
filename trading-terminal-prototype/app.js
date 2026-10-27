@@ -1,6 +1,6 @@
 import { loadWorkspace } from "./src/storage/index.js";
 import { computeIndicator } from "./src/indicators/index.js";
-import { MarketSeriesRegistry } from "./src/data/index.js";
+import { MarketSeriesRegistry, RefreshScheduler } from "./src/data/index.js";
 import { captureViewportAnchor, restoreViewportAnchor } from "./src/chart/viewport-anchor.js";
 
 const DEBUG_MODE = new URLSearchParams(window.location.search).has("debug");
@@ -33,6 +33,7 @@ const WATCHLIST_CODES = ["NVDA", "QQQ", "SPY", "TSLA", "AAPL", "CL=F", "BZ=F", "
 const REALTIME_MARGIN_BARS = 8;
 const MAX_FUTURE_BARS = 200;
 const LIVE_REFRESH_MS = 12000;
+const LIVE_REFRESH_MAX_MS = 60000;
 const WATCHLIST_REFRESH_MS = 30000;
 const timeframeStepMs = (timeframe = state?.timeframe) => ({ "1m": 60000, "5m": 300000, "15m": 900000, "1h": 3600000, "1D": 86400000, "1W": 604800000 })[timeframe] || 86400000;
 
@@ -196,8 +197,8 @@ const chartCtx = chart.getContext("2d");
 const subCtx = subchart.getContext("2d");
 const miniCharts = [1, 2, 3].map((slot) => { const canvas = $(`#miniChart${slot}`); return { slot, canvas, context: canvas.getContext("2d") }; });
 let resizeTimer;
-let liveRefreshTimer;
-let liveRefreshInFlight = false;
+let liveRefreshScheduler;
+let liveRefreshState = { failures: 0, nextDelayMs: LIVE_REFRESH_MS, lastError: null };
 let watchlistRefreshTimer;
 let watchlistRefreshInFlight = false;
 let symbolSearchSequence = 0;
@@ -271,7 +272,7 @@ async function loadMarketDataForSlot(slot = state.activeChartSlot, resetView = t
     const previousClose = (slot === 0 ? state.data : dataForSymbol(code, timeframe)).at(-1)?.close;
     const { data, previousData, meta, accepted, barsChanged } = await fetchMarketData(code, timeframe, options);
     const currentCode = slot === 0 ? state.symbol : state.secondarySymbols[slot - 1], currentTimeframe = slot === 0 ? state.timeframe : (state.chartsLinked ? state.timeframe : state.secondaryTimeframes[slot - 1]);
-    if (marketCacheKey(currentCode, currentTimeframe) !== requestedKey || !accepted) return;
+    if (marketCacheKey(currentCode, currentTimeframe) !== requestedKey || !accepted) return false;
     const currentData = previousData, currentView = slot === 0 ? { start: state.viewStart, end: state.viewEnd } : miniView(slot), currentTotal = currentData.length, wasRealtime = Math.abs(currentView.end - (currentTotal + REALTIME_MARGIN_BARS)) < 1.5, viewportAnchor = captureViewportAnchor(currentData, currentView);
     state.lastMarketUpdate = Date.now();
     if (slot === 0) {
@@ -287,13 +288,15 @@ async function loadMarketDataForSlot(slot = state.activeChartSlot, resetView = t
       else if (barsChanged && anchored) state.secondaryViews[index] = clampMiniView(anchored.start, anchored.end, data.length);
       persistSecondaryViews(); drawMiniCharts(); renderSymbolDetail(); if (slot === state.activeChartSlot) { updateHeader(); renderWatchlist(); updateFeedStatus(); flashMarketTick(previousClose, data.at(-1)?.close); }
     }
+    return true;
   } catch (error) {
     const currentCode = slot === 0 ? state.symbol : state.secondarySymbols[slot - 1], currentTimeframe = slot === 0 ? state.timeframe : (state.chartsLinked ? state.timeframe : state.secondaryTimeframes[slot - 1]);
     if (marketCacheKey(currentCode, currentTimeframe) !== requestedKey) return;
-    if (options.prepend) { if (slot === 0) toast(`更早历史加载失败：${error.message}`); return; }
-    if (options.refresh) { if (slot === 0) { state.dataError = `自动刷新暂缓：${error.message}`; updateFeedStatus(); } return; }
+    if (options.prepend) { if (slot === 0) toast(`更早历史加载失败：${error.message}`); return false; }
+    if (options.refresh) { if (slot === 0) { state.dataError = `自动刷新暂缓：${error.message}`; updateFeedStatus(); } return false; }
     if (slot === 0) { state.data = []; state.dataSource = "行情不可用"; state.dataError = error.message; resetViewState(); updateHeader(); redraw(); updateFeedStatus(); toast("行情暂不可用，未使用模拟 K 线"); }
     else drawMiniCharts();
+    return false;
   }
 }
 function loadOlderHistoryForSlot(slot = state.activeChartSlot) {
@@ -308,16 +311,26 @@ function updateFeedStatus() {
   const meta = marketMetaForSymbol(state.symbol, state.timeframe);
   const updated = state.lastMarketUpdate ? new Date(state.lastMarketUpdate).toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "";
   const phaseLabels = { pre: "盘前", regular: "盘中", post: "盘后", closed: "已收盘" }, phase = meta?.marketPhase || "closed";
-  source.textContent = `${meta?.exchange || item.exchange} · ${state.dataSource === "Yahoo Finance" ? "Yahoo 延迟行情" : state.dataSource}`; feed.textContent = state.dataError ? (state.data.length ? "● 自动刷新暂缓" : "● 行情载入失败") : state.dataSource === "正在载入行情" ? "● 正在载入行情" : state.dataSource === "Yahoo Finance" ? `● 12秒轮询${updated ? ` · ${updated}` : ""}` : "● 行情数据正常"; feed.title = state.dataError || "当前适配器按订阅逻辑更新当前 K 线；Yahoo 数据本身可能延迟"; feed.classList.toggle("negative", Boolean(state.dataError)); marketState.innerHTML = `<i></i> ${phaseLabels[phase]} · ${state.dataSource === "Yahoo Finance" ? "延迟" : state.dataSource}`; marketState.dataset.phase = phase;
+  const retrySeconds = liveRefreshState.failures && Number.isFinite(liveRefreshState.nextDelayMs) ? Math.ceil(liveRefreshState.nextDelayMs / 1000) : 0;
+  source.textContent = `${meta?.exchange || item.exchange} · ${state.dataSource === "Yahoo Finance" ? "Yahoo 延迟行情" : state.dataSource}`; feed.textContent = state.dataError ? (state.data.length ? `● 自动刷新暂缓${retrySeconds ? ` · 约${retrySeconds}秒后重试` : ""}` : "● 行情载入失败") : state.dataSource === "正在载入行情" ? "● 正在载入行情" : state.dataSource === "Yahoo Finance" ? `● 12秒轮询${updated ? ` · ${updated}` : ""}` : "● 行情数据正常"; feed.title = state.dataError || "当前适配器按订阅逻辑更新当前 K 线；Yahoo 数据本身可能延迟"; feed.classList.toggle("negative", Boolean(state.dataError)); marketState.innerHTML = `<i></i> ${phaseLabels[phase]} · ${state.dataSource === "Yahoo Finance" ? "延迟" : state.dataSource}`; marketState.dataset.phase = phase;
   if (timezone) { timezone.textContent = meta?.exchangeTimezoneShortName || meta?.timezone || "交易所时区"; timezone.title = meta?.timezone || "等待品种元数据"; }
   if (sessionToggle) { const intraday = ["1m", "5m", "15m", "1h"].includes(state.timeframe); sessionToggle.hidden = !(intraday && meta?.hasExtendedHours); sessionToggle.textContent = state.sessionMode === "extended" ? "ETH" : "RTH"; sessionToggle.classList.toggle("active", state.sessionMode === "extended"); sessionToggle.title = state.sessionMode === "extended" ? "当前显示盘前、常规与盘后；点击切换到常规时段" : "当前仅显示常规时段；点击加入盘前和盘后"; }
 }
 async function refreshActiveMarketData() {
-  if (document.hidden || liveRefreshInFlight || state.dataSource === "正在载入行情") return;
-  liveRefreshInFlight = true; try { await loadMarketDataForSlot(0, false, { refresh: true }); } finally { liveRefreshInFlight = false; }
+  if (state.dataSource === "正在载入行情") return;
+  const refreshed = await loadMarketDataForSlot(0, false, { refresh: true });
+  if (!refreshed) throw new Error(state.dataError || "行情刷新失败");
 }
 function startLiveRefresh() {
-  clearInterval(liveRefreshTimer); liveRefreshTimer = setInterval(refreshActiveMarketData, LIVE_REFRESH_MS);
+  liveRefreshScheduler?.stop();
+  liveRefreshScheduler = new RefreshScheduler({
+    task: refreshActiveMarketData,
+    intervalMs: LIVE_REFRESH_MS,
+    maxIntervalMs: LIVE_REFRESH_MAX_MS,
+    isPaused: () => document.hidden,
+    onState: (snapshot) => { liveRefreshState = snapshot; updateFeedStatus(); },
+  });
+  liveRefreshScheduler.start();
 }
 function codeForProviderSymbol(providerCode) {
   return symbols.find((item) => providerSymbol(item.code) === providerCode)?.code || providerCode;
@@ -1647,7 +1660,7 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") { closeModals(); closeDrawingMenu(); closeChartContextMenu(); state.pendingPoint = null; state.pendingPoints = []; setSelectedDrawing(null); selectDrawingTool("cursor"); }
 });
 window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(redraw, 80); });
-document.addEventListener("visibilitychange", () => { if (!document.hidden) { refreshActiveMarketData(); refreshWatchlistQuotes(); } });
+document.addEventListener("visibilitychange", () => { if (!document.hidden) { liveRefreshScheduler?.wake(); refreshWatchlistQuotes(); } });
 
 document.documentElement.dataset.theme = state.theme;
 state.drawings = state.drawings.filter((item) => item?.p1 && item?.p2 && Number.isFinite(item.p1.time) && Number.isFinite(item.p1.price) && Number.isFinite(item.p2.time) && Number.isFinite(item.p2.price));
