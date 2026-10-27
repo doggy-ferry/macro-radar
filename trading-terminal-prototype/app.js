@@ -4,6 +4,7 @@ import { MarketSeriesRegistry, RefreshScheduler } from "./src/data/index.js";
 import { captureViewportAnchor, restoreViewportAnchor } from "./src/chart/viewport-anchor.js";
 import { MAX_SCRIPT_VERSIONS, clearDraft, commitScriptSave, createScriptRecord, listVersions, readDraft, shouldRestoreDraft, writeDraft } from "./src/scripts/versions.js";
 import { diffScriptSources } from "./src/scripts/diff.js";
+import { countSourceLines, locateDiagnostic } from "./src/scripts/diagnostics.js";
 
 const DEBUG_MODE = new URLSearchParams(window.location.search).has("debug");
 if (DEBUG_MODE) {
@@ -1171,7 +1172,7 @@ function renderIndicatorList(query = "") {
 
 const DEFAULT_CUSTOM_SCRIPT = `indicator("彩色均线告警", overlay=true)\n\nfastLength = input("快速周期", 9, min=1, max=100)\nslowLength = input("慢速周期", 21, min=2, max=300)\nshowSignals = input.bool("显示买卖信号", true)\nfastColor = input.color("快线颜色", "#2dd4bf")\nslowColor = input.color("慢线颜色", "#f59e0b")\n\nfast = ema(close, fastLength)\nslow = ema(close, slowLength)\nbuy = crossover(fast, slow)\nsell = crossunder(fast, slow)\n\nplot(fast, fastColor, 2, "line")\nplot(slow, slowColor, 2, "dashed")\nsignal(showSignals && buy, "买", "up", fastColor)\nsignal(showSignals && sell, "卖", "down", "#fb7185")\nalertcondition(showSignals && buy, "均线金叉", "快速均线上穿慢速均线")\nalertcondition(showSignals && sell, "均线死叉", "快速均线下穿慢速均线")`;
 const SCRIPT_DRAFT_DELAY_MS = 600;
-const scriptEditorSession = { draftTimer: null, draftTargetId: null, draftSource: "", previewVersionId: null, diffVersionId: null, diffCollapsed: false };
+const scriptEditorSession = { draftTimer: null, draftTargetId: null, draftSource: "", previewVersionId: null, diffVersionId: null, diffCollapsed: false, errorLine: null, gutterLines: 0, gutterErrorLine: null };
 function persistCustomIndicatorScripts(list = customIndicatorScripts) { try { localStorage.setItem("northstar.customIndicatorScripts", JSON.stringify(list)); return true; } catch (error) { console.warn("Northstar script storage failed:", error); return false; } }
 function showScriptDiagnostic(message, type = "") { const node = $("#scriptDiagnostics"); node.textContent = message; node.className = `script-diagnostics ${type}`.trim(); }
 function formatScriptTime(ms) { return ms ? new Date(ms).toLocaleString("zh-CN", { hour12: false }) : "未知时间"; }
@@ -1185,6 +1186,33 @@ function updateScriptDraftControls() { $("#discardScriptDraft").hidden = !readDr
 function cancelScriptDraft() { clearTimeout(scriptEditorSession.draftTimer); scriptEditorSession.draftTimer = null; }
 function flushScriptDraft() { const session = scriptEditorSession; if (!session.draftTimer) return; cancelScriptDraft(); persistScriptDraft(session.draftTargetId, session.draftSource); updateScriptDraftControls(); }
 function scheduleScriptDraft() { const session = scriptEditorSession; cancelScriptDraft(); session.draftTargetId = state.scriptTargetId; session.draftSource = $("#scriptSource").value; session.draftTimer = setTimeout(flushScriptDraft, SCRIPT_DRAFT_DELAY_MS); }
+/** Line-number gutter beside the textarea (which stays the real input); rebuilt only when the line count or error marker changes. */
+function renderScriptGutter() {
+  const session = scriptEditorSession, textarea = $("#scriptSource"), gutter = $("#scriptGutter"), count = countSourceLines(textarea.value);
+  if (count !== session.gutterLines || session.errorLine !== session.gutterErrorLine) {
+    let html = ""; for (let line = 1; line <= count; line++) html += line === session.errorLine ? `<div class="error">${line}</div>` : `<div>${line}</div>`;
+    gutter.innerHTML = html; session.gutterLines = count; session.gutterErrorLine = session.errorLine;
+    $("#scriptEditor").style.setProperty("--script-gutter-digits", String(Math.max(2, String(count).length)));
+  }
+  gutter.scrollTop = textarea.scrollTop;
+}
+/** Replaces editor content programmatically (version preview, draft restore, import, example) and drops any stale error marker. */
+function setScriptSource(source) {
+  const textarea = $("#scriptSource"); textarea.value = source; textarea.scrollTop = 0; textarea.scrollLeft = 0;
+  scriptEditorSession.errorLine = null; renderScriptGutter();
+}
+function clearScriptErrorLine() { if (scriptEditorSession.errorLine === null) return; scriptEditorSession.errorLine = null; renderScriptGutter(); }
+/** Marks, scrolls to and selects the line named by a compiler message; messages without a valid line only clear the old marker. */
+function revealScriptDiagnostic(message, source) {
+  const textarea = $("#scriptSource"), location = textarea.value === source ? locateDiagnostic(source, message) : null;
+  scriptEditorSession.errorLine = location?.line ?? null; renderScriptGutter();
+  if (!location) return;
+  const lineHeight = parseFloat(getComputedStyle(textarea).lineHeight) || 20;
+  $("#scriptEditor").scrollIntoView({ block: "nearest" });
+  textarea.focus({ preventScroll: true }); textarea.setSelectionRange(location.start, location.end);
+  textarea.scrollTop = Math.max(0, (location.line - 1) * lineHeight - textarea.clientHeight / 3); textarea.scrollLeft = 0;
+  renderScriptGutter();
+}
 /** Saved versions newest first; legacy records without history expose their saved source as one entry. */
 function scriptHistoryEntries(record = savedScriptRecord()) {
   if (!record) return [];
@@ -1233,7 +1261,7 @@ function setScriptHistoryOpen(open) { $("#scriptHistoryPanel").hidden = !open; $
 function loadScriptVersion(versionId) {
   const entries = scriptHistoryEntries(), index = entries.findIndex((entry) => entry.id === versionId), entry = entries[index];
   if (!entry) { showScriptDiagnostic("找不到该版本，可能已超出保留数量被清理。", "error"); return; }
-  flushScriptDraft(); $("#scriptSource").value = entry.source; scriptEditorSession.previewVersionId = entry.id;
+  flushScriptDraft(); setScriptSource(entry.source); scriptEditorSession.previewVersionId = entry.id;
   if (index > 0) { scriptEditorSession.diffVersionId = entry.id; scriptEditorSession.diffCollapsed = false; }
   renderScriptHistory();
   const draftNote = readDraft(localStorage, state.scriptTargetId) ? "未保存的草稿仍保留，可点击“丢弃草稿”清除或重新打开编辑器恢复。" : "";
@@ -1242,7 +1270,7 @@ function loadScriptVersion(versionId) {
 }
 function discardScriptDraft() {
   cancelScriptDraft(); clearDraft(localStorage, state.scriptTargetId); const record = savedScriptRecord();
-  $("#scriptSource").value = savedScriptSource(); scriptEditorSession.previewVersionId = null; renderScriptHistory(); updateScriptDraftControls();
+  setScriptSource(savedScriptSource()); scriptEditorSession.previewVersionId = null; renderScriptHistory(); updateScriptDraftControls();
   showScriptDiagnostic(record ? "草稿已丢弃，编辑器已恢复为当前保存版本。" : "草稿已丢弃，编辑器已恢复为默认示例。");
 }
 function openScriptEditor(id = null) {
@@ -1250,15 +1278,16 @@ function openScriptEditor(id = null) {
   const definition = id ? indicators.find((item) => item.id === id && item.custom) : null; state.scriptTargetId = definition?.id || null;
   const record = savedScriptRecord(), draft = readDraft(localStorage, state.scriptTargetId), restore = shouldRestoreDraft(draft, { savedSource: savedScriptSource(), savedUpdatedAt: record?.updatedAt || 0 });
   if (!restore) clearDraft(localStorage, state.scriptTargetId);
-  $("#scriptEditorTitle").textContent = definition ? `编辑 · ${definition.name}` : "新建指标脚本"; $("#scriptSource").value = restore ? draft.source : (record?.source || definition?.source || DEFAULT_CUSTOM_SCRIPT);
+  $("#scriptEditorTitle").textContent = definition ? `编辑 · ${definition.name}` : "新建指标脚本"; setScriptSource(restore ? draft.source : (record?.source || definition?.source || DEFAULT_CUSTOM_SCRIPT));
   $("#deleteScript").hidden = !definition; $("#scriptVersionLabel").value = ""; scriptEditorSession.previewVersionId = null; scriptEditorSession.diffVersionId = null; renderScriptHistory(); updateScriptDraftControls();
   if (restore) showScriptDiagnostic(`已恢复 ${formatScriptTime(draft.savedAt)} 自动保存的草稿（尚未保存，图表仍运行已保存版本）。`, "notice");
   else showScriptDiagnostic("脚本只在本机运行，不会上传。");
   closeModals(); openModal($("#scriptEditorModal"));
 }
 function validateScriptEditor() {
-  try { const result = cachedCompileCustomScript($("#scriptSource").value, state.data); showScriptDiagnostic(`检查通过：${result.meta.title} · ${result.meta.overlay ? "主图" : "副图"} · ${result.meta.inputs.length} 个参数 · ${result.plots.length} 条绘图 · ${result.signals.length} 组信号 · ${result.alerts.length} 条告警`, "success"); return result; }
-  catch (error) { showScriptDiagnostic(error.message, "error"); return null; }
+  const source = $("#scriptSource").value;
+  try { const result = cachedCompileCustomScript(source, state.data); clearScriptErrorLine(); showScriptDiagnostic(`检查通过：${result.meta.title} · ${result.meta.overlay ? "主图" : "副图"} · ${result.meta.inputs.length} 个参数 · ${result.plots.length} 条绘图 · ${result.signals.length} 组信号 · ${result.alerts.length} 条告警`, "success"); return result; }
+  catch (error) { showScriptDiagnostic(error.message, "error"); revealScriptDiagnostic(error.message, source); return null; }
 }
 function saveScriptEditor() {
   const compiled = validateScriptEditor(); if (!compiled) return; const source = $("#scriptSource").value.trim(); let definition = state.scriptTargetId ? indicators.find((item) => item.id === state.scriptTargetId) : null;
@@ -1305,7 +1334,7 @@ function exportCurrentScript() {
 function importScriptFile(event) {
   const file = event.target.files?.[0]; event.target.value = ""; if (!file) return;
   if (file.size > 256 * 1024) { showScriptDiagnostic("脚本文件不能超过 256 KB。", "error"); return; }
-  const reader = new FileReader(); reader.onload = () => { flushScriptDraft(); state.scriptTargetId = null; scriptEditorSession.previewVersionId = null; scriptEditorSession.diffVersionId = null; $("#scriptEditorTitle").textContent = `导入 · ${file.name}`; $("#deleteScript").hidden = true; $("#scriptSource").value = String(reader.result || ""); scheduleScriptDraft(); renderScriptHistory(); updateScriptDraftControls(); showScriptDiagnostic("脚本已载入编辑器并进入草稿，保存前请先检查。", "success"); }; reader.onerror = () => showScriptDiagnostic("脚本文件读取失败。", "error"); reader.readAsText(file, "utf-8");
+  const reader = new FileReader(); reader.onload = () => { flushScriptDraft(); state.scriptTargetId = null; scriptEditorSession.previewVersionId = null; scriptEditorSession.diffVersionId = null; $("#scriptEditorTitle").textContent = `导入 · ${file.name}`; $("#deleteScript").hidden = true; setScriptSource(String(reader.result || "")); scheduleScriptDraft(); renderScriptHistory(); updateScriptDraftControls(); showScriptDiagnostic("脚本已载入编辑器并进入草稿，保存前请先检查。", "success"); }; reader.onerror = () => showScriptDiagnostic("脚本文件读取失败。", "error"); reader.readAsText(file, "utf-8");
 }
 
 function renderScriptAlertCenter() {
@@ -1616,8 +1645,9 @@ function updateGlobalToolButtons() {
 
 $("#indicatorButton").addEventListener("click", () => { renderIndicatorList(); openModal($("#indicatorModal")); });
 $("#openScriptEditor").addEventListener("click", () => openScriptEditor());
-$("#loadScriptExample").addEventListener("click", () => { flushScriptDraft(); $("#scriptSource").value = DEFAULT_CUSTOM_SCRIPT; scriptEditorSession.previewVersionId = null; scheduleScriptDraft(); renderScriptHistory(); showScriptDiagnostic("已载入彩色均线告警示例，点击“检查脚本”可先验证。"); });
-$("#scriptSource").addEventListener("input", scheduleScriptDraft);
+$("#loadScriptExample").addEventListener("click", () => { flushScriptDraft(); setScriptSource(DEFAULT_CUSTOM_SCRIPT); scriptEditorSession.previewVersionId = null; scheduleScriptDraft(); renderScriptHistory(); showScriptDiagnostic("已载入彩色均线告警示例，点击“检查脚本”可先验证。"); });
+$("#scriptSource").addEventListener("input", () => { scheduleScriptDraft(); if (scriptEditorSession.errorLine === null) renderScriptGutter(); else clearScriptErrorLine(); });
+$("#scriptSource").addEventListener("scroll", () => { $("#scriptGutter").scrollTop = $("#scriptSource").scrollTop; }, { passive: true });
 $("#toggleScriptHistory").addEventListener("click", () => setScriptHistoryOpen($("#scriptHistoryPanel").hidden));
 $("#scriptHistoryList").addEventListener("click", (event) => {
   const diffButton = event.target.closest("[data-diff-script-version]"); if (diffButton) { selectScriptDiff(diffButton.dataset.diffScriptVersion); return; }

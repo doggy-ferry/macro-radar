@@ -229,7 +229,10 @@
       <div class="script-toolbar"><span>支持参数 · 多样式绘图 · 信号 · 本地告警</span><span class="script-toolbar-actions"><button type="button" class="secondary-button" id="discardScriptDraft" hidden>丢弃草稿</button><button type="button" class="secondary-button" id="toggleScriptHistory" aria-expanded="false" aria-controls="scriptHistoryPanel">版本 <b id="scriptVersionCount">0</b></button><button type="button" class="secondary-button" id="importScript">导入</button><button type="button" class="secondary-button" id="exportScript">导出</button><button type="button" class="secondary-button" id="loadScriptExample">载入信号示例</button></span></div>
       <input type="file" id="scriptFileInput" accept=".nss,.txt,text/plain" hidden>
       <div class="script-workbench" id="scriptWorkbench">
-        <textarea id="scriptSource" class="script-source" spellcheck="false" aria-label="指标脚本源代码"></textarea>
+        <div class="script-editor" id="scriptEditor">
+          <div class="script-gutter" id="scriptGutter" aria-hidden="true"></div>
+          <textarea id="scriptSource" class="script-source" spellcheck="false" wrap="off" aria-label="指标脚本源代码" aria-describedby="scriptDiagnostics"></textarea>
+        </div>
         <aside class="script-history" id="scriptHistoryPanel" hidden aria-label="脚本版本历史">
           <div class="script-history-head"><strong>版本历史</strong><small>最多保留 30 个</small></div>
           <input type="text" id="scriptVersionLabel" class="script-version-label" maxlength="60" placeholder="本次保存的版本备注（可选）" aria-label="版本备注">
@@ -238,7 +241,7 @@
       </div>
       <section class="script-diff" id="scriptDiffPanel" hidden aria-label="脚本版本差异"></section>
       <div class="script-help"><code>length = input("周期", 20, min=1)</code><code>trend = close &gt; sma(close, length)</code><code>signal(trend, "多", "up", "#2dd4bf")</code></div>
-      <div class="script-diagnostics" id="scriptDiagnostics">脚本只在本机运行，不会上传。</div>
+      <div class="script-diagnostics" id="scriptDiagnostics" role="status" aria-live="polite">脚本只在本机运行，不会上传。</div>
       <footer class="settings-footer script-footer">
         <button type="button" class="secondary-button danger-button" id="deleteScript" hidden>删除脚本</button><button type="button" class="secondary-button" id="checkScript">检查脚本</button><span></span><button type="button" class="secondary-button" data-close-modal>取消</button><button type="button" class="primary-button" id="saveScript">保存并添加到图表</button>
       </footer>
