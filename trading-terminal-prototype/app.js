@@ -319,7 +319,9 @@ function updateFeedStatus() {
 async function refreshActiveMarketData() {
   if (state.dataSource === "正在载入行情") return;
   const refreshed = await loadMarketDataForSlot(0, false, { refresh: true });
-  if (!refreshed) throw new Error(state.dataError || "行情刷新失败");
+  // A symbol/timeframe switch can make an otherwise valid old response stale.
+  // The registry rejects it deliberately; only a real feed error should back off.
+  if (!refreshed && state.dataError) throw new Error(state.dataError);
 }
 function startLiveRefresh() {
   liveRefreshScheduler?.stop();

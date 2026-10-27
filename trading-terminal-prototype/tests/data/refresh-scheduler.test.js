@@ -19,6 +19,7 @@ function fakeTimers() {
       timers.delete(id);
       return timer;
     },
+    get size() { return timers.size; },
   };
 }
 
@@ -120,4 +121,47 @@ test("does not run the task while paused", async () => {
   timers.take().callback();
   await scheduler.currentRun;
   assert.equal(calls, 1);
+});
+
+test("caps repeated failure backoff at the configured maximum", async () => {
+  const timers = fakeTimers();
+  const scheduler = new RefreshScheduler({
+    task: async () => { throw new Error("offline"); },
+    intervalMs: 12000,
+    maxIntervalMs: 60000,
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+  });
+
+  scheduler.start({ immediate: true });
+  const expected = [24000, 48000, 60000, 60000];
+  timers.take().callback();
+  for (const delay of expected) {
+    await scheduler.currentRun;
+    const timer = timers.take();
+    assert.equal(timer.delay, delay);
+    timer.callback();
+  }
+  await scheduler.currentRun;
+});
+
+test("stopping during a task prevents any later reschedule", async () => {
+  const timers = fakeTimers();
+  let release;
+  const scheduler = new RefreshScheduler({
+    task: () => new Promise((resolve) => { release = resolve; }),
+    intervalMs: 12000,
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+  });
+
+  scheduler.start({ immediate: true });
+  timers.take().callback();
+  await Promise.resolve();
+  scheduler.stop();
+  release();
+  await scheduler.currentRun;
+  assert.equal(timers.size, 0);
+  assert.equal(scheduler.snapshot().started, false);
+  assert.equal(scheduler.snapshot().nextDelayMs, null);
 });
