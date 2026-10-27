@@ -339,7 +339,7 @@ button { color: inherit; }
 .indicator-item small, .symbol-result small { color: var(--muted); font-size: 9px; margin-top: 2px; }
 .indicator-item > span:last-child { margin-left: auto; color: var(--muted-2); }
 .indicator-item.added > span:last-child { color: var(--green); }
-.script-editor-modal { width: min(820px, calc(100vw - 30px)); }
+.script-editor-modal { width: min(820px, calc(100vw - 30px)); overflow-y: auto; }
 .script-toolbar { padding: 0 18px 10px; display: flex; align-items: center; gap: 12px; color: var(--muted); font-size: 9px; }
 .script-toolbar-actions { margin-left: auto; display: flex; gap: 6px; }
 .script-toolbar-actions button { margin: 0; }
@@ -367,6 +367,36 @@ button { color: inherit; }
 .script-version-row button:hover { border-color: var(--accent); }
 .script-version-row button:disabled { color: var(--muted); cursor: default; border-color: var(--line-soft); }
 .script-history-empty { padding: 12px 10px; color: var(--muted); font-size: 9px; line-height: 1.6; }
+.script-history-warning { padding: 6px 10px; color: var(--red); border-bottom: 1px solid var(--line-soft); font-size: 9px; line-height: 1.5; }
+.script-version-row.diffing { box-shadow: inset 2px 0 0 var(--accent); }
+.script-version-actions { display: flex; gap: 4px; }
+.script-version-row button[aria-pressed="true"] { color: var(--text); border-color: var(--accent); }
+.script-version-row button:focus-visible, .script-diff-head button:focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
+.script-diff { margin: 10px 18px 0; background: var(--panel-2); border: 1px solid var(--line); border-radius: 7px; overflow: hidden; }
+.script-diff[hidden] { display: none; }
+.script-diff-head { padding: 6px 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 10px; }
+.script-diff-head strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.script-diff-head .diff-add-count { color: var(--green); font-weight: 600; }
+.script-diff-head .diff-remove-count { color: var(--red); font-weight: 600; }
+.script-diff-head button { height: 22px; padding: 0 7px; color: var(--accent-strong); background: transparent; border: 1px solid var(--line); border-radius: 4px; cursor: pointer; font-size: 9px; }
+.script-diff-head button:first-of-type { margin-left: auto; }
+.script-diff-head button:hover { border-color: var(--accent); }
+.script-diff-note { padding: 0 10px 6px; color: var(--yellow); font-size: 9px; line-height: 1.5; }
+.script-diff-note b { margin-left: 6px; color: var(--red); font-weight: 500; }
+.script-diff-error { padding: 0 10px 8px; color: var(--red); font-size: 10px; line-height: 1.5; }
+.script-diff-body { max-height: min(180px, 26vh); overflow: auto; background: #080b11; border-top: 1px solid var(--line-soft); font: 11px/1.6 "Cascadia Code", "SFMono-Regular", Consolas, monospace; }
+.script-diff-body[hidden] { display: none; }
+.script-diff-body:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.diff-row { min-height: 1.6em; display: grid; grid-template-columns: 34px 34px 16px minmax(0, 1fr); color: #c3cde0; }
+.diff-row.add { background: color-mix(in srgb, var(--green) 13%, transparent); }
+.diff-row.remove { background: color-mix(in srgb, var(--red) 13%, transparent); }
+.diff-row.add .diff-sign { color: var(--green); }
+.diff-row.remove .diff-sign { color: var(--red); }
+.diff-row.skip { display: block; padding: 0 10px; color: var(--muted); font-size: 9px; background: color-mix(in srgb, var(--panel-2) 60%, transparent); }
+.diff-ln { padding-right: 6px; color: var(--muted-2); text-align: right; user-select: none; }
+.diff-sign { text-align: center; user-select: none; }
+.diff-row code { padding-right: 8px; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
+.diff-row code i { margin-left: 6px; color: var(--muted); font-style: normal; }
 .script-help { padding: 9px 18px 4px; display: flex; gap: 7px; flex-wrap: wrap; }
 .script-help code { padding: 4px 6px; color: var(--muted); background: var(--panel-2); border: 1px solid var(--line-soft); border-radius: 4px; font-size: 9px; }
 .script-diagnostics { min-height: 28px; padding: 4px 18px 10px; color: var(--muted); font-size: 10px; }
@@ -419,4 +449,7 @@ button { color: inherit; }
   .symbol-search { flex: 1; min-width: 0; }
   .symbol-search kbd { display: none; }
   .timeframes { max-width: 150px; overflow: hidden; }
+  .script-workbench.history-open { grid-template-columns: minmax(0, 1fr); }
+  .script-workbench.history-open .script-history { height: 220px; }
+  .diff-row { grid-template-columns: 26px 26px 12px minmax(0, 1fr); }
 }

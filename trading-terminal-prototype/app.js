@@ -3,6 +3,7 @@ import { computeIndicator } from "./src/indicators/index.js";
 import { MarketSeriesRegistry, RefreshScheduler } from "./src/data/index.js";
 import { captureViewportAnchor, restoreViewportAnchor } from "./src/chart/viewport-anchor.js";
 import { MAX_SCRIPT_VERSIONS, clearDraft, commitScriptSave, createScriptRecord, listVersions, readDraft, shouldRestoreDraft, writeDraft } from "./src/scripts/versions.js";
+import { diffScriptSources } from "./src/scripts/diff.js";
 
 const DEBUG_MODE = new URLSearchParams(window.location.search).has("debug");
 if (DEBUG_MODE) {
@@ -1170,7 +1171,7 @@ function renderIndicatorList(query = "") {
 
 const DEFAULT_CUSTOM_SCRIPT = `indicator("彩色均线告警", overlay=true)\n\nfastLength = input("快速周期", 9, min=1, max=100)\nslowLength = input("慢速周期", 21, min=2, max=300)\nshowSignals = input.bool("显示买卖信号", true)\nfastColor = input.color("快线颜色", "#2dd4bf")\nslowColor = input.color("慢线颜色", "#f59e0b")\n\nfast = ema(close, fastLength)\nslow = ema(close, slowLength)\nbuy = crossover(fast, slow)\nsell = crossunder(fast, slow)\n\nplot(fast, fastColor, 2, "line")\nplot(slow, slowColor, 2, "dashed")\nsignal(showSignals && buy, "买", "up", fastColor)\nsignal(showSignals && sell, "卖", "down", "#fb7185")\nalertcondition(showSignals && buy, "均线金叉", "快速均线上穿慢速均线")\nalertcondition(showSignals && sell, "均线死叉", "快速均线下穿慢速均线")`;
 const SCRIPT_DRAFT_DELAY_MS = 600;
-const scriptEditorSession = { draftTimer: null, draftTargetId: null, draftSource: "", previewVersionId: null };
+const scriptEditorSession = { draftTimer: null, draftTargetId: null, draftSource: "", previewVersionId: null, diffVersionId: null, diffCollapsed: false };
 function persistCustomIndicatorScripts(list = customIndicatorScripts) { try { localStorage.setItem("northstar.customIndicatorScripts", JSON.stringify(list)); return true; } catch (error) { console.warn("Northstar script storage failed:", error); return false; } }
 function showScriptDiagnostic(message, type = "") { const node = $("#scriptDiagnostics"); node.textContent = message; node.className = `script-diagnostics ${type}`.trim(); }
 function formatScriptTime(ms) { return ms ? new Date(ms).toLocaleString("zh-CN", { hour12: false }) : "未知时间"; }
@@ -1190,16 +1191,51 @@ function scriptHistoryEntries(record = savedScriptRecord()) {
   const versions = listVersions(record);
   return versions.length ? versions : [{ id: "saved", source: record.source, title: record.title || "自定义指标", overlay: record.overlay !== false, color: record.color, createdAt: record.updatedAt || 0 }];
 }
+/** Number of stored version entries dropped as corrupt, or -1 when the versions field itself is not an array. */
+function corruptScriptVersionCount(record = savedScriptRecord()) {
+  if (!record || record.versions === undefined) return 0;
+  return Array.isArray(record.versions) ? record.versions.length - listVersions(record).length : -1;
+}
 function renderScriptHistory() {
-  const entries = scriptHistoryEntries(), previewId = scriptEditorSession.previewVersionId;
+  const entries = scriptHistoryEntries(), previewId = scriptEditorSession.previewVersionId, diffId = scriptEditorSession.diffVersionId, corrupt = corruptScriptVersionCount();
   $("#scriptVersionCount").textContent = String(entries.length);
-  $("#scriptHistoryList").innerHTML = entries.length ? entries.map((entry, index) => { const current = index === 0, previewing = entry.id === previewId; return `<div class="script-version-row ${previewing ? "previewing" : ""}"><div><strong>${escapeHtml(entry.title || "自定义指标")}${current ? "<em>当前</em>" : ""}</strong><small>${escapeHtml(entry.id)} · ${formatScriptTime(entry.createdAt)}${entry.label ? ` · ${escapeHtml(entry.label)}` : ""}</small></div><button type="button" data-load-script-version="${escapeHtml(entry.id)}" ${previewing ? "disabled" : ""}>${previewing ? "预览中" : current ? "载入" : "预览"}</button></div>`; }).join("") : `<div class="script-history-empty">新脚本保存后开始记录版本。源码、标题、主图/副图或颜色变化时，每次保存生成一个版本，最多保留 ${MAX_SCRIPT_VERSIONS} 个。</div>`;
+  const warning = corrupt ? `<div class="script-history-warning" role="status">${corrupt < 0 ? "版本历史数据损坏，仅显示当前保存版本。" : `已忽略 ${corrupt} 个损坏的版本记录。`}</div>` : "";
+  $("#scriptHistoryList").innerHTML = warning + (entries.length ? entries.map((entry, index) => { const current = index === 0, previewing = entry.id === previewId, diffing = entry.id === diffId; return `<div class="script-version-row ${previewing ? "previewing" : ""} ${diffing ? "diffing" : ""}"><div><strong>${escapeHtml(entry.title || "自定义指标")}${current ? "<em>当前</em>" : ""}</strong><small>${escapeHtml(entry.id)} · ${formatScriptTime(entry.createdAt)}${entry.label ? ` · ${escapeHtml(entry.label)}` : ""}</small></div><span class="script-version-actions">${current ? "" : `<button type="button" data-diff-script-version="${escapeHtml(entry.id)}" aria-pressed="${diffing}" aria-controls="scriptDiffPanel" title="与当前保存版本对比（不改变编辑器和图表）">对比</button>`}<button type="button" data-load-script-version="${escapeHtml(entry.id)}" ${previewing ? "disabled" : ""}>${previewing ? "预览中" : current ? "载入" : "预览"}</button></span></div>`; }).join("") : `<div class="script-history-empty">新脚本保存后开始记录版本。源码、标题、主图/副图或颜色变化时，每次保存生成一个版本，最多保留 ${MAX_SCRIPT_VERSIONS} 个。</div>`);
+  renderScriptDiff();
+}
+const SCRIPT_DIFF_SIGNS = { add: "+", remove: "−", same: " " };
+/** Read-only diff of a saved version against the current saved source; never touches the editor or the running chart. */
+function renderScriptDiff() {
+  const panel = $("#scriptDiffPanel"), versionId = scriptEditorSession.diffVersionId;
+  if (!versionId) { panel.hidden = true; panel.innerHTML = ""; return; }
+  const record = savedScriptRecord(), entries = scriptHistoryEntries(record), current = entries[0], target = entries.find((entry) => entry.id === versionId);
+  const closeButton = `<button type="button" data-script-diff-close aria-label="关闭差异">×</button>`;
+  const fail = (message) => { panel.hidden = false; panel.innerHTML = `<div class="script-diff-head"><strong>版本差异</strong>${closeButton}</div><div class="script-diff-error" role="alert">${escapeHtml(message)}编辑器内容和图表上运行的指标均未改变。</div>`; };
+  if (!record || !current || !target) { fail(`找不到版本 ${versionId}：可能已超出保留数量被清理或数据损坏。`); return; }
+  let diff;
+  try { diff = diffScriptSources(target.source, record.source); } catch (error) { console.warn("Northstar script diff failed:", error); fail(`版本 ${versionId} 的源码数据损坏，无法生成差异。`); return; }
+  const collapsed = scriptEditorSession.diffCollapsed;
+  const rows = diff.identical ? `<div class="diff-row skip">源码与当前保存版本相同（标题、主图/副图或颜色可能不同）。</div>` : diff.rows.map((row) => row.type === "skip"
+    ? `<div class="diff-row skip">⋯ ${row.count} 行未变化</div>`
+    : `<div class="diff-row ${row.type}"><span class="diff-ln">${row.oldLine ?? ""}</span><span class="diff-ln">${row.newLine ?? ""}</span><span class="diff-sign">${SCRIPT_DIFF_SIGNS[row.type]}</span><code>${escapeHtml(row.text)}${row.clipped ? "<i>…（过长已截断）</i>" : ""}</code></div>`).join("");
+  const caps = [diff.approximate ? "改动区域过大，已按整段删除/新增显示" : "", diff.truncated ? `仅显示前 ${diff.rows.length} 行（已截断）` : ""].filter(Boolean).join(" · ");
+  panel.hidden = false;
+  panel.innerHTML = `<div class="script-diff-head"><strong>${escapeHtml(target.id)} → 当前 ${escapeHtml(current.id)}</strong><span class="diff-add-count">+${diff.added}</span><span class="diff-remove-count">−${diff.removed}</span><button type="button" data-script-diff-toggle aria-expanded="${!collapsed}" aria-controls="scriptDiffBody">${collapsed ? "展开" : "收起"}</button>${closeButton}</div>`
+    + `<div class="script-diff-note">仅对比已保存版本，不含编辑器中未保存的修改；对比不会改变编辑器或图表上运行的指标。${caps ? `<b>${caps}</b>` : ""}</div>`
+    + `<div class="script-diff-body" id="scriptDiffBody" tabindex="0" role="region" aria-label="${escapeHtml(target.id)} 与当前版本的源码差异" ${collapsed ? "hidden" : ""}>${rows}</div>`;
+}
+function selectScriptDiff(versionId) {
+  const session = scriptEditorSession;
+  session.diffVersionId = session.diffVersionId === versionId ? null : versionId; session.diffCollapsed = false; renderScriptHistory();
+  $(`[data-diff-script-version="${CSS.escape(versionId)}"]`)?.focus();
 }
 function setScriptHistoryOpen(open) { $("#scriptHistoryPanel").hidden = !open; $("#scriptWorkbench").classList.toggle("history-open", open); $("#toggleScriptHistory").setAttribute("aria-expanded", String(open)); }
 function loadScriptVersion(versionId) {
   const entries = scriptHistoryEntries(), index = entries.findIndex((entry) => entry.id === versionId), entry = entries[index];
   if (!entry) { showScriptDiagnostic("找不到该版本，可能已超出保留数量被清理。", "error"); return; }
-  flushScriptDraft(); $("#scriptSource").value = entry.source; scriptEditorSession.previewVersionId = entry.id; renderScriptHistory();
+  flushScriptDraft(); $("#scriptSource").value = entry.source; scriptEditorSession.previewVersionId = entry.id;
+  if (index > 0) { scriptEditorSession.diffVersionId = entry.id; scriptEditorSession.diffCollapsed = false; }
+  renderScriptHistory();
   const draftNote = readDraft(localStorage, state.scriptTargetId) ? "未保存的草稿仍保留，可点击“丢弃草稿”清除或重新打开编辑器恢复。" : "";
   if (index === 0) showScriptDiagnostic(`已载入当前保存版本 ${entry.id}（${formatScriptTime(entry.createdAt)}）。${draftNote}`, "notice");
   else showScriptDiagnostic(`已载入 ${formatScriptTime(entry.createdAt)} 的旧版本 ${entry.id} 作为预览：图表上运行的指标未改变，点击“保存并添加到图表”后才会成为当前版本。${draftNote}`, "notice");
@@ -1215,7 +1251,7 @@ function openScriptEditor(id = null) {
   const record = savedScriptRecord(), draft = readDraft(localStorage, state.scriptTargetId), restore = shouldRestoreDraft(draft, { savedSource: savedScriptSource(), savedUpdatedAt: record?.updatedAt || 0 });
   if (!restore) clearDraft(localStorage, state.scriptTargetId);
   $("#scriptEditorTitle").textContent = definition ? `编辑 · ${definition.name}` : "新建指标脚本"; $("#scriptSource").value = restore ? draft.source : (record?.source || definition?.source || DEFAULT_CUSTOM_SCRIPT);
-  $("#deleteScript").hidden = !definition; $("#scriptVersionLabel").value = ""; scriptEditorSession.previewVersionId = null; renderScriptHistory(); updateScriptDraftControls();
+  $("#deleteScript").hidden = !definition; $("#scriptVersionLabel").value = ""; scriptEditorSession.previewVersionId = null; scriptEditorSession.diffVersionId = null; renderScriptHistory(); updateScriptDraftControls();
   if (restore) showScriptDiagnostic(`已恢复 ${formatScriptTime(draft.savedAt)} 自动保存的草稿（尚未保存，图表仍运行已保存版本）。`, "notice");
   else showScriptDiagnostic("脚本只在本机运行，不会上传。");
   closeModals(); openModal($("#scriptEditorModal"));
@@ -1269,7 +1305,7 @@ function exportCurrentScript() {
 function importScriptFile(event) {
   const file = event.target.files?.[0]; event.target.value = ""; if (!file) return;
   if (file.size > 256 * 1024) { showScriptDiagnostic("脚本文件不能超过 256 KB。", "error"); return; }
-  const reader = new FileReader(); reader.onload = () => { flushScriptDraft(); state.scriptTargetId = null; scriptEditorSession.previewVersionId = null; $("#scriptEditorTitle").textContent = `导入 · ${file.name}`; $("#deleteScript").hidden = true; $("#scriptSource").value = String(reader.result || ""); scheduleScriptDraft(); renderScriptHistory(); updateScriptDraftControls(); showScriptDiagnostic("脚本已载入编辑器并进入草稿，保存前请先检查。", "success"); }; reader.onerror = () => showScriptDiagnostic("脚本文件读取失败。", "error"); reader.readAsText(file, "utf-8");
+  const reader = new FileReader(); reader.onload = () => { flushScriptDraft(); state.scriptTargetId = null; scriptEditorSession.previewVersionId = null; scriptEditorSession.diffVersionId = null; $("#scriptEditorTitle").textContent = `导入 · ${file.name}`; $("#deleteScript").hidden = true; $("#scriptSource").value = String(reader.result || ""); scheduleScriptDraft(); renderScriptHistory(); updateScriptDraftControls(); showScriptDiagnostic("脚本已载入编辑器并进入草稿，保存前请先检查。", "success"); }; reader.onerror = () => showScriptDiagnostic("脚本文件读取失败。", "error"); reader.readAsText(file, "utf-8");
 }
 
 function renderScriptAlertCenter() {
@@ -1583,7 +1619,14 @@ $("#openScriptEditor").addEventListener("click", () => openScriptEditor());
 $("#loadScriptExample").addEventListener("click", () => { flushScriptDraft(); $("#scriptSource").value = DEFAULT_CUSTOM_SCRIPT; scriptEditorSession.previewVersionId = null; scheduleScriptDraft(); renderScriptHistory(); showScriptDiagnostic("已载入彩色均线告警示例，点击“检查脚本”可先验证。"); });
 $("#scriptSource").addEventListener("input", scheduleScriptDraft);
 $("#toggleScriptHistory").addEventListener("click", () => setScriptHistoryOpen($("#scriptHistoryPanel").hidden));
-$("#scriptHistoryList").addEventListener("click", (event) => { const button = event.target.closest("[data-load-script-version]"); if (button && !button.disabled) loadScriptVersion(button.dataset.loadScriptVersion); });
+$("#scriptHistoryList").addEventListener("click", (event) => {
+  const diffButton = event.target.closest("[data-diff-script-version]"); if (diffButton) { selectScriptDiff(diffButton.dataset.diffScriptVersion); return; }
+  const button = event.target.closest("[data-load-script-version]"); if (button && !button.disabled) loadScriptVersion(button.dataset.loadScriptVersion);
+});
+$("#scriptDiffPanel").addEventListener("click", (event) => {
+  if (event.target.closest("[data-script-diff-close]")) { const versionId = scriptEditorSession.diffVersionId; scriptEditorSession.diffVersionId = null; renderScriptHistory(); ($(`[data-diff-script-version="${CSS.escape(versionId || "")}"]`) || $("#toggleScriptHistory")).focus(); return; }
+  if (event.target.closest("[data-script-diff-toggle]")) { scriptEditorSession.diffCollapsed = !scriptEditorSession.diffCollapsed; renderScriptDiff(); $("#scriptDiffPanel [data-script-diff-toggle]")?.focus(); }
+});
 $("#discardScriptDraft").addEventListener("click", discardScriptDraft);
 window.addEventListener("pagehide", flushScriptDraft);
 $("#importScript").addEventListener("click", () => $("#scriptFileInput").click());
