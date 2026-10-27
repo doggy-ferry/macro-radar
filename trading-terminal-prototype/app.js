@@ -2,6 +2,7 @@ import { loadWorkspace } from "./src/storage/index.js";
 import { computeIndicator } from "./src/indicators/index.js";
 import { MarketSeriesRegistry, RefreshScheduler } from "./src/data/index.js";
 import { captureViewportAnchor, restoreViewportAnchor } from "./src/chart/viewport-anchor.js";
+import { MAX_SCRIPT_VERSIONS, clearDraft, commitScriptSave, createScriptRecord, listVersions, readDraft, shouldRestoreDraft, writeDraft } from "./src/scripts/versions.js";
 
 const DEBUG_MODE = new URLSearchParams(window.location.search).has("debug");
 if (DEBUG_MODE) {
@@ -1168,13 +1169,56 @@ function renderIndicatorList(query = "") {
 }
 
 const DEFAULT_CUSTOM_SCRIPT = `indicator("彩色均线告警", overlay=true)\n\nfastLength = input("快速周期", 9, min=1, max=100)\nslowLength = input("慢速周期", 21, min=2, max=300)\nshowSignals = input.bool("显示买卖信号", true)\nfastColor = input.color("快线颜色", "#2dd4bf")\nslowColor = input.color("慢线颜色", "#f59e0b")\n\nfast = ema(close, fastLength)\nslow = ema(close, slowLength)\nbuy = crossover(fast, slow)\nsell = crossunder(fast, slow)\n\nplot(fast, fastColor, 2, "line")\nplot(slow, slowColor, 2, "dashed")\nsignal(showSignals && buy, "买", "up", fastColor)\nsignal(showSignals && sell, "卖", "down", "#fb7185")\nalertcondition(showSignals && buy, "均线金叉", "快速均线上穿慢速均线")\nalertcondition(showSignals && sell, "均线死叉", "快速均线下穿慢速均线")`;
-function persistCustomIndicatorScripts() { localStorage.setItem("northstar.customIndicatorScripts", JSON.stringify(customIndicatorScripts)); }
+const SCRIPT_DRAFT_DELAY_MS = 600;
+const scriptEditorSession = { draftTimer: null, draftTargetId: null, draftSource: "", previewVersionId: null };
+function persistCustomIndicatorScripts(list = customIndicatorScripts) { try { localStorage.setItem("northstar.customIndicatorScripts", JSON.stringify(list)); return true; } catch (error) { console.warn("Northstar script storage failed:", error); return false; } }
 function showScriptDiagnostic(message, type = "") { const node = $("#scriptDiagnostics"); node.textContent = message; node.className = `script-diagnostics ${type}`.trim(); }
+function formatScriptTime(ms) { return ms ? new Date(ms).toLocaleString("zh-CN", { hour12: false }) : "未知时间"; }
+function savedScriptRecord(id = state.scriptTargetId) { return id ? customIndicatorScripts.find((item) => item.id === id) || null : null; }
+function savedScriptSource(id = state.scriptTargetId) { const record = savedScriptRecord(id); return record ? record.source : DEFAULT_CUSTOM_SCRIPT; }
+function persistScriptDraft(id, source) {
+  if (!source.trim() || source.trim() === savedScriptSource(id).trim()) { clearDraft(localStorage, id); return; }
+  if (!writeDraft(localStorage, id, source, { now: Date.now() })) showScriptDiagnostic("草稿自动保存失败：本地存储不可用或空间不足。", "error");
+}
+function updateScriptDraftControls() { $("#discardScriptDraft").hidden = !readDraft(localStorage, state.scriptTargetId); }
+function cancelScriptDraft() { clearTimeout(scriptEditorSession.draftTimer); scriptEditorSession.draftTimer = null; }
+function flushScriptDraft() { const session = scriptEditorSession; if (!session.draftTimer) return; cancelScriptDraft(); persistScriptDraft(session.draftTargetId, session.draftSource); updateScriptDraftControls(); }
+function scheduleScriptDraft() { const session = scriptEditorSession; cancelScriptDraft(); session.draftTargetId = state.scriptTargetId; session.draftSource = $("#scriptSource").value; session.draftTimer = setTimeout(flushScriptDraft, SCRIPT_DRAFT_DELAY_MS); }
+/** Saved versions newest first; legacy records without history expose their saved source as one entry. */
+function scriptHistoryEntries(record = savedScriptRecord()) {
+  if (!record) return [];
+  const versions = listVersions(record);
+  return versions.length ? versions : [{ id: "saved", source: record.source, title: record.title || "自定义指标", overlay: record.overlay !== false, color: record.color, createdAt: record.updatedAt || 0 }];
+}
+function renderScriptHistory() {
+  const entries = scriptHistoryEntries(), previewId = scriptEditorSession.previewVersionId;
+  $("#scriptVersionCount").textContent = String(entries.length);
+  $("#scriptHistoryList").innerHTML = entries.length ? entries.map((entry, index) => { const current = index === 0, previewing = entry.id === previewId; return `<div class="script-version-row ${previewing ? "previewing" : ""}"><div><strong>${escapeHtml(entry.title || "自定义指标")}${current ? "<em>当前</em>" : ""}</strong><small>${escapeHtml(entry.id)} · ${formatScriptTime(entry.createdAt)}${entry.label ? ` · ${escapeHtml(entry.label)}` : ""}</small></div><button type="button" data-load-script-version="${escapeHtml(entry.id)}" ${previewing ? "disabled" : ""}>${previewing ? "预览中" : current ? "载入" : "预览"}</button></div>`; }).join("") : `<div class="script-history-empty">新脚本保存后开始记录版本。源码、标题、主图/副图或颜色变化时，每次保存生成一个版本，最多保留 ${MAX_SCRIPT_VERSIONS} 个。</div>`;
+}
+function setScriptHistoryOpen(open) { $("#scriptHistoryPanel").hidden = !open; $("#scriptWorkbench").classList.toggle("history-open", open); $("#toggleScriptHistory").setAttribute("aria-expanded", String(open)); }
+function loadScriptVersion(versionId) {
+  const entries = scriptHistoryEntries(), index = entries.findIndex((entry) => entry.id === versionId), entry = entries[index];
+  if (!entry) { showScriptDiagnostic("找不到该版本，可能已超出保留数量被清理。", "error"); return; }
+  flushScriptDraft(); $("#scriptSource").value = entry.source; scriptEditorSession.previewVersionId = entry.id; renderScriptHistory();
+  const draftNote = readDraft(localStorage, state.scriptTargetId) ? "未保存的草稿仍保留，可点击“丢弃草稿”清除或重新打开编辑器恢复。" : "";
+  if (index === 0) showScriptDiagnostic(`已载入当前保存版本 ${entry.id}（${formatScriptTime(entry.createdAt)}）。${draftNote}`, "notice");
+  else showScriptDiagnostic(`已载入 ${formatScriptTime(entry.createdAt)} 的旧版本 ${entry.id} 作为预览：图表上运行的指标未改变，点击“保存并添加到图表”后才会成为当前版本。${draftNote}`, "notice");
+}
+function discardScriptDraft() {
+  cancelScriptDraft(); clearDraft(localStorage, state.scriptTargetId); const record = savedScriptRecord();
+  $("#scriptSource").value = savedScriptSource(); scriptEditorSession.previewVersionId = null; renderScriptHistory(); updateScriptDraftControls();
+  showScriptDiagnostic(record ? "草稿已丢弃，编辑器已恢复为当前保存版本。" : "草稿已丢弃，编辑器已恢复为默认示例。");
+}
 function openScriptEditor(id = null) {
+  flushScriptDraft();
   const definition = id ? indicators.find((item) => item.id === id && item.custom) : null; state.scriptTargetId = definition?.id || null;
-  $("#scriptEditorTitle").textContent = definition ? `编辑 · ${definition.name}` : "新建指标脚本"; $("#scriptSource").value = definition?.source || DEFAULT_CUSTOM_SCRIPT;
-  $("#deleteScript").hidden = !definition;
-  showScriptDiagnostic("脚本只在本机运行，不会上传。"); closeModals(); openModal($("#scriptEditorModal"));
+  const record = savedScriptRecord(), draft = readDraft(localStorage, state.scriptTargetId), restore = shouldRestoreDraft(draft, { savedSource: savedScriptSource(), savedUpdatedAt: record?.updatedAt || 0 });
+  if (!restore) clearDraft(localStorage, state.scriptTargetId);
+  $("#scriptEditorTitle").textContent = definition ? `编辑 · ${definition.name}` : "新建指标脚本"; $("#scriptSource").value = restore ? draft.source : (record?.source || definition?.source || DEFAULT_CUSTOM_SCRIPT);
+  $("#deleteScript").hidden = !definition; $("#scriptVersionLabel").value = ""; scriptEditorSession.previewVersionId = null; renderScriptHistory(); updateScriptDraftControls();
+  if (restore) showScriptDiagnostic(`已恢复 ${formatScriptTime(draft.savedAt)} 自动保存的草稿（尚未保存，图表仍运行已保存版本）。`, "notice");
+  else showScriptDiagnostic("脚本只在本机运行，不会上传。");
+  closeModals(); openModal($("#scriptEditorModal"));
 }
 function validateScriptEditor() {
   try { const result = cachedCompileCustomScript($("#scriptSource").value, state.data); showScriptDiagnostic(`检查通过：${result.meta.title} · ${result.meta.overlay ? "主图" : "副图"} · ${result.meta.inputs.length} 个参数 · ${result.plots.length} 条绘图 · ${result.signals.length} 组信号 · ${result.alerts.length} 条告警`, "success"); return result; }
@@ -1182,23 +1226,38 @@ function validateScriptEditor() {
 }
 function saveScriptEditor() {
   const compiled = validateScriptEditor(); if (!compiled) return; const source = $("#scriptSource").value.trim(); let definition = state.scriptTargetId ? indicators.find((item) => item.id === state.scriptTargetId) : null;
+  const now = Date.now(), draftId = state.scriptTargetId, label = $("#scriptVersionLabel").value;
+  const previewId = scriptEditorSession.previewVersionId && scriptEditorSession.previewVersionId !== scriptHistoryEntries()[0]?.id ? scriptEditorSession.previewVersionId : null;
+  const fields = { title: compiled.meta.title, overlay: compiled.meta.overlay, source, color: compiled.plots[0].color };
+  const id = definition?.id || `CUSTOM_${now.toString(36).toUpperCase()}`, savedIndex = customIndicatorScripts.findIndex((item) => item.id === id);
+  const commit = savedIndex >= 0 ? commitScriptSave(customIndicatorScripts[savedIndex], fields, { now, label }) : { record: createScriptRecord({ id, ...fields }, { now, label }), created: true };
+  if (savedIndex < 0) commit.version = commit.record.versions[0];
+  const nextScripts = customIndicatorScripts.slice(); if (savedIndex >= 0) nextScripts[savedIndex] = commit.record; else nextScripts.push(commit.record);
+  // Persist before touching in-memory state so a storage failure leaves the running indicator and history untouched.
+  if (!persistCustomIndicatorScripts(nextScripts)) { cancelScriptDraft(); persistScriptDraft(draftId, $("#scriptSource").value); updateScriptDraftControls(); showScriptDiagnostic("保存失败：本地存储不可用或空间不足。图表仍运行原版本，编辑器内容未丢失。", "error"); return; }
+  customIndicatorScripts.splice(0, customIndicatorScripts.length, ...nextScripts);
+  cancelScriptDraft(); clearDraft(localStorage, draftId); scriptEditorSession.previewVersionId = null;
   if (definition) {
     definition.name = compiled.meta.title; definition.shortName = compiled.meta.title; definition.overlay = compiled.meta.overlay; definition.source = source;
-    const saved = customIndicatorScripts.find((item) => item.id === definition.id); if (saved) Object.assign(saved, { title: compiled.meta.title, overlay: compiled.meta.overlay, source, color: compiled.plots[0].color, updatedAt: Date.now() });
   } else {
-    const id = `CUSTOM_${Date.now().toString(36).toUpperCase()}`, defaults = { visible: true, pane: compiled.meta.overlay ? "main" : "sub", color: compiled.plots[0].color, width: compiled.plots[0].width, ...Object.fromEntries(compiled.meta.inputs.map((input) => [`input_${input.key}`, input.defaultValue])) };
+    const defaults = { visible: true, pane: compiled.meta.overlay ? "main" : "sub", color: compiled.plots[0].color, width: compiled.plots[0].width, ...Object.fromEntries(compiled.meta.inputs.map((input) => [`input_${input.key}`, input.defaultValue])) };
     definition = { id, name: compiled.meta.title, shortName: compiled.meta.title, overlay: compiled.meta.overlay, custom: true, source, defaults }; indicators.push(definition);
-    customIndicatorScripts.push({ id, title: compiled.meta.title, overlay: compiled.meta.overlay, source, color: compiled.plots[0].color, updatedAt: Date.now() }); state.scriptTargetId = id;
+    state.scriptTargetId = id;
   }
+  const versionNote = commit.created ? `新版本 ${commit.version.id}${previewId ? `（由 ${previewId} 恢复）` : ""}` : "内容未变化，未新增版本";
+  showScriptDiagnostic(`保存成功：${compiled.meta.title} · ${versionNote}`, "success");
   definition.defaults = { ...definition.defaults, ...Object.fromEntries(compiled.meta.inputs.map((input) => [`input_${input.key}`, input.defaultValue])) };
   for (let slot = 0; slot < 4; slot++) { const slotStore = indicatorStateForSlot(slot); if (!slotStore.settings[definition.id]) slotStore.settings[definition.id] = { ...definition.defaults }; else compiled.meta.inputs.forEach((input) => { const key = `input_${input.key}`; if (!(key in slotStore.settings[definition.id])) slotStore.settings[definition.id][key] = input.defaultValue; }); }
-  const activeStore = indicatorStateForSlot(); if (!activeStore.active.includes(definition.id)) activeStore.active.push(definition.id); persistCustomIndicatorScripts(); saveIndicatorState(); renderIndicatorStack(); renderObjectTree(); redraw(); scheduleAlertEvaluation(); closeModals(); toast(`${compiled.meta.title} 已保存并添加到图表`);
+  const activeStore = indicatorStateForSlot(); if (!activeStore.active.includes(definition.id)) activeStore.active.push(definition.id); saveIndicatorState(); renderIndicatorStack(); renderObjectTree(); redraw(); scheduleAlertEvaluation(); closeModals(); toast(`${compiled.meta.title} 已保存并添加到图表 · ${versionNote}`);
 }
 function deleteScriptEditor() {
   const id = state.scriptTargetId, definition = indicators.find((item) => item.id === id && item.custom); if (!definition || !window.confirm(`删除自定义指标“${definition.name}”？`)) return;
-  const scriptIndex = customIndicatorScripts.findIndex((item) => item.id === id); if (scriptIndex >= 0) customIndicatorScripts.splice(scriptIndex, 1); const definitionIndex = indicators.findIndex((item) => item.id === id); if (definitionIndex >= 0) indicators.splice(definitionIndex, 1);
+  const nextScripts = customIndicatorScripts.filter((item) => item.id !== id);
+  if (!persistCustomIndicatorScripts(nextScripts)) { showScriptDiagnostic("删除失败：本地存储不可用或空间不足，脚本和图表均未改变。", "error"); return; }
+  customIndicatorScripts.splice(0, customIndicatorScripts.length, ...nextScripts); const definitionIndex = indicators.findIndex((item) => item.id === id); if (definitionIndex >= 0) indicators.splice(definitionIndex, 1);
   for (let slot = 0; slot < 4; slot++) { const store = indicatorStateForSlot(slot), activeIndex = store.active.indexOf(id); if (activeIndex >= 0) store.active.splice(activeIndex, 1); delete store.settings[id]; saveIndicatorState(slot); }
-  persistCustomIndicatorScripts(); state.scriptTargetId = null; renderIndicatorStack(); renderIndicatorList(); renderObjectTree(); redraw(); scheduleAlertEvaluation(); closeModals(); toast("自定义指标脚本已删除");
+  cancelScriptDraft(); clearDraft(localStorage, id);
+  state.scriptTargetId = null; renderIndicatorStack(); renderIndicatorList(); renderObjectTree(); redraw(); scheduleAlertEvaluation(); closeModals(); toast("自定义指标脚本已删除");
 }
 
 function exportCurrentScript() {
@@ -1210,7 +1269,7 @@ function exportCurrentScript() {
 function importScriptFile(event) {
   const file = event.target.files?.[0]; event.target.value = ""; if (!file) return;
   if (file.size > 256 * 1024) { showScriptDiagnostic("脚本文件不能超过 256 KB。", "error"); return; }
-  const reader = new FileReader(); reader.onload = () => { state.scriptTargetId = null; $("#scriptEditorTitle").textContent = `导入 · ${file.name}`; $("#deleteScript").hidden = true; $("#scriptSource").value = String(reader.result || ""); showScriptDiagnostic("脚本已载入编辑器，保存前请先检查。", "success"); }; reader.onerror = () => showScriptDiagnostic("脚本文件读取失败。", "error"); reader.readAsText(file, "utf-8");
+  const reader = new FileReader(); reader.onload = () => { flushScriptDraft(); state.scriptTargetId = null; scriptEditorSession.previewVersionId = null; $("#scriptEditorTitle").textContent = `导入 · ${file.name}`; $("#deleteScript").hidden = true; $("#scriptSource").value = String(reader.result || ""); scheduleScriptDraft(); renderScriptHistory(); updateScriptDraftControls(); showScriptDiagnostic("脚本已载入编辑器并进入草稿，保存前请先检查。", "success"); }; reader.onerror = () => showScriptDiagnostic("脚本文件读取失败。", "error"); reader.readAsText(file, "utf-8");
 }
 
 function renderScriptAlertCenter() {
@@ -1521,7 +1580,12 @@ function updateGlobalToolButtons() {
 
 $("#indicatorButton").addEventListener("click", () => { renderIndicatorList(); openModal($("#indicatorModal")); });
 $("#openScriptEditor").addEventListener("click", () => openScriptEditor());
-$("#loadScriptExample").addEventListener("click", () => { $("#scriptSource").value = DEFAULT_CUSTOM_SCRIPT; showScriptDiagnostic("已载入彩色均线告警示例，点击“检查脚本”可先验证。"); });
+$("#loadScriptExample").addEventListener("click", () => { flushScriptDraft(); $("#scriptSource").value = DEFAULT_CUSTOM_SCRIPT; scriptEditorSession.previewVersionId = null; scheduleScriptDraft(); renderScriptHistory(); showScriptDiagnostic("已载入彩色均线告警示例，点击“检查脚本”可先验证。"); });
+$("#scriptSource").addEventListener("input", scheduleScriptDraft);
+$("#toggleScriptHistory").addEventListener("click", () => setScriptHistoryOpen($("#scriptHistoryPanel").hidden));
+$("#scriptHistoryList").addEventListener("click", (event) => { const button = event.target.closest("[data-load-script-version]"); if (button && !button.disabled) loadScriptVersion(button.dataset.loadScriptVersion); });
+$("#discardScriptDraft").addEventListener("click", discardScriptDraft);
+window.addEventListener("pagehide", flushScriptDraft);
 $("#importScript").addEventListener("click", () => $("#scriptFileInput").click());
 $("#scriptFileInput").addEventListener("change", importScriptFile);
 $("#exportScript").addEventListener("click", exportCurrentScript);
