@@ -251,6 +251,25 @@ test("getCompletions offers plot styles only in plot's fourth argument", () => {
   assert.deepEqual(labels(getCompletions(third.source, third.caret)), [], "styles are not offered for the width argument");
 });
 
+test("getCompletions offers alert policy literals in their exact arguments", () => {
+  const frequency = at('alertcondition(close > open, "涨", "突破", on|');
+  const frequencyResult = getCompletions(frequency.source, frequency.caret);
+  assert.equal(frequencyResult.context, "frequency");
+  assert.deepEqual(labels(frequencyResult), ["once", "once_per_bar"]);
+  assert.equal(frequencyResult.items[0].insertText, '"once"');
+
+  const confirmation = at('alertcondition(close > open, "涨", "突破", "once_per_bar", bar|');
+  const confirmationResult = getCompletions(confirmation.source, confirmation.caret);
+  assert.equal(confirmationResult.context, "confirmation");
+  assert.deepEqual(labels(confirmationResult), ["bar_close"]);
+  assert.equal(confirmationResult.items[0].insertText, '"bar_close"');
+
+  const wrongArgument = at('alertcondition(close > open, on|');
+  assert.notEqual(getCompletions(wrongArgument.source, wrongArgument.caret).context, "frequency");
+  const nested = at('alertcondition(close > open, "涨", "突破", when(close > open, on|');
+  assert.notEqual(getCompletions(nested.source, nested.caret).context, "frequency");
+});
+
 test("getCompletions offers named parameters where the runtime reads them", () => {
   const indicator = at('indicator("a", ov|');
   const overlay = getCompletions(indicator.source, indicator.caret);
@@ -341,6 +360,8 @@ test("applyCompletion inserts snippets and places the caret", () => {
   assert.equal(series.selectionStart, 10);
   const style = applyCompletion("plot(a, b, 1, st)", { start: 14, end: 16 }, entry("stepline"));
   assert.equal(style.source, 'plot(a, b, 1, "stepline")');
+  const frequency = applyCompletion("alertcondition(x, a, b, on)", { start: 24, end: 26 }, entry("once"));
+  assert.equal(frequency.source, 'alertcondition(x, a, b, "once")');
 });
 
 test("applyCompletion replaces the whole word and reuses an existing parenthesis", () => {

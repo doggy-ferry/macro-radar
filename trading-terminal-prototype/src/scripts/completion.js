@@ -10,7 +10,7 @@
  * on the line, and strings use matching single or double quotes. Inside a
  * string a backslash escapes the next character so `\"` does not end it.
  */
-import { COMPLETION_KINDS, SCRIPT_BOOLEANS, SCRIPT_COMPLETION_CATALOG, SCRIPT_FUNCTIONS, SCRIPT_INPUTS, SCRIPT_PLOT_STYLES, SCRIPT_SERIES, SCRIPT_STATEMENTS, findCallableEntry } from "./catalog.js";
+import { COMPLETION_KINDS, SCRIPT_ALERT_CONFIRMATIONS, SCRIPT_ALERT_FREQUENCIES, SCRIPT_BOOLEANS, SCRIPT_COMPLETION_CATALOG, SCRIPT_FUNCTIONS, SCRIPT_INPUTS, SCRIPT_PLOT_STYLES, SCRIPT_SERIES, SCRIPT_STATEMENTS, findCallableEntry } from "./catalog.js";
 
 export const MAX_IDENTIFIER_LENGTH = 64;
 /** Lines longer than this before the caret are not analysed (keeps per-keystroke work bounded). */
@@ -31,6 +31,8 @@ const KIND_ORDER = Object.freeze({
   assignment: [COMPLETION_KINDS.input, COMPLETION_KINDS.variable, COMPLETION_KINDS.series, COMPLETION_KINDS.function, COMPLETION_KINDS.boolean],
   expression: [COMPLETION_KINDS.parameter, COMPLETION_KINDS.variable, COMPLETION_KINDS.series, COMPLETION_KINDS.function, COMPLETION_KINDS.boolean],
   style: [COMPLETION_KINDS.style],
+  frequency: [COMPLETION_KINDS.frequency],
+  confirmation: [COMPLETION_KINDS.confirmation],
 });
 
 const isAsciiWord = (code) => (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;
@@ -218,6 +220,7 @@ function namedParameterEntries(callEntry) {
  * - Line start: statements only.
  * - Directly after `name =`: input forms plus expression entries.
  * - plot's 4th argument: plot styles only.
+ * - alertcondition's 4th/5th arguments: frequency/confirmation literals only.
  * - Otherwise: variables, series, functions, booleans, and named
  *   parameters of the enclosing call where the runtime reads them.
  */
@@ -233,6 +236,8 @@ export function getCompletions(source, caret, options = {}) {
     const call = activeCallFromScan(scan), callEntry = call ? findCallableEntry(call.name) : null;
     const argumentHead = call ? source.slice(call.argumentStart, identifier.start) : "";
     if (callEntry?.label === "plot" && call.argumentIndex === 3 && isBlank(argumentHead)) { context = "style"; candidates = SCRIPT_PLOT_STYLES; }
+    else if (callEntry?.label === "alertcondition" && call.argumentIndex === 3 && isBlank(argumentHead)) { context = "frequency"; candidates = SCRIPT_ALERT_FREQUENCIES; }
+    else if (callEntry?.label === "alertcondition" && call.argumentIndex === 4 && isBlank(argumentHead)) { context = "confirmation"; candidates = SCRIPT_ALERT_CONFIRMATIONS; }
     else {
       const assignment = ASSIGNMENT_HEAD.test(before);
       context = assignment ? "assignment" : "expression";

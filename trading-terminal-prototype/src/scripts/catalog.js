@@ -24,6 +24,8 @@ export const COMPLETION_KINDS = Object.freeze({
   series: "series",
   function: "function",
   style: "style",
+  frequency: "frequency",
+  confirmation: "confirmation",
   boolean: "boolean",
   variable: "variable",
   parameter: "parameter",
@@ -144,13 +146,26 @@ export const SCRIPT_PLOT_STYLES = Object.freeze([
   value("style", "histogram", "柱状图", '"histogram"', '"histogram"'),
 ]);
 
+/** Literal strings accepted by alertcondition's frequency and confirmation arguments. */
+export const SCRIPT_ALERT_FREQUENCIES = Object.freeze([
+  value("frequency", "once", "仅在这个告警第一次出现上升沿时触发", '"once"', '"once"'),
+  value("frequency", "every_trigger", "每次条件由假变真时触发", '"every_trigger"', '"every_trigger"'),
+  value("frequency", "once_per_bar", "每根 K 线最多触发一次（默认）", '"once_per_bar"', '"once_per_bar"'),
+]);
+
+export const SCRIPT_ALERT_CONFIRMATIONS = Object.freeze([
+  value("confirmation", "immediate", "形成中的 K 线也立即判断（默认）", '"immediate"', '"immediate"'),
+  value("confirmation", "bar_close", "只在 K 线确认收盘后判断", '"bar_close"', '"bar_close"'),
+]);
+
 export const SCRIPT_BOOLEANS = Object.freeze([
   value("boolean", "true", "布尔真"),
   value("boolean", "false", "布尔假"),
 ]);
 
 export const SCRIPT_COMPLETION_CATALOG = Object.freeze([
-  ...SCRIPT_STATEMENTS, ...SCRIPT_INPUTS, ...SCRIPT_SERIES, ...SCRIPT_FUNCTIONS, ...SCRIPT_PLOT_STYLES, ...SCRIPT_BOOLEANS,
+  ...SCRIPT_STATEMENTS, ...SCRIPT_INPUTS, ...SCRIPT_SERIES, ...SCRIPT_FUNCTIONS, ...SCRIPT_PLOT_STYLES,
+  ...SCRIPT_ALERT_FREQUENCIES, ...SCRIPT_ALERT_CONFIRMATIONS, ...SCRIPT_BOOLEANS,
 ]);
 
 const CALLABLES = new Map(SCRIPT_COMPLETION_CATALOG.filter((entry) => entry.callable).map((entry) => [entry.label.toLowerCase(), entry]));

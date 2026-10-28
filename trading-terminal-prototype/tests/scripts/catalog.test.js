@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
-  COMPLETION_KINDS, SCRIPT_BOOLEANS, SCRIPT_COMPLETION_CATALOG, SCRIPT_FUNCTIONS, SCRIPT_INPUTS, SCRIPT_PLOT_STYLES, SCRIPT_SERIES, SCRIPT_STATEMENTS, findCallableEntry,
+  COMPLETION_KINDS, SCRIPT_ALERT_CONFIRMATIONS, SCRIPT_ALERT_FREQUENCIES, SCRIPT_BOOLEANS, SCRIPT_COMPLETION_CATALOG, SCRIPT_FUNCTIONS, SCRIPT_INPUTS, SCRIPT_PLOT_STYLES, SCRIPT_SERIES, SCRIPT_STATEMENTS, findCallableEntry,
 } from "../../src/scripts/catalog.js";
 import { ALERT_CONFIRMATIONS, ALERT_FREQUENCIES } from "../../src/scripts/alert-policy.js";
 
@@ -65,6 +65,8 @@ test("alertcondition catalog exposes every runtime policy argument", () => {
   assert.deepEqual(entry.parameters.map((item) => item.name), ["condition", "title", "message", "frequency", "confirmation"]);
   for (const value of ALERT_FREQUENCIES) assert.ok(entry.parameters[3].doc.includes(`"${value}"`), value);
   for (const value of ALERT_CONFIRMATIONS) assert.ok(entry.parameters[4].doc.includes(`"${value}"`), value);
+  assert.deepEqual(SCRIPT_ALERT_FREQUENCIES.map((item) => item.label), ALERT_FREQUENCIES);
+  assert.deepEqual(SCRIPT_ALERT_CONFIRMATIONS.map((item) => item.label), ALERT_CONFIRMATIONS);
   const body = functionBody("compileCustomScript");
   assert.ok(body.includes("ALERT_FREQUENCIES.includes(frequency)"));
   assert.ok(body.includes("ALERT_CONFIRMATIONS.includes(confirmation)"));
@@ -75,7 +77,7 @@ test("catalog entries carry complete deterministic metadata", () => {
   assert.ok(Object.isFrozen(SCRIPT_COMPLETION_CATALOG));
   for (const entry of SCRIPT_COMPLETION_CATALOG) {
     assert.ok(Object.isFrozen(entry) && Object.isFrozen(entry.parameters), entry.label);
-    assert.match(entry.label, /^[a-z][a-z0-9]*(\.[a-z]+)?$/, entry.label);
+    assert.match(entry.label, /^[a-z][a-z0-9_]*(\.[a-z]+)?$/, entry.label);
     assert.ok(!seen.has(entry.label), `duplicate label ${entry.label}`); seen.add(entry.label);
     assert.ok(kinds.has(entry.kind), entry.label);
     assert.ok(entry.insertText.includes(entry.label), entry.label);
