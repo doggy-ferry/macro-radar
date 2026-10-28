@@ -12,37 +12,13 @@ import {
   rma as scriptRma, roc as scriptRoc, sum as scriptSum, trueRange as scriptTrueRange,
   valueWhen as scriptValueWhen, variance as scriptVariance, wma as scriptWma,
 } from "./src/scripts/series-functions.js";
-import { ALERT_CONFIRMATIONS, ALERT_FREQUENCIES, evaluateAlert, normalizeAlertState } from "./src/scripts/alert-policy.js";
-
-const SCRIPT_ALERT_RUNTIME_KEY = "northstar.scriptAlertRuntime.v1";
-const SCRIPT_ALERT_RUNTIME_LIMIT = 1000;
-
-function loadScriptAlertRuntime(storage) {
-  const runtime = new Map();
-  try {
-    const raw = storage.getItem(SCRIPT_ALERT_RUNTIME_KEY);
-    if (!raw) return runtime;
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("告警状态必须是对象");
-    for (const [key, value] of Object.entries(parsed).slice(0, SCRIPT_ALERT_RUNTIME_LIMIT)) {
-      if (!key || key.length > 160) continue;
-      try { runtime.set(key, normalizeAlertState(value)); } catch {}
-    }
-  } catch (error) { console.warn("Northstar script alert state recovery:", error); }
-  return runtime;
-}
+import { ALERT_CONFIRMATIONS, ALERT_FREQUENCIES, evaluateAlert } from "./src/scripts/alert-policy.js";
+import { loadAlertRuntime, saveAlertRuntime } from "./src/scripts/alert-runtime-storage.js";
 
 function sameScriptAlertState(left, right) {
   return Boolean(left && right) && left.version === right.version && left.previousCondition === right.previousCondition
     && left.lastEvaluatedBarTime === right.lastEvaluatedBarTime && left.lastTriggeredBarTime === right.lastTriggeredBarTime
     && left.triggeredOnce === right.triggeredOnce && left.sequence === right.sequence;
-}
-
-function persistScriptAlertRuntime(storage, runtime) {
-  try {
-    const entries = [...runtime.entries()].slice(-SCRIPT_ALERT_RUNTIME_LIMIT);
-    storage.setItem(SCRIPT_ALERT_RUNTIME_KEY, JSON.stringify(Object.fromEntries(entries)));
-  } catch (error) { console.warn("Northstar script alert state persist:", error); }
 }
 
 const DEBUG_MODE = new URLSearchParams(window.location.search).has("debug");
@@ -144,7 +120,9 @@ const multiPointRequirements = { pattern: 5, cypher: 5, "head-shoulders": 5, tri
 const initialWorkspaceResult = loadWorkspace(localStorage, { persistMigration: false });
 const initialWorkspace = initialWorkspaceResult.workspace;
 const initialCharts = initialWorkspace.charts;
+const initialScriptAlertRuntime = loadAlertRuntime(localStorage);
 if (initialWorkspaceResult.warnings.length) console.warn("Northstar workspace recovery:", initialWorkspaceResult.warnings);
+if (initialScriptAlertRuntime.warnings.length) console.warn("Northstar script alert state recovery:", initialScriptAlertRuntime.warnings);
 if (DEBUG_MODE) document.title = `Northstar Debug · ${initialWorkspaceResult.source} · ${initialCharts[0].indicators.length} indicators`;
 
 const customIndicatorScripts = initialWorkspace.customIndicatorScripts.filter((item) => item?.id && item?.source);
@@ -176,7 +154,7 @@ const state = {
   scriptTargetId: null,
   scriptAlertLog: initialWorkspace.scriptAlertLog,
   scriptAlertSeen: new Set(),
-  scriptAlertRuntime: loadScriptAlertRuntime(localStorage),
+  scriptAlertRuntime: initialScriptAlertRuntime.states,
   theme: initialWorkspace.preferences.theme,
   chartType: initialCharts[0].chartType,
   secondaryChartTypes: initialCharts.slice(1).map((chartState) => chartState.chartType),
@@ -1566,7 +1544,10 @@ function evaluateCustomAlerts() {
       });
     } catch {}
   });
-  if (runtimeChanged) persistScriptAlertRuntime(localStorage, state.scriptAlertRuntime);
+  if (runtimeChanged) {
+    const saved = saveAlertRuntime(localStorage, state.scriptAlertRuntime);
+    if (!saved.ok) console.warn("Northstar script alert state persist:", saved.error?.message || "unknown error");
+  }
   if (logChanged) localStorage.setItem("northstar.scriptAlertLog", JSON.stringify(state.scriptAlertLog));
   renderScriptAlertCenter();
 }
