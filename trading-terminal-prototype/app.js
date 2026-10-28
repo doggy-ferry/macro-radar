@@ -6,6 +6,7 @@ import { MAX_SCRIPT_VERSIONS, clearDraft, commitScriptSave, createScriptRecord, 
 import { diffScriptSources } from "./src/scripts/diff.js";
 import { countSourceLines, locateDiagnostic } from "./src/scripts/diagnostics.js";
 import { applyCompletion, getCompletions, getSignatureHelp } from "./src/scripts/completion.js";
+import { SCRIPT_PACKAGE_LIMITS, SCRIPT_PACKAGE_MIME, createScriptPackage, parseScriptPackage, scriptPackageFilename, serializeScriptPackage } from "./src/scripts/package.js";
 
 const DEBUG_MODE = new URLSearchParams(window.location.search).has("debug");
 if (DEBUG_MODE) {
@@ -1454,13 +1455,29 @@ function deleteScriptEditor() {
 function exportCurrentScript() {
   const source = $("#scriptSource").value.trim(); if (!source) { showScriptDiagnostic("没有可导出的脚本。", "error"); return; }
   const compiled = validateScriptEditor(); if (!compiled) return;
-  const filename = `${compiled.meta.title.replace(/[\\/:*?"<>|]+/g, "-") || "northstar-indicator"}.nss`, blob = new Blob([source], { type: "text/plain;charset=utf-8" }), url = URL.createObjectURL(blob), link = document.createElement("a");
-  link.href = url; link.download = filename; document.body.appendChild(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 0); toast(`已导出 ${filename}`);
+  // Metadata comes only from this compile result and the source; series values and chart state are never exported.
+  let text;
+  try { text = serializeScriptPackage(createScriptPackage({ source, compiled, exportedAt: Date.now() })); }
+  catch (error) { showScriptDiagnostic(`导出失败：${error.message}`, "error"); return; }
+  const filename = scriptPackageFilename(compiled.meta.title), blob = new Blob([text], { type: `${SCRIPT_PACKAGE_MIME};charset=utf-8` }), url = URL.createObjectURL(blob), link = document.createElement("a");
+  link.href = url; link.download = filename; document.body.appendChild(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 0); toast(`已导出脚本包 ${filename}`);
 }
+function scriptPackageSummary(pkg) {
+  const { title, overlay, inputs, plots } = pkg.metadata;
+  return `已导入 Northstar 脚本包：${title} · ${overlay ? "主图" : "副图"} · ${inputs.length} 个参数 · ${plots.length} 条绘图 · 导出于 ${formatScriptTime(Date.parse(pkg.exportedAt))}。仅源码已载入编辑器作为未保存草稿，尚未保存或添加到图表；包内元数据仅供参考，保存时以重新编译结果为准。`;
+}
+/** Loads an imported .nss.json package or legacy .nss/.txt source as an unsaved draft; never saves, executes or touches the running version. */
 function importScriptFile(event) {
   const file = event.target.files?.[0]; event.target.value = ""; if (!file) return;
-  if (file.size > 256 * 1024) { showScriptDiagnostic("脚本文件不能超过 256 KB。", "error"); return; }
-  const reader = new FileReader(); reader.onload = () => { flushScriptDraft(); state.scriptTargetId = null; scriptEditorSession.previewVersionId = null; scriptEditorSession.diffVersionId = null; $("#scriptEditorTitle").textContent = `导入 · ${file.name}`; $("#deleteScript").hidden = true; setScriptSource(String(reader.result || "")); scheduleScriptDraft(); renderScriptHistory(); updateScriptDraftControls(); showScriptDiagnostic("脚本已载入编辑器并进入草稿，保存前请先检查。", "success"); }; reader.onerror = () => showScriptDiagnostic("脚本文件读取失败。", "error"); reader.readAsText(file, "utf-8");
+  if (file.size > SCRIPT_PACKAGE_LIMITS.maxDocumentBytes) { showScriptDiagnostic(`脚本文件不能超过 ${SCRIPT_PACKAGE_LIMITS.maxDocumentBytes / 1024} KB。`, "error"); return; }
+  const reader = new FileReader(); reader.onload = () => {
+    let parsed;
+    // Parse before touching editor state so a rejected file leaves the editor and draft target unchanged.
+    try { parsed = parseScriptPackage(String(reader.result ?? "")); }
+    catch (error) { showScriptDiagnostic(`导入失败（编辑器和草稿均未改变）：${error.message}`, "error"); return; }
+    flushScriptDraft(); state.scriptTargetId = null; scriptEditorSession.previewVersionId = null; scriptEditorSession.diffVersionId = null; $("#scriptEditorTitle").textContent = `导入 · ${file.name}`; $("#deleteScript").hidden = true; setScriptSource(parsed.source); scheduleScriptDraft(); renderScriptHistory(); updateScriptDraftControls();
+    showScriptDiagnostic(parsed.legacy ? "已按旧版纯文本源码导入（不含元数据），已载入编辑器并进入草稿，保存前请先检查。" : scriptPackageSummary(parsed.package), "success");
+  }; reader.onerror = () => showScriptDiagnostic("脚本文件读取失败。", "error"); reader.readAsText(file, "utf-8");
 }
 
 function renderScriptAlertCenter() {

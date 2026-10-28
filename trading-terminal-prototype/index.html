@@ -227,7 +227,7 @@
     <section class="modal script-editor-modal" role="dialog" aria-modal="true" aria-labelledby="scriptEditorTitle">
       <header><div><small>Northstar Script · 本地执行</small><h2 id="scriptEditorTitle">新建指标脚本</h2></div><button class="close-button" data-close-modal>×</button></header>
       <div class="script-toolbar"><span>支持参数 · 多样式绘图 · 信号 · 本地告警</span><span class="script-toolbar-actions"><button type="button" class="secondary-button" id="discardScriptDraft" hidden>丢弃草稿</button><button type="button" class="secondary-button" id="toggleScriptHistory" aria-expanded="false" aria-controls="scriptHistoryPanel">版本 <b id="scriptVersionCount">0</b></button><button type="button" class="secondary-button" id="importScript">导入</button><button type="button" class="secondary-button" id="exportScript">导出</button><button type="button" class="secondary-button" id="loadScriptExample">载入信号示例</button></span></div>
-      <input type="file" id="scriptFileInput" accept=".nss,.txt,text/plain" hidden>
+      <input type="file" id="scriptFileInput" accept=".nss,.txt,.json,text/plain,application/json" hidden>
       <div class="script-workbench" id="scriptWorkbench">
         <div class="script-editor" id="scriptEditor">
           <div class="script-gutter" id="scriptGutter" aria-hidden="true"></div>
