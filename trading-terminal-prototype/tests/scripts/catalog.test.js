@@ -74,7 +74,6 @@ test("catalog entries carry complete deterministic metadata", () => {
     if (entry.callable) {
       assert.ok(entry.insertText.startsWith(`${entry.label}(`), entry.label);
       assert.ok(entry.signature.startsWith(`${entry.label}(`) && entry.signature.endsWith(")"), entry.label);
-      assert.ok(entry.parameters.length > 0, entry.label);
       for (const parameter of entry.parameters) {
         assert.ok(Object.isFrozen(parameter));
         assert.match(parameter.name, /^[a-z]+$/, `${entry.label}.${parameter.name}`);
@@ -88,6 +87,8 @@ test("catalog entries carry complete deterministic metadata", () => {
 
 test("findCallableEntry is case-insensitive and rejects unsupported names", () => {
   assert.equal(findCallableEntry("SMA").label, "sma");
+  assert.equal(findCallableEntry("VALUEWHEN").label, "valuewhen");
+  assert.equal(findCallableEntry("tr").parameters.length, 0);
   assert.equal(findCallableEntry("Input.Bool").label, "input.bool");
   for (const name of ["close", "true", "line", "ta.sma", "input.int", "plotshape", "", null, 3]) assert.equal(findCallableEntry(name), null, String(name));
 });

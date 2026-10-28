@@ -220,10 +220,10 @@ test("getCompletions offers statements only at line start", () => {
 test("getCompletions offers input forms only directly after an assignment", () => {
   const assignment = getCompletions("x = in", 6);
   assert.equal(assignment.context, "assignment");
-  assert.deepEqual(labels(assignment), ["input", "input.bool", "input.color"]);
+  assert.deepEqual(labels(assignment), ["input", "input.bool", "input.color", "barssince"]);
   assert.deepEqual(labels(getCompletions("x = input.", 10)), ["input.bool", "input.color"]);
-  assert.deepEqual(labels(getCompletions("x = 1 + in", 10)), [], "input inside an expression is unsupported");
-  assert.deepEqual(labels(getCompletions("plot(in", 7)), []);
+  assert.deepEqual(labels(getCompletions("x = 1 + in", 10)), ["barssince"], "input forms stay unavailable while ordinary expression functions may match");
+  assert.deepEqual(labels(getCompletions("plot(in", 7)), ["barssince"]);
 });
 
 test("getCompletions offers variables, series, functions and booleans in expressions", () => {
@@ -232,7 +232,7 @@ test("getCompletions offers variables, series, functions and booleans in express
   assert.equal(result.context, "expression");
   assert.deepEqual(labels(result), ["fast", "fastColor", "false"]);
   assert.deepEqual(labels(getCompletions("x = cro", 7)), ["crossover", "crossunder"]);
-  assert.deepEqual(labels(getCompletions("x = tr", 6)), ["true"]);
+  assert.deepEqual(labels(getCompletions("x = tr", 6)), ["tr", "true", "atr"]);
   assert.deepEqual(labels(getCompletions("x = sm", 6)), ["sma"]);
   assert.deepEqual(labels(getCompletions("x = h", 5)).slice(0, 3), ["hl2", "high", "highest"], "series before functions, then length");
   const current = getCompletions("total = to", 10);
@@ -262,7 +262,7 @@ test("getCompletions offers named parameters where the runtime reads them", () =
   const tooEarly = at('x = input("a", m|');
   assert.ok(!labels(getCompletions(tooEarly.source, tooEarly.caret)).includes("min"), "min= is only read from the third argument on");
   const value = at('indicator("a", overlay=tr|');
-  assert.deepEqual(labels(getCompletions(value.source, value.caret)), ["true"]);
+  assert.deepEqual(labels(getCompletions(value.source, value.caret)), ["tr", "true", "atr"]);
 });
 
 test("getCompletions returns null in strings, comments and invalid positions", () => {

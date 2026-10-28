@@ -38,7 +38,7 @@
 - MA、EMA、布林带、RSI、MACD 等指标可调周期、颜色和线宽；VWAP 使用真实成交量加权计算，可选择交易会话或全部历史累计锚定及价格源
 - 所有均线与振荡指标先使用完整历史计算，再裁切到当前视窗；平移或缩放时左侧不会重新积累周期、也不会出现逐步显现的假缺口
 - 内置本地指标脚本编辑器：支持创建、检查、保存、再次编辑与删除自定义指标，脚本会进入指标库并随图表持久化
-- Northstar Script 支持多条 `plot`、主图/副图，以及数字、布尔和颜色三类可在齿轮面板调整的 `input` 参数；表达式支持四则运算、比较、逻辑，以及 `sma`、`ema`、`rsi`、`highest`、`lowest`、`stdev`、`change`、`when`、`crossover`、`crossunder`
+- Northstar Script 支持多条 `plot`、主图/副图，以及数字、布尔和颜色三类可在齿轮面板调整的 `input` 参数；表达式支持四则运算、比较、逻辑，以及 `sma`、`ema`、`rsi`、`highest`、`lowest`、`stdev`、`sum`、`wma`、`rma`、`variance`、`mom`、`roc`、`tr`、`atr`、`barssince`、`valuewhen`、`nz`、`change`、`when`、`crossover`、`crossunder`
 - 自定义绘图支持实线、虚线、阶梯线、面积和柱状图样式；脚本可直接引用颜色参数，参数修改后即时整段重算
 - 自定义脚本可用 `signal` 在 K 线上输出买卖三角标记；信号会随历史计算、参数变化、平移缩放和分屏图同步重绘
 - 自定义脚本可用 `alertcondition` 声明条件告警；当前在本地按最新 K 线去重检测，并提供独立告警历史入口，不会上传或发送系统通知

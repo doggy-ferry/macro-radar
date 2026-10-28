@@ -43,6 +43,7 @@ function value(kind, label, doc, signature = label, insertText = label) {
 
 const SOURCE = param("source", "输入序列，如 close 或已赋值的变量");
 const LENGTH = param("length", "周期，必须为 ≥ 1 的数字");
+const CONDITION = param("condition", "布尔条件序列");
 
 export const SCRIPT_STATEMENTS = Object.freeze([
   callable("statement", "indicator", [
@@ -103,12 +104,30 @@ export const SCRIPT_FUNCTIONS = Object.freeze([
   callable("function", "highest", [SOURCE, LENGTH], "最近 length 根的最高值"),
   callable("function", "lowest", [SOURCE, LENGTH], "最近 length 根的最低值"),
   callable("function", "stdev", [SOURCE, LENGTH], "最近 length 根的总体标准差"),
+  callable("function", "sum", [SOURCE, LENGTH], "最近 length 根的滚动总和"),
+  callable("function", "wma", [SOURCE, LENGTH], "线性加权移动平均，越近的 K 线权重越高"),
+  callable("function", "rma", [SOURCE, LENGTH], "Wilder 平滑移动平均"),
+  callable("function", "variance", [SOURCE, LENGTH], "最近 length 根的总体方差"),
+  callable("function", "mom", [SOURCE, LENGTH], "与 length 根之前数值的差"),
+  callable("function", "roc", [SOURCE, LENGTH], "相对 length 根之前数值的百分比变化"),
+  callable("function", "tr", [], "真实波幅；使用当前图表的 high、low、close"),
+  callable("function", "atr", [LENGTH], "真实波幅的 Wilder 平滑平均"),
+  callable("function", "barssince", [CONDITION], "距离条件最近一次为真的 K 线数量"),
+  callable("function", "valuewhen", [
+    CONDITION,
+    SOURCE,
+    param("occurrence", "取第几次最近出现，0 表示最近一次", { optional: true }),
+  ], "返回条件为真时记录的数值，不读取未来 K 线"),
+  callable("function", "nz", [
+    SOURCE,
+    param("replacement", "序列为 na 时使用的有限数值，默认 0", { optional: true }),
+  ], "用指定数值替换 na，保留有效的 0"),
   callable("function", "change", [param("source", "输入序列；省略时为 close", { optional: true })], "与前一根的差值，首根为 na"),
   callable("function", "abs", [param("value", "数值序列")], "绝对值"),
   callable("function", "crossover", [param("a", "上穿的一方"), param("b", "被上穿的一方")], "a 本根 > b 且前一根 a ≤ b 时为真"),
   callable("function", "crossunder", [param("a", "下穿的一方"), param("b", "被下穿的一方")], "a 本根 < b 且前一根 a ≥ b 时为真"),
   callable("function", "when", [
-    param("condition", "布尔条件序列"),
+    CONDITION,
     param("then", "条件为真时取的值"),
     param("else", "条件为假时取的值；省略时为 na", { optional: true }),
   ], "按条件逐根选择两个值之一"),

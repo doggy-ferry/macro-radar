@@ -7,6 +7,11 @@ import { diffScriptSources } from "./src/scripts/diff.js";
 import { countSourceLines, locateDiagnostic } from "./src/scripts/diagnostics.js";
 import { applyCompletion, getCompletions, getSignatureHelp } from "./src/scripts/completion.js";
 import { SCRIPT_PACKAGE_LIMITS, SCRIPT_PACKAGE_MIME, createScriptPackage, parseScriptPackage, scriptPackageFilename, serializeScriptPackage } from "./src/scripts/package.js";
+import {
+  atr as scriptAtr, barsSince as scriptBarsSince, mom as scriptMom, nz as scriptNz,
+  rma as scriptRma, roc as scriptRoc, sum as scriptSum, trueRange as scriptTrueRange,
+  valueWhen as scriptValueWhen, variance as scriptVariance, wma as scriptWma,
+} from "./src/scripts/series-functions.js";
 
 const DEBUG_MODE = new URLSearchParams(window.location.search).has("debug");
 if (DEBUG_MODE) {
@@ -439,10 +444,17 @@ function resolveScriptExpression(expression, scope, length) {
   if (["crossover", "crossunder"].includes(name)) { const left = resolveScriptExpression(args[0], scope, length), right = resolveScriptExpression(args[1], scope, length); return left.map((item, index) => index > 0 && (name === "crossover" ? item > right[index] && left[index - 1] <= right[index - 1] : item < right[index] && left[index - 1] >= right[index - 1])); }
   if (name === "when") { const condition = resolveScriptExpression(args[0], scope, length), yes = resolveScriptExpression(args[1], scope, length), no = args[2] ? resolveScriptExpression(args[2], scope, length) : Array(length).fill(null); return condition.map((item, index) => item ? yes[index] : no[index]); }
   if (name === "abs") return resolveScriptExpression(args[0], scope, length).map((item) => Math.abs(Number(item)));
+  if (name === "tr") { if (args.length) throw new Error("tr 不接受参数"); return scriptTrueRange(scope.high, scope.low, scope.close); }
+  if (name === "atr") { if (args.length !== 1) throw new Error("atr 需要周期参数"); const period = scriptScalar(args[0], scope, length); return scriptAtr(scope.high, scope.low, scope.close, period); }
+  if (name === "barssince") { if (args.length !== 1) throw new Error("barssince 需要条件序列"); return scriptBarsSince(resolveScriptExpression(args[0], scope, length)); }
+  if (name === "valuewhen") { if (args.length < 2 || args.length > 3) throw new Error("valuewhen 需要条件、数值序列和可选出现次数"); const occurrence = args[2] ? scriptScalar(args[2], scope, length) : 0; return scriptValueWhen(resolveScriptExpression(args[0], scope, length), resolveScriptExpression(args[1], scope, length), occurrence); }
+  if (name === "nz") { if (args.length < 1 || args.length > 2) throw new Error("nz 需要数值序列和可选替代值"); const replacement = args[1] ? scriptScalar(args[1], scope, length) : 0; return scriptNz(resolveScriptExpression(args[0], scope, length), replacement); }
   const input = resolveScriptExpression(args[0] || "close", scope, length), period = args[1] ? scriptScalar(args[1], scope, length) : NaN;
-  if (["sma", "ema", "rsi", "highest", "lowest", "stdev"].includes(name) && (!Number.isFinite(period) || period < 1)) throw new Error(`${name} 需要有效周期`);
+  if (["sma", "ema", "rsi", "highest", "lowest", "stdev", "sum", "wma", "rma", "variance", "mom", "roc"].includes(name) && (!Number.isFinite(period) || period < 1)) throw new Error(`${name} 需要有效周期`);
   if (name === "sma") return smaValues(input, period); if (name === "ema") return emaValues(input, period); if (name === "rsi") return rsiValues(input, period);
   if (["highest", "lowest", "stdev"].includes(name)) return rollingValues(input, period, name);
+  if (name === "sum") return scriptSum(input, period); if (name === "wma") return scriptWma(input, period); if (name === "rma") return scriptRma(input, period);
+  if (name === "variance") return scriptVariance(input, period); if (name === "mom") return scriptMom(input, period); if (name === "roc") return scriptRoc(input, period);
   if (name === "change") return input.map((item, index) => index ? item - input[index - 1] : null);
   throw new Error(`暂不支持函数“${name}”`);
 }
