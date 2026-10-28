@@ -349,6 +349,30 @@ button { color: inherit; }
 .script-gutter div { height: 1.7em; padding-right: 8px; white-space: nowrap; }
 .script-gutter div.error { color: var(--red); background: rgba(239,91,114,.14); box-shadow: inset 2px 0 var(--red); font-weight: 600; }
 .script-source { display: block; width: calc(100% - var(--script-gutter-width)); height: min(390px, 48vh); min-height: 120px; margin: 0 0 0 var(--script-gutter-width); padding: 14px; resize: vertical; color: #d8e2f4; background: transparent; border: 0; outline: none; font: inherit; white-space: pre; overflow-wrap: normal; overflow: auto; tab-size: 2; }
+.script-assist { position: absolute; z-index: 3; left: calc(var(--script-gutter-width) + 8px); bottom: 18px; width: min(420px, calc(100% - var(--script-gutter-width) - 16px)); max-height: calc(100% - 26px); display: flex; flex-direction: column; gap: 4px; pointer-events: none; font-size: 11px; line-height: 1.45; }
+.script-assist.top { top: 8px; bottom: auto; }
+.script-assist[hidden], .script-completion[hidden], .script-signature[hidden] { display: none; }
+.script-completion, .script-signature { background: #0f141d; border: 1px solid #2a3344; border-radius: 6px; box-shadow: 0 8px 24px rgba(0,0,0,.45); }
+.script-completion { min-height: 0; display: flex; flex-direction: column; overflow: hidden; pointer-events: auto; }
+.script-completion-list { min-height: 0; max-height: 176px; margin: 0; padding: 3px 0; overflow-y: auto; list-style: none; }
+.script-completion-list li { height: 22px; padding: 0 8px; display: grid; grid-template-columns: 16px auto minmax(0, 1fr); align-items: center; gap: 7px; color: #c9d3e6; cursor: pointer; white-space: nowrap; }
+.script-completion-list li:hover { background: #161d29; }
+.script-completion-list li.active { color: #fff; background: color-mix(in srgb, var(--accent) 28%, #0f141d); box-shadow: inset 2px 0 var(--accent); }
+.script-completion-list mark { color: var(--accent-strong); background: none; font-weight: 600; }
+.script-completion-kind { width: 16px; height: 16px; display: grid; place-items: center; border-radius: 3px; color: var(--muted); background: #1a2130; font-size: 9px; }
+.script-completion-list li[data-kind="function"] .script-completion-kind { color: #b9a4ff; }
+.script-completion-list li[data-kind="statement"] .script-completion-kind { color: var(--accent-strong); }
+.script-completion-list li[data-kind="series"] .script-completion-kind, .script-completion-list li[data-kind="variable"] .script-completion-kind { color: var(--green); }
+.script-completion-list li[data-kind="input"] .script-completion-kind, .script-completion-list li[data-kind="parameter"] .script-completion-kind { color: var(--yellow); }
+.script-completion-detail { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--muted); text-align: right; font-size: 10px; }
+.script-completion-doc { padding: 4px 8px; overflow: hidden; color: var(--muted); border-top: 1px solid #1f2735; text-overflow: ellipsis; white-space: nowrap; font: 10px/1.5 Inter, "Segoe UI", "Microsoft YaHei", sans-serif; }
+.script-signature { padding: 4px 8px; color: #c9d3e6; }
+.script-signature code, .script-signature span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.script-signature code { font: inherit; }
+.script-signature code b { color: var(--yellow); font-weight: 600; text-decoration: underline; text-underline-offset: 2px; }
+.script-signature span { color: var(--muted); font: 10px/1.5 Inter, "Segoe UI", "Microsoft YaHei", sans-serif; }
+.script-signature span.warn { color: var(--yellow); }
+.script-assist-status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .script-toolbar-actions b { margin-left: 3px; color: var(--accent-strong); font-weight: 600; }
 #toggleScriptHistory[aria-expanded="true"] { color: var(--text); border-color: var(--accent); }
 .script-workbench { padding: 0 18px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
@@ -455,5 +479,7 @@ button { color: inherit; }
   .script-workbench.history-open { grid-template-columns: minmax(0, 1fr); }
   .script-workbench.history-open .script-history { height: 220px; }
   .script-source { padding-inline: 8px; }
+  .script-assist { left: calc(var(--script-gutter-width) + 4px); width: calc(100% - var(--script-gutter-width) - 8px); }
+  .script-completion-detail { display: none; }
   .diff-row { grid-template-columns: 26px 26px 12px minmax(0, 1fr); }
 }

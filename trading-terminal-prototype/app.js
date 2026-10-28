@@ -5,6 +5,7 @@ import { captureViewportAnchor, restoreViewportAnchor } from "./src/chart/viewpo
 import { MAX_SCRIPT_VERSIONS, clearDraft, commitScriptSave, createScriptRecord, listVersions, readDraft, shouldRestoreDraft, writeDraft } from "./src/scripts/versions.js";
 import { diffScriptSources } from "./src/scripts/diff.js";
 import { countSourceLines, locateDiagnostic } from "./src/scripts/diagnostics.js";
+import { applyCompletion, getCompletions, getSignatureHelp } from "./src/scripts/completion.js";
 
 const DEBUG_MODE = new URLSearchParams(window.location.search).has("debug");
 if (DEBUG_MODE) {
@@ -1199,7 +1200,132 @@ function renderScriptGutter() {
 /** Replaces editor content programmatically (version preview, draft restore, import, example) and drops any stale error marker. */
 function setScriptSource(source) {
   const textarea = $("#scriptSource"); textarea.value = source; textarea.scrollTop = 0; textarea.scrollLeft = 0;
-  scriptEditorSession.errorLine = null; renderScriptGutter();
+  scriptEditorSession.errorLine = null; renderScriptGutter(); resetScriptAssist();
+}
+/**
+ * Completion popup and call-parameter hint over the script textarea. The textarea stays the focused input;
+ * the popup opens only while typing an identifier, then follows caret moves until it no longer applies.
+ * Nothing here saves or runs the script: accepting a completion is reported as an ordinary input event.
+ */
+const SCRIPT_COMPLETION_KINDS = { statement: ["语", "语句"], input: ["入", "参数输入"], series: ["列", "内置序列"], function: ["ƒ", "函数"], style: ["样", "绘图样式"], boolean: ["布", "布尔值"], variable: ["变", "变量"], parameter: ["参", "命名参数"] };
+const scriptAssist = { open: false, items: [], range: null, prefix: "", source: "", activeIndex: 0, composing: false, frame: 0, allowOpen: false, suppressOpen: false, skipKeyup: false, hintKey: "", dismissedHintKey: null };
+function scheduleScriptAssist(allowOpen = false) {
+  if (allowOpen) scriptAssist.allowOpen = true;
+  if (!scriptAssist.frame) scriptAssist.frame = requestAnimationFrame(() => { scriptAssist.frame = 0; updateScriptAssist(); });
+}
+function flushScriptAssist() { if (!scriptAssist.frame) return; cancelAnimationFrame(scriptAssist.frame); scriptAssist.frame = 0; updateScriptAssist(); }
+function isNoopScriptCompletion(source, range, item) { try { return applyCompletion(source, range, item).source === source; } catch { return true; } }
+function updateScriptAssist() {
+  const assist = scriptAssist, allowOpen = assist.allowOpen; assist.allowOpen = false;
+  if (assist.composing) return;
+  const textarea = $("#scriptSource"), source = textarea.value, caret = textarea.selectionStart;
+  const active = document.activeElement === textarea && !$("#scriptEditorModal").hidden && caret === textarea.selectionEnd;
+  const completion = active && (assist.open || allowOpen) ? getCompletions(source, caret) : null, items = completion?.items || [];
+  if (items.length && !(items.length === 1 && isNoopScriptCompletion(source, completion.range, items[0]))) {
+    const previous = assist.open ? assist.items[assist.activeIndex] : null, kept = previous ? items.findIndex((item) => item.label === previous.label && item.kind === previous.kind) : -1;
+    Object.assign(assist, { open: true, items, range: completion.range, prefix: completion.prefix, source, activeIndex: Math.max(0, kept) });
+  } else Object.assign(assist, { open: false, items: [], range: null });
+  renderScriptCompletion();
+  const help = active ? getSignatureHelp(source, caret) : null;
+  assist.hintKey = help ? `${help.entry.label}:${help.argumentIndex}:${caret}:${source.length}` : "";
+  renderScriptSignature(help && assist.hintKey !== assist.dismissedHintKey ? help : null);
+  layoutScriptAssist();
+}
+function closeScriptCompletion() {
+  Object.assign(scriptAssist, { open: false, items: [], range: null });
+  renderScriptCompletion(); layoutScriptAssist();
+}
+/** Programmatic source replacement: drop popup state and any dismissed hint, then re-evaluate the hint. */
+function resetScriptAssist() { scriptAssist.dismissedHintKey = null; closeScriptCompletion(); scheduleScriptAssist(); }
+function hideScriptAssist() {
+  cancelAnimationFrame(scriptAssist.frame); scriptAssist.frame = 0; scriptAssist.allowOpen = false;
+  closeScriptCompletion(); renderScriptSignature(null); layoutScriptAssist();
+}
+function renderScriptCompletion() {
+  const assist = scriptAssist, box = $("#scriptCompletion"), list = $("#scriptCompletionList"), textarea = $("#scriptSource"), status = $("#scriptAssistStatus");
+  if (!assist.open) {
+    if (!box.hidden) { box.hidden = true; list.innerHTML = ""; }
+    textarea.removeAttribute("aria-activedescendant"); if (status.textContent) status.textContent = ""; return;
+  }
+  const needle = assist.prefix.toLowerCase();
+  list.innerHTML = assist.items.map((item, index) => {
+    const [tag, kindName] = SCRIPT_COMPLETION_KINDS[item.kind] || ["·", item.kind], at = item.label.toLowerCase().indexOf(needle);
+    const label = at < 0 || !needle ? escapeHtml(item.label) : `${escapeHtml(item.label.slice(0, at))}<mark>${escapeHtml(item.label.slice(at, at + needle.length))}</mark>${escapeHtml(item.label.slice(at + needle.length))}`;
+    return `<li role="option" id="scriptCompletionOption${index}" data-completion-index="${index}" data-kind="${escapeHtml(item.kind)}" aria-selected="false" aria-label="${escapeHtml(`${item.label}，${kindName}：${item.doc}`)}"><span class="script-completion-kind" aria-hidden="true">${tag}</span><span class="script-completion-label">${label}</span><span class="script-completion-detail">${escapeHtml(item.signature !== item.label ? item.signature : kindName)}</span></li>`;
+  }).join("");
+  box.hidden = false;
+  const message = `${assist.items.length} 个补全建议，上下键选择，Enter 或 Tab 接受，Esc 关闭`;
+  if (status.textContent !== message) status.textContent = message;
+  renderScriptCompletionActive();
+}
+function renderScriptCompletionActive() {
+  const assist = scriptAssist, list = $("#scriptCompletionList"), item = assist.items[assist.activeIndex];
+  list.querySelectorAll("[role=option]").forEach((option, index) => { const selected = index === assist.activeIndex; option.classList.toggle("active", selected); option.setAttribute("aria-selected", String(selected)); });
+  const option = $(`#scriptCompletionOption${assist.activeIndex}`);
+  if (option) {
+    $("#scriptSource").setAttribute("aria-activedescendant", option.id);
+    // Scroll only the list; scrollIntoView could also move the modal or the page.
+    if (option.offsetTop < list.scrollTop) list.scrollTop = option.offsetTop;
+    else if (option.offsetTop + option.offsetHeight > list.scrollTop + list.clientHeight) list.scrollTop = option.offsetTop + option.offsetHeight - list.clientHeight;
+  }
+  const [, kindName] = SCRIPT_COMPLETION_KINDS[item?.kind] || ["", ""];
+  $("#scriptCompletionDoc").textContent = item ? `${kindName} · ${item.doc}` : "";
+}
+function renderScriptSignature(help) {
+  const node = $("#scriptSignatureHint");
+  if (!help) { if (!node.hidden) { node.hidden = true; node.innerHTML = ""; } return; }
+  const { entry, activeParameter } = help, current = entry.parameters[activeParameter];
+  const parameters = entry.parameters.map((item, index) => { const text = escapeHtml(item.optional && !item.named ? `${item.display}?` : item.display); return index === activeParameter ? `<b>${text}</b>` : text; }).join(", ");
+  const detail = current ? `当前参数 ${current.name}：${current.doc}` : help.note;
+  node.innerHTML = `<code>${escapeHtml(entry.label)}(${parameters}) — ${escapeHtml(entry.doc)}</code><span class="${current ? "" : "warn"}">${escapeHtml(detail)}</span>`;
+  node.hidden = false;
+}
+/** Keeps the overlay at the editor's lower left, moving it to the top when it would cover the caret line. */
+function layoutScriptAssist() {
+  const box = $("#scriptAssist"), visible = !$("#scriptCompletion").hidden || !$("#scriptSignatureHint").hidden;
+  box.hidden = !visible; if (!visible) return;
+  const textarea = $("#scriptSource"), source = textarea.value, caret = textarea.selectionStart, style = getComputedStyle(textarea);
+  const lineHeight = parseFloat(style.lineHeight) || 20, paddingTop = parseFloat(style.paddingTop) || 0;
+  let line = 0; for (let index = source.indexOf("\n"); index !== -1 && index < caret; index = source.indexOf("\n", index + 1)) line++;
+  const caretTop = paddingTop + line * lineHeight - textarea.scrollTop, boxHeight = box.offsetHeight;
+  box.classList.toggle("top", caretTop + lineHeight > textarea.clientHeight - boxHeight - 22 && caretTop > boxHeight + 12);
+}
+function acceptScriptCompletion(index = scriptAssist.activeIndex) {
+  const assist = scriptAssist, item = assist.items[index], textarea = $("#scriptSource");
+  if (!assist.open || !item || !assist.range || textarea.value !== assist.source) { closeScriptCompletion(); return false; }
+  let next;
+  try { next = applyCompletion(textarea.value, assist.range, item); } catch (error) { console.warn("Northstar script completion failed:", error); closeScriptCompletion(); return false; }
+  const { start, end, text } = next.replacement;
+  textarea.setRangeText(text, start, end, "end");
+  if (textarea.value !== next.source) textarea.value = next.source;
+  textarea.setSelectionRange(next.selectionStart, next.selectionEnd);
+  closeScriptCompletion();
+  // Reuse the editor's input path (draft autosave, gutter, error-marker clearing) without reopening the popup.
+  assist.suppressOpen = true;
+  try { textarea.dispatchEvent(new Event("input", { bubbles: true })); } finally { assist.suppressOpen = false; }
+  return true;
+}
+function handleScriptAssistKeydown(event) {
+  const assist = scriptAssist;
+  if (event.isComposing || event.keyCode === 229 || assist.composing) return;
+  const plain = !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey;
+  if (assist.open) flushScriptAssist();
+  if (assist.open) {
+    if ((event.key === "ArrowDown" || event.key === "ArrowUp") && plain) {
+      event.preventDefault(); const count = assist.items.length;
+      assist.activeIndex = (assist.activeIndex + (event.key === "ArrowDown" ? 1 : count - 1)) % count; renderScriptCompletionActive(); assist.skipKeyup = true; return;
+    }
+    if ((event.key === "Enter" || event.key === "Tab") && plain) {
+      // An exact match that would not change the text lets Enter/Tab keep their normal meaning.
+      if (isNoopScriptCompletion($("#scriptSource").value, assist.range, assist.items[assist.activeIndex])) { closeScriptCompletion(); return; }
+      event.preventDefault(); acceptScriptCompletion(); assist.skipKeyup = true; return;
+    }
+    if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); closeScriptCompletion(); assist.skipKeyup = true; }
+    return;
+  }
+  if (event.key === "Escape" && !$("#scriptSignatureHint").hidden) {
+    event.preventDefault(); event.stopPropagation(); assist.dismissedHintKey = assist.hintKey; renderScriptSignature(null); layoutScriptAssist(); assist.skipKeyup = true;
+  }
 }
 function clearScriptErrorLine() { if (scriptEditorSession.errorLine === null) return; scriptEditorSession.errorLine = null; renderScriptGutter(); }
 /** Marks, scrolls to and selects the line named by a compiler message; messages without a valid line only clear the old marker. */
@@ -1648,6 +1774,20 @@ $("#openScriptEditor").addEventListener("click", () => openScriptEditor());
 $("#loadScriptExample").addEventListener("click", () => { flushScriptDraft(); setScriptSource(DEFAULT_CUSTOM_SCRIPT); scriptEditorSession.previewVersionId = null; scheduleScriptDraft(); renderScriptHistory(); showScriptDiagnostic("已载入彩色均线告警示例，点击“检查脚本”可先验证。"); });
 $("#scriptSource").addEventListener("input", () => { scheduleScriptDraft(); if (scriptEditorSession.errorLine === null) renderScriptGutter(); else clearScriptErrorLine(); });
 $("#scriptSource").addEventListener("scroll", () => { $("#scriptGutter").scrollTop = $("#scriptSource").scrollTop; }, { passive: true });
+$("#scriptSource").addEventListener("input", (event) => { if (!scriptAssist.composing && !event.isComposing) scheduleScriptAssist(!scriptAssist.suppressOpen && event.inputType === "insertText"); });
+$("#scriptSource").addEventListener("keydown", handleScriptAssistKeydown);
+$("#scriptSource").addEventListener("keyup", () => { if (scriptAssist.skipKeyup) { scriptAssist.skipKeyup = false; return; } scheduleScriptAssist(); });
+["click", "focus", "select", "selectionchange"].forEach((type) => $("#scriptSource").addEventListener(type, () => scheduleScriptAssist()));
+$("#scriptSource").addEventListener("blur", hideScriptAssist);
+$("#scriptSource").addEventListener("scroll", () => { if (!$("#scriptAssist").hidden) layoutScriptAssist(); }, { passive: true });
+$("#scriptSource").addEventListener("compositionstart", () => { scriptAssist.composing = true; });
+$("#scriptSource").addEventListener("compositionend", () => { scriptAssist.composing = false; scheduleScriptAssist(true); });
+// mousedown must not move focus out of the textarea; the click then accepts the option.
+$("#scriptAssist").addEventListener("mousedown", (event) => event.preventDefault());
+$("#scriptCompletionList").addEventListener("click", (event) => {
+  const option = event.target.closest("[data-completion-index]"); if (!option) return;
+  flushScriptAssist(); acceptScriptCompletion(Number(option.dataset.completionIndex)); $("#scriptSource").focus({ preventScroll: true });
+});
 $("#toggleScriptHistory").addEventListener("click", () => setScriptHistoryOpen($("#scriptHistoryPanel").hidden));
 $("#scriptHistoryList").addEventListener("click", (event) => {
   const diffButton = event.target.closest("[data-diff-script-version]"); if (diffButton) { selectScriptDiff(diffButton.dataset.diffScriptVersion); return; }

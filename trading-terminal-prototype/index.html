@@ -231,7 +231,15 @@
       <div class="script-workbench" id="scriptWorkbench">
         <div class="script-editor" id="scriptEditor">
           <div class="script-gutter" id="scriptGutter" aria-hidden="true"></div>
-          <textarea id="scriptSource" class="script-source" spellcheck="false" wrap="off" aria-label="指标脚本源代码" aria-describedby="scriptDiagnostics"></textarea>
+          <textarea id="scriptSource" class="script-source" spellcheck="false" wrap="off" autocomplete="off" aria-label="指标脚本源代码" aria-autocomplete="list" aria-controls="scriptCompletionList" aria-describedby="scriptDiagnostics scriptSignatureHint"></textarea>
+          <div class="script-assist" id="scriptAssist" hidden>
+            <div class="script-completion" id="scriptCompletion" hidden>
+              <ul class="script-completion-list" id="scriptCompletionList" role="listbox" aria-label="脚本补全建议"></ul>
+              <div class="script-completion-doc" id="scriptCompletionDoc"></div>
+            </div>
+            <div class="script-signature" id="scriptSignatureHint" hidden></div>
+          </div>
+          <span class="script-assist-status" id="scriptAssistStatus" role="status" aria-live="polite"></span>
         </div>
         <aside class="script-history" id="scriptHistoryPanel" hidden aria-label="脚本版本历史">
           <div class="script-history-head"><strong>版本历史</strong><small>最多保留 30 个</small></div>
