@@ -41,7 +41,7 @@
 - Northstar Script 支持多条 `plot`、主图/副图，以及数字、布尔和颜色三类可在齿轮面板调整的 `input` 参数；表达式支持四则运算、比较、逻辑，以及 `sma`、`ema`、`rsi`、`highest`、`lowest`、`stdev`、`sum`、`wma`、`rma`、`variance`、`mom`、`roc`、`tr`、`atr`、`barssince`、`valuewhen`、`nz`、`change`、`when`、`crossover`、`crossunder`
 - 自定义绘图支持实线、虚线、阶梯线、面积和柱状图样式；脚本可直接引用颜色参数，参数修改后即时整段重算
 - 自定义脚本可用 `signal` 在 K 线上输出买卖三角标记；信号会随历史计算、参数变化、平移缩放和分屏图同步重绘
-- 自定义脚本可用 `alertcondition` 声明条件告警；当前在本地按最新 K 线去重检测，并提供独立告警历史入口，不会上传或发送系统通知
+- 自定义脚本可用 `alertcondition(condition, title, message, frequency, confirmation)` 声明本地条件告警；支持 `once`、`every_trigger`、`once_per_bar` 三种频率，以及 `immediate`、`bar_close` 两种确认方式。边沿状态会在本机持久化，刷新不会重复报告同一根已确认 K 线，也不会上传或发送系统通知
 - 脚本编辑器导出 `.nss.json` 脚本包（`northstar.script-package`，schemaVersion 1：源码 + 标题、主图/副图、参数默认值和绘图默认样式），导入时兼容旧版 `.nss`/文本源码；导入只载入源码为未保存草稿，不会保存、执行或添加到图表。以 `{`/`[` 开头但不是有效脚本包的 JSON 会被明确拒绝，不会当作源码载入
 - 任一指标可在主图与副图之间移动；多个副图指标可同时显示，窗格归属会保存到本机
 - 副图指标拥有正式窗格模型：移入副图会新增独立窗格，可关闭、重新显示、与上方合并或从组合窗格拆分

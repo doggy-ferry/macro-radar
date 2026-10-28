@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import {
   COMPLETION_KINDS, SCRIPT_BOOLEANS, SCRIPT_COMPLETION_CATALOG, SCRIPT_FUNCTIONS, SCRIPT_INPUTS, SCRIPT_PLOT_STYLES, SCRIPT_SERIES, SCRIPT_STATEMENTS, findCallableEntry,
 } from "../../src/scripts/catalog.js";
+import { ALERT_CONFIRMATIONS, ALERT_FREQUENCIES } from "../../src/scripts/alert-policy.js";
 
 // The runtime lives in app.js, which needs a DOM; read its source text instead
 // so the catalog cannot silently drift from what the interpreter accepts.
@@ -57,6 +58,16 @@ test("catalog plot styles and booleans match the runtime", () => {
   assert.ok(functionBody("resolveScriptExpression").includes("/^(true|false)$/i"));
   assert.deepEqual([...labelsOf(SCRIPT_BOOLEANS)].sort(), ["false", "true"]);
   assert.ok(functionBody("compileCustomScript").includes("overlay\\s*=\\s*(true|false)"), "indicator overlay named argument");
+});
+
+test("alertcondition catalog exposes every runtime policy argument", () => {
+  const entry = findCallableEntry("alertcondition");
+  assert.deepEqual(entry.parameters.map((item) => item.name), ["condition", "title", "message", "frequency", "confirmation"]);
+  for (const value of ALERT_FREQUENCIES) assert.ok(entry.parameters[3].doc.includes(`"${value}"`), value);
+  for (const value of ALERT_CONFIRMATIONS) assert.ok(entry.parameters[4].doc.includes(`"${value}"`), value);
+  const body = functionBody("compileCustomScript");
+  assert.ok(body.includes("ALERT_FREQUENCIES.includes(frequency)"));
+  assert.ok(body.includes("ALERT_CONFIRMATIONS.includes(confirmation)"));
 });
 
 test("catalog entries carry complete deterministic metadata", () => {

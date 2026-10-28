@@ -12,6 +12,38 @@ import {
   rma as scriptRma, roc as scriptRoc, sum as scriptSum, trueRange as scriptTrueRange,
   valueWhen as scriptValueWhen, variance as scriptVariance, wma as scriptWma,
 } from "./src/scripts/series-functions.js";
+import { ALERT_CONFIRMATIONS, ALERT_FREQUENCIES, evaluateAlert, normalizeAlertState } from "./src/scripts/alert-policy.js";
+
+const SCRIPT_ALERT_RUNTIME_KEY = "northstar.scriptAlertRuntime.v1";
+const SCRIPT_ALERT_RUNTIME_LIMIT = 1000;
+
+function loadScriptAlertRuntime(storage) {
+  const runtime = new Map();
+  try {
+    const raw = storage.getItem(SCRIPT_ALERT_RUNTIME_KEY);
+    if (!raw) return runtime;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("告警状态必须是对象");
+    for (const [key, value] of Object.entries(parsed).slice(0, SCRIPT_ALERT_RUNTIME_LIMIT)) {
+      if (!key || key.length > 160) continue;
+      try { runtime.set(key, normalizeAlertState(value)); } catch {}
+    }
+  } catch (error) { console.warn("Northstar script alert state recovery:", error); }
+  return runtime;
+}
+
+function sameScriptAlertState(left, right) {
+  return Boolean(left && right) && left.version === right.version && left.previousCondition === right.previousCondition
+    && left.lastEvaluatedBarTime === right.lastEvaluatedBarTime && left.lastTriggeredBarTime === right.lastTriggeredBarTime
+    && left.triggeredOnce === right.triggeredOnce && left.sequence === right.sequence;
+}
+
+function persistScriptAlertRuntime(storage, runtime) {
+  try {
+    const entries = [...runtime.entries()].slice(-SCRIPT_ALERT_RUNTIME_LIMIT);
+    storage.setItem(SCRIPT_ALERT_RUNTIME_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch (error) { console.warn("Northstar script alert state persist:", error); }
+}
 
 const DEBUG_MODE = new URLSearchParams(window.location.search).has("debug");
 if (DEBUG_MODE) {
@@ -144,6 +176,7 @@ const state = {
   scriptTargetId: null,
   scriptAlertLog: initialWorkspace.scriptAlertLog,
   scriptAlertSeen: new Set(),
+  scriptAlertRuntime: loadScriptAlertRuntime(localStorage),
   theme: initialWorkspace.preferences.theme,
   chartType: initialCharts[0].chartType,
   secondaryChartTypes: initialCharts.slice(1).map((chartState) => chartState.chartType),
@@ -492,7 +525,15 @@ function compileCustomScript(source, data, inputValues = {}) {
       const signal = line.match(/^signal\s*\((.*)\)\s*$/i);
       if (signal) { const args = splitScriptArgs(signal[1]), values = resolveScriptExpression(args[0], scope, data.length), label = scriptString(args[1], "信号").slice(0, 12), direction = scriptString(args[2], "up").toLowerCase() === "down" ? "down" : "up", color = scriptTextValue(args[3], scope, direction === "up" ? "#2dd4bf" : "#fb7185"); signals.push({ label, direction, color: /^#[0-9a-f]{6}$/i.test(color) ? color : (direction === "up" ? "#2dd4bf" : "#fb7185"), values }); return; }
       const alert = line.match(/^alertcondition\s*\((.*)\)\s*$/i);
-      if (alert) { const args = splitScriptArgs(alert[1]), values = resolveScriptExpression(args[0], scope, data.length), title = scriptString(args[1], "脚本告警").slice(0, 40), message = scriptString(args[2], title).slice(0, 120); alerts.push({ title, message, values }); return; }
+      if (alert) {
+        const args = splitScriptArgs(alert[1]);
+        if (!args[0] || args.length > 5) throw new Error("alertcondition 需要条件，及最多四个可选参数");
+        const values = resolveScriptExpression(args[0], scope, data.length), title = scriptString(args[1], "脚本告警").slice(0, 40), message = scriptString(args[2], title).slice(0, 120);
+        const frequency = scriptString(args[3], "once_per_bar").toLowerCase(), confirmation = scriptString(args[4], "immediate").toLowerCase();
+        if (!ALERT_FREQUENCIES.includes(frequency)) throw new Error(`告警频率必须是 ${ALERT_FREQUENCIES.join(" / ")}`);
+        if (!ALERT_CONFIRMATIONS.includes(confirmation)) throw new Error(`告警确认方式必须是 ${ALERT_CONFIRMATIONS.join(" / ")}`);
+        alerts.push({ title, message, frequency, confirmation, values }); return;
+      }
       throw new Error("仅支持 indicator、变量赋值、plot、signal 和 alertcondition 语句");
     } catch (error) { throw new Error(`第 ${index + 1} 行：${error.message}`); }
   });
@@ -1495,19 +1536,39 @@ function importScriptFile(event) {
 function renderScriptAlertCenter() {
   const count = state.scriptAlertLog.length, button = $("#scriptAlertButton"), history = $("#scriptAlertHistory");
   $("#scriptAlertCount").textContent = String(count); button.classList.toggle("has-alerts", count > 0);
-  history.innerHTML = count ? state.scriptAlertLog.map((item) => `<article class="alert-row"><i></i><div><strong>${escapeHtml(item.title)}</strong><small>${escapeHtml(item.indicator)} · ${escapeHtml(item.symbol)} · ${escapeHtml(item.timeframe)} · ${escapeHtml(item.message)}</small></div><time>${new Date(item.triggeredAt).toLocaleString("zh-CN", { hour12: false })}</time></article>`).join("") : `<div class="alert-empty">暂无触发记录。最新一根 K 线满足脚本条件时，每根 K 线最多记录一次。</div>`;
+  history.innerHTML = count ? state.scriptAlertLog.map((item) => `<article class="alert-row"><i></i><div><strong>${escapeHtml(item.title)}</strong><small>${escapeHtml(item.indicator)} · ${escapeHtml(item.symbol)} · ${escapeHtml(item.timeframe)} · ${escapeHtml(item.message)}</small></div><time>${new Date(item.triggeredAt).toLocaleString("zh-CN", { hour12: false })}</time></article>`).join("") : `<div class="alert-empty">暂无触发记录。脚本可选择单次、每次触发或每根 K 线一次，并可等待收盘确认。</div>`;
 }
 function evaluateCustomAlerts() {
   if (!state.data.length || state.dataSource === "正在载入行情") { renderScriptAlertCenter(); return; }
-  const last = state.data.at(-1), store = indicatorStateForSlot(0); let changed = false;
+  const store = indicatorStateForSlot(0), evaluatedAt = Date.now(); let logChanged = false, runtimeChanged = false;
   store.active.filter((id) => indicatorVisible(id, 0)).forEach((id) => {
     const definition = indicators.find((item) => item.id === id && item.custom); if (!definition) return;
     try {
       const compiled = cachedCompileCustomScript(definition.source, state.data, store.settings[id]);
-      compiled.alerts.forEach((alert) => { if (!alert.values.at(-1)) return; const key = `${id}:${alert.title}:${last.time.getTime()}`; if (state.scriptAlertSeen.has(key)) return; state.scriptAlertSeen.add(key); state.scriptAlertLog.unshift({ key, indicator: definition.name, title: alert.title, message: alert.message, symbol: state.symbol, timeframe: state.timeframe, barTime: last.time.getTime(), triggeredAt: Date.now() }); state.scriptAlertLog = state.scriptAlertLog.slice(0, 50); changed = true; toast(`告警 · ${alert.title}：${alert.message}`); });
+      compiled.alerts.forEach((alert, alertIndex) => {
+        const barIndex = alert.confirmation === "bar_close" ? state.data.length - 2 : state.data.length - 1;
+        if (barIndex < 0) return;
+        const bar = state.data[barIndex], barTime = bar?.time instanceof Date ? bar.time.getTime() : Number(bar?.time);
+        if (!Number.isSafeInteger(barTime) || barTime < 0) return;
+        const alertId = `${id}|${state.symbol}|${state.timeframe}|${alertIndex}`;
+        const previous = state.scriptAlertRuntime.get(alertId);
+        const conditionValue = alert.values[barIndex];
+        const outcome = evaluateAlert(
+          { id: alertId, frequency: alert.frequency, confirmation: alert.confirmation },
+          { condition: conditionValue == null ? null : conditionValue === true, barTime, evaluatedAt, barClosed: alert.confirmation === "bar_close" },
+          previous,
+        );
+        if (!sameScriptAlertState(previous, outcome.state)) { state.scriptAlertRuntime.set(alertId, outcome.state); runtimeChanged = true; }
+        if (!outcome.event || state.scriptAlertSeen.has(outcome.event.key)) return;
+        state.scriptAlertSeen.add(outcome.event.key);
+        state.scriptAlertLog.unshift({ key: outcome.event.key, indicator: definition.name, title: alert.title, message: alert.message, frequency: alert.frequency, confirmation: alert.confirmation, symbol: state.symbol, timeframe: state.timeframe, barTime, triggeredAt: outcome.event.triggeredAt });
+        state.scriptAlertLog = state.scriptAlertLog.slice(0, 50); logChanged = true; toast(`告警 · ${alert.title}：${alert.message}`);
+      });
     } catch {}
   });
-  if (changed) localStorage.setItem("northstar.scriptAlertLog", JSON.stringify(state.scriptAlertLog)); renderScriptAlertCenter();
+  if (runtimeChanged) persistScriptAlertRuntime(localStorage, state.scriptAlertRuntime);
+  if (logChanged) localStorage.setItem("northstar.scriptAlertLog", JSON.stringify(state.scriptAlertLog));
+  renderScriptAlertCenter();
 }
 
 let alertEvaluationPending = false;

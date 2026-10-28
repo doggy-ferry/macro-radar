@@ -66,7 +66,9 @@ export const SCRIPT_STATEMENTS = Object.freeze([
     param("condition", "布尔条件序列，为真时触发本地告警"),
     param("title", "告警标题，最长 40 字符", { optional: true }),
     param("message", "告警内容，最长 120 字符；默认同标题", { optional: true }),
-  ], "定义本地告警条件（仅页面运行期间检测）"),
+    param("frequency", '"once" | "every_trigger" | "once_per_bar"；默认每根 K 线一次', { optional: true }),
+    param("confirmation", '"immediate" | "bar_close"；默认立即判断', { optional: true }),
+  ], "定义带持久化去重状态的本地告警条件"),
 ]);
 
 export const SCRIPT_INPUTS = Object.freeze([
