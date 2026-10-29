@@ -392,6 +392,10 @@ function startLiveRefresh() {
     maxIntervalMs: LIVE_REFRESH_MAX_MS,
     isPaused: () => document.hidden,
     onState: (snapshot) => { liveRefreshState = snapshot; updateFeedStatus(); },
+    // Keep browser timers bound even if an older cached scheduler module is
+    // still present during local development.
+    setTimer: (callback, delayMs) => window.setTimeout(callback, delayMs),
+    clearTimer: (timer) => window.clearTimeout(timer),
   });
   liveRefreshScheduler.start();
 }

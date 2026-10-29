@@ -14,8 +14,11 @@ export class RefreshScheduler {
     backoffFactor = 2,
     isPaused = () => false,
     onState = () => {},
-    setTimer = setTimeout,
-    clearTimer = clearTimeout,
+    // Wrap browser timer globals instead of storing their unbound methods.
+    // Chromium's Window timers can throw "Illegal invocation" when called
+    // later as `this.setTimer(...)` with the scheduler as their receiver.
+    setTimer = (callback, delayMs) => setTimeout(callback, delayMs),
+    clearTimer = (timer) => clearTimeout(timer),
     now = Date.now,
   } = {}) {
     if (typeof task !== "function") throw new TypeError("RefreshScheduler task must be a function");
