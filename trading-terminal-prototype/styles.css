@@ -299,6 +299,24 @@ button { color: inherit; }
 .watchlist-row strong { display: block; font: 650 11px ui-monospace, monospace; }
 .watchlist-row small { color: var(--muted); font-size: 9px; }
 .watchlist-row > span { font: 10px ui-monospace, monospace; }
+.watchlist-head-actions { margin-left: auto; display: flex; gap: 6px; }
+.watchlist-head .watchlist-head-actions button { margin-left: 0; }
+.watchlist-head .watchlist-edit-toggle { width: auto; padding: 0 8px; font-size: 10px; }
+.watchlist-head .watchlist-edit-toggle[aria-pressed="true"] { color: var(--accent-strong); border-color: color-mix(in srgb, var(--accent) 70%, var(--line)); background: color-mix(in srgb, var(--accent) 12%, var(--panel-2)); }
+.watchlist-head button:focus-visible, .watchlist-edit-actions button:focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
+.watchlist-columns .edit-column { display: none; }
+.watchlist-columns.editing, .watchlist-row.editing { grid-template-columns: 1fr auto; }
+.watchlist-columns.editing .quote-column { display: none; }
+.watchlist-columns.editing .edit-column { display: block; }
+.watchlist-row.editing { cursor: default; }
+.watchlist-row.editing:hover { background: transparent; }
+.watchlist-edit-actions { display: flex; gap: 4px; }
+.watchlist-edit-actions button { width: 24px; height: 24px; border-radius: 5px; border: 1px solid var(--line); background: var(--panel-2); color: var(--muted); cursor: pointer; font-size: 12px; }
+.watchlist-edit-actions button:hover:not(:disabled) { color: var(--text); border-color: var(--muted-2); }
+.watchlist-edit-actions button[data-watchlist-action="remove"]:hover { color: var(--red); }
+.watchlist-edit-actions button:disabled { opacity: .28; cursor: default; }
+.watchlist-empty { padding: 18px 12px; }
+.symbol-result.in-watchlist { opacity: .55; cursor: default; }
 .market-summary { margin-top: auto; border-top: 1px solid var(--line); padding: 12px; }
 .summary-title { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
 .summary-title strong { font-size: 11px; }

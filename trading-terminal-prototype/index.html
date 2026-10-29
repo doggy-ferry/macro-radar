@@ -187,9 +187,12 @@
         <div class="panel-view active" data-panel-view="watchlist">
           <div class="watchlist-head">
             <div><strong>我的观察列表</strong><small id="watchlistCount">10 个品种</small><small id="watchlistStatus">正在刷新报价…</small></div>
-            <button id="addSymbol" title="添加品种">＋</button>
+            <span class="watchlist-head-actions">
+              <button type="button" id="editWatchlist" class="watchlist-edit-toggle" aria-pressed="false" aria-controls="watchlist" title="编辑自选列表：排序与移除">编辑</button>
+              <button type="button" id="addSymbol" title="添加品种到自选列表" aria-label="添加品种到自选列表">＋</button>
+            </span>
           </div>
-          <div class="watchlist-columns"><span>代码</span><span>最新价</span><span>涨跌幅</span></div>
+          <div class="watchlist-columns"><span>代码</span><span class="quote-column">最新价</span><span class="quote-column">涨跌幅</span><span class="edit-column">排序 / 移除</span></div>
           <div class="watchlist" id="watchlist"></div>
           <div class="market-summary">
             <div class="summary-title"><strong>市场概览</strong><span>行情可能延迟</span></div>
@@ -278,7 +281,7 @@
 
   <div class="modal-backdrop" id="symbolModal" hidden>
     <section class="modal symbol-modal" role="dialog" aria-modal="true" aria-labelledby="symbolModalTitle">
-      <header><div><small>品种搜索</small><h2 id="symbolModalTitle">切换图表</h2></div><button class="close-button" data-close-modal>×</button></header>
+      <header><div><small id="symbolModalKicker">品种搜索</small><h2 id="symbolModalTitle">切换图表</h2></div><button class="close-button" data-close-modal>×</button></header>
       <input class="modal-search" id="symbolInput" placeholder="输入代码或名称…" />
       <div class="symbol-results" id="symbolResults"></div>
     </section>

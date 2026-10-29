@@ -25,6 +25,9 @@ import {
   canonicalPriceTarget, editPriceAlertRule, listPriceAlertLines, parsePriceTargetInput, priceAlertRuleStatus, priceAlertRuleView,
   roundPriceTarget, selectEvaluablePriceAlerts,
 } from "./src/scripts/price-alerts.js";
+import { addWatchlistEntry, moveWatchlistEntry, removeWatchlistEntry } from "./src/watchlist/watchlist.js";
+import { loadWatchlist, saveWatchlist } from "./src/watchlist/watchlist-storage.js";
+import { escapeWatchlistHtml, selectWatchlistQuotes, watchlistEntryFromSymbol, watchlistQuoteRequest, watchlistRowHtml } from "./src/watchlist/watchlist-view.js";
 
 function sameScriptAlertState(left, right) {
   return Boolean(left && right) && left.version === right.version && left.previousCondition === right.previousCondition
@@ -58,7 +61,6 @@ const symbols = [
   { code: "ZC=F", name: "Corn Futures", exchange: "CBOT", price: 470, change: 0, type: "商品期货", aliases: "玉米 Corn" },
   { code: "ZW=F", name: "Wheat Futures", exchange: "CBOT", price: 560, change: 0, type: "商品期货", aliases: "小麦 Wheat" },
 ];
-const WATCHLIST_CODES = ["NVDA", "QQQ", "SPY", "TSLA", "AAPL", "CL=F", "BZ=F", "GC=F", "SI=F", "NG=F"];
 const REALTIME_MARGIN_BARS = 8;
 const MAX_FUTURE_BARS = 200;
 const LIVE_REFRESH_MS = 12000;
@@ -133,6 +135,8 @@ const initialWorkspace = initialWorkspaceResult.workspace;
 const initialCharts = initialWorkspace.charts;
 const initialScriptAlertRuntime = loadAlertRuntime(localStorage);
 const initialAlertRegistry = loadAlertRegistry(localStorage);
+const initialWatchlist = loadWatchlist(localStorage);
+if (initialWatchlist.warnings.length) console.warn("Northstar watchlist recovery:", initialWatchlist.warnings);
 if (initialWorkspaceResult.warnings.length) console.warn("Northstar workspace recovery:", initialWorkspaceResult.warnings);
 if (initialScriptAlertRuntime.warnings.length) console.warn("Northstar script alert state recovery:", initialScriptAlertRuntime.warnings);
 if (initialAlertRegistry.warnings.length) console.warn("Northstar alert registry recovery:", initialAlertRegistry.warnings);
@@ -202,6 +206,12 @@ const state = {
   corporateEvents: initialWorkspace.preferences.corporateEvents,
   activeRange: initialWorkspace.preferences.activeRange,
   lastMarketUpdate: 0,
+  // Ordered, persisted watchlist membership (src/watchlist); replaced only after a successful save.
+  watchlist: initialWatchlist.watchlist,
+  watchlistEditing: false,
+  watchlistSaveError: null,
+  // "switch" changes the active chart; "watchlist-add" only adds to the watchlist.
+  symbolModalMode: "switch",
   watchlistUpdatedAt: 0,
   watchlistError: null,
   hoverIndex: null,
@@ -244,14 +254,17 @@ let liveRefreshScheduler;
 let liveRefreshState = { failures: 0, nextDelayMs: LIVE_REFRESH_MS, lastError: null };
 let watchlistRefreshTimer;
 let watchlistRefreshInFlight = false;
+let watchlistRefreshQueued = false;
 let symbolSearchSequence = 0;
+let lastSymbolResultItems = { items: [], loading: false };
 const marketSeriesRegistry = new MarketSeriesRegistry();
 const marketDataViewCache = new Map();
 const marketDataRequests = new Map();
 const marketSeriesStatus = new Map();
 const watchlistFlashes = new Map();
+state.watchlist.entries.forEach(registerWatchlistSymbol);
 
-function symbolDefinition(code) { return symbols.find((item) => item.code === code) || { code, name: code, exchange: "US", price: 100, change: 0, type: "股票" }; }
+function symbolDefinition(code) { return symbols.find((item) => item.code === code) || { code, name: code, exchange: "US", price: 100, change: 0, type: "股票", quotePlaceholder: true }; }
 function providerSymbol(code) { const item = symbolDefinition(code); return item.providerCode || item.code; }
 function sessionForTimeframe(timeframe) { return ["1m", "5m", "15m", "1h"].includes(timeframe) ? state.sessionMode : "regular"; }
 function marketCacheKey(code, timeframe) {
@@ -270,12 +283,17 @@ function dataForSymbol(code, timeframe) {
 }
 function upsertSymbol(definition) {
   const existing = symbols.find((item) => item.code === definition.code); if (existing) { Object.assign(existing, definition); return existing; }
-  const item = { price: 100, change: 0, type: "股票", ...definition }; symbols.push(item); return item;
+  // quotePlaceholder marks the numeric fallback price so the watchlist shows "—" until a real quote arrives.
+  const item = { price: 100, change: 0, type: "股票", ...definition, quotePlaceholder: definition.quotePlaceholder ?? !Number.isFinite(definition.price) }; symbols.push(item); return item;
+}
+// Persisted watchlist metadata seeds the catalog after reload; built-in catalog entries stay authoritative.
+function registerWatchlistSymbol(entry) {
+  if (!symbols.some((item) => item.code === entry.code)) upsertSymbol({ ...entry });
 }
 function updateSymbolQuote(code, meta, data) {
   const item = upsertSymbol({ code, name: symbolDefinition(code).name || code, exchange: meta.exchange || symbolDefinition(code).exchange }); const last = data.at(-1)?.close, previous = meta.regularMarketPreviousClose || item.previousClose;
   if (Number.isFinite(meta.regularMarketPreviousClose)) item.previousClose = meta.regularMarketPreviousClose;
-  if (Number.isFinite(last)) item.price = last; if (Number.isFinite(last) && Number.isFinite(previous) && previous !== 0) item.change = (last - previous) / previous * 100;
+  if (Number.isFinite(last)) { item.price = last; item.quotePlaceholder = false; } if (Number.isFinite(last) && Number.isFinite(previous) && previous !== 0) item.change = (last - previous) / previous * 100;
 }
 async function fetchMarketData(code, timeframe, options = {}) {
   const key = marketCacheKey(code, timeframe), mode = options.prepend ? "prepend" : options.refresh ? "refresh" : "history", requestKey = `${key}|${mode}`; if (marketDataRequests.has(requestKey)) return marketDataRequests.get(requestKey);
@@ -377,29 +395,35 @@ function startLiveRefresh() {
   });
   liveRefreshScheduler.start();
 }
-function codeForProviderSymbol(providerCode) {
-  return symbols.find((item) => providerSymbol(item.code) === providerCode)?.code || providerCode;
-}
-async function refreshWatchlistQuotes() {
-  if (document.hidden || watchlistRefreshInFlight) return;
+// queue: membership changed, so run again after any in-flight request instead of skipping.
+async function refreshWatchlistQuotes({ queue = false } = {}) {
+  if (document.hidden) return;
+  if (watchlistRefreshInFlight) { if (queue) watchlistRefreshQueued = true; return; }
+  // An empty watchlist never issues a quote request.
+  const providers = watchlistQuoteRequest(state.watchlist, providerSymbol);
+  if (!providers) { state.watchlistError = null; renderWatchlist(); return; }
   watchlistRefreshInFlight = true;
   try {
-    const providers = WATCHLIST_CODES.map(providerSymbol).join(","), response = await fetch(`/api/quotes?symbols=${encodeURIComponent(providers)}`, { cache: "no-store" }), payload = await response.json();
+    const response = await fetch(`/api/quotes?symbols=${encodeURIComponent(providers.join(","))}`, { cache: "no-store" }), payload = await response.json();
     if (!response.ok || payload.error) throw new Error(payload.error || `HTTP ${response.status}`);
     const now = Date.now();
-    (payload.quotes || []).forEach((quote) => {
-      const code = codeForProviderSymbol(quote.symbol), current = symbolDefinition(code), previous = current.price;
-      upsertSymbol({ code, name: current.name || quote.name || code, exchange: quote.exchange || current.exchange, price: quote.price, change: Number(quote.changePercent) || 0, previousClose: Number(quote.previousClose) || current.previousClose, quoteUpdatedAt: quote.marketTime || now });
+    // Match against membership at response time so symbols removed mid-flight are not resurrected or re-quoted.
+    selectWatchlistQuotes(state.watchlist, payload.quotes, providerSymbol).forEach(({ code, quote }) => {
+      const current = symbolDefinition(code), previous = current.quotePlaceholder ? NaN : current.price;
+      upsertSymbol({ code, name: current.name || quote.name || code, exchange: quote.exchange || current.exchange, price: quote.price, change: Number(quote.changePercent) || 0, previousClose: Number(quote.previousClose) || current.previousClose, quoteUpdatedAt: quote.marketTime || now, ...(Number.isFinite(quote.price) ? { quotePlaceholder: false } : {}) });
       if (Number.isFinite(previous) && Number.isFinite(quote.price) && previous !== quote.price) watchlistFlashes.set(code, { direction: quote.price > previous ? "up" : "down", until: now + 900 });
     });
     state.watchlistUpdatedAt = now; state.watchlistError = null; renderWatchlist();
     setTimeout(() => { if ([...watchlistFlashes.values()].some((item) => item.until <= Date.now())) renderWatchlist(); }, 950);
   } catch (error) {
     state.watchlistError = error.message; renderWatchlist();
-  } finally { watchlistRefreshInFlight = false; }
+  } finally {
+    watchlistRefreshInFlight = false;
+    if (watchlistRefreshQueued) { watchlistRefreshQueued = false; refreshWatchlistQuotes(); }
+  }
 }
 function startWatchlistRefresh() {
-  clearInterval(watchlistRefreshTimer); watchlistRefreshTimer = setInterval(refreshWatchlistQuotes, WATCHLIST_REFRESH_MS);
+  clearInterval(watchlistRefreshTimer); watchlistRefreshTimer = setInterval(() => refreshWatchlistQuotes(), WATCHLIST_REFRESH_MS);
 }
 
 function smaValues(values, period) {
@@ -1163,11 +1187,55 @@ function handleMiniDrawingClick(entry, event) {
 }
 
 function renderWatchlist() {
-  const selectedSymbol = activeChartSymbol(), items = WATCHLIST_CODES.map(symbolDefinition), now = Date.now(), status = $("#watchlistStatus"); $("#watchlistCount").textContent = `${items.length} 个品种`; if (status) { const updated = state.watchlistUpdatedAt ? new Date(state.watchlistUpdatedAt).toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" }) : ""; status.textContent = state.watchlistError ? "报价刷新暂缓" : updated ? `30秒刷新 · ${updated}` : "正在刷新报价…"; status.classList.toggle("negative", Boolean(state.watchlistError)); status.title = state.watchlistError || "自选列表使用批量延迟报价"; }
-  $("#watchlist").innerHTML = items.map((item) => { const flash = watchlistFlashes.get(item.code); if (flash && flash.until <= now) watchlistFlashes.delete(item.code); const flashClass = flash?.until > now ? `quote-${flash.direction}` : ""; return `<button class="watchlist-row ${item.code === selectedSymbol ? "active" : ""} ${flashClass}" data-symbol="${item.code}"><div><strong>${item.code}</strong><small>${item.name}</small></div><span>${formatPrice(item.price)}</span><span class="${item.change >= 0 ? "positive" : "negative"}">${item.change >= 0 ? "+" : ""}${item.change.toFixed(2)}%</span></button>`; }).join("");
-  $$(".watchlist-row").forEach((row) => row.addEventListener("click", () => selectSymbol(row.dataset.symbol)));
+  const selectedSymbol = activeChartSymbol(), items = state.watchlist.entries.map((entry) => symbolDefinition(entry.code)), now = Date.now(), status = $("#watchlistStatus"), editing = state.watchlistEditing; $("#watchlistCount").textContent = `${items.length} 个品种`;
+  if (status) { const updated = state.watchlistUpdatedAt ? new Date(state.watchlistUpdatedAt).toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "", problem = state.watchlistSaveError || state.watchlistError; status.textContent = state.watchlistSaveError ? "自选列表保存失败" : state.watchlistError ? "报价刷新暂缓" : !items.length ? "无报价请求" : updated ? `30秒刷新 · ${updated}` : "正在刷新报价…"; status.classList.toggle("negative", Boolean(problem)); status.title = problem || "自选列表使用批量延迟报价"; }
+  const toggle = $("#editWatchlist"); if (toggle) { toggle.setAttribute("aria-pressed", String(editing)); toggle.classList.toggle("active", editing); }
+  $(".watchlist-columns")?.classList.toggle("editing", editing);
+  const focused = document.activeElement?.closest?.("#watchlist [data-watchlist-action]"), focusKey = focused ? [focused.dataset.symbol, focused.dataset.watchlistAction] : null;
+  $("#watchlist").innerHTML = items.length ? items.map((item, index) => { const flash = watchlistFlashes.get(item.code); if (flash && flash.until <= now) watchlistFlashes.delete(item.code); const flashClass = flash?.until > now ? `quote-${flash.direction}` : ""; return watchlistRowHtml(item, { index, count: items.length, active: item.code === selectedSymbol, editing, flashClass, formatPrice }); }).join("")
+    : '<div class="object-empty watchlist-empty">自选列表为空，点击 ＋ 添加品种</div>';
+  if (focusKey && editing) focusWatchlistControl(...focusKey);
   renderSymbolDetail();
 }
+// Save-first: in-memory membership changes only after northstar.watchlist.v1 was written successfully.
+function mutateWatchlist(change, successMessage) {
+  let next;
+  try { next = change(state.watchlist); } catch (error) { toast(error.message); return false; }
+  const result = saveWatchlist(localStorage, next);
+  if (result.warnings.length) console.warn("Northstar watchlist storage:", result.warnings);
+  if (!result.ok) { state.watchlistSaveError = result.error.message; renderWatchlist(); toast(`自选列表未改动：${result.error.message}`); return false; }
+  state.watchlist = result.watchlist; state.watchlistSaveError = null; renderWatchlist(); if (successMessage) toast(successMessage); return true;
+}
+function addSymbolToWatchlist(code) {
+  let entry;
+  try { entry = watchlistEntryFromSymbol(symbolDefinition(code)); } catch (error) { toast(`无法添加 ${code}：${error.message}`); return false; }
+  if (!mutateWatchlist((current) => addWatchlistEntry(current, entry), `${entry.code} 已添加到自选列表`)) return false;
+  registerWatchlistSymbol(entry); refreshWatchlistQuotes({ queue: true }); return true;
+}
+function removeSymbolFromWatchlist(code) {
+  if (!mutateWatchlist((current) => removeWatchlistEntry(current, code), `${code} 已从自选列表移除`)) return false;
+  watchlistFlashes.delete(code); return true;
+}
+function moveWatchlistSymbol(code, offset) {
+  const index = state.watchlist.entries.findIndex((entry) => entry.code === code); if (index < 0) return false;
+  return mutateWatchlist((current) => moveWatchlistEntry(current, code, index + offset));
+}
+// Re-renders replace the row buttons, so restore keyboard focus to the same control (or its row neighbour).
+function focusWatchlistControl(code, action) {
+  const controls = $$(`#watchlist [data-watchlist-action]`).filter((button) => button.dataset.symbol === code), preferred = controls.find((button) => button.dataset.watchlistAction === action && !button.disabled) || controls.find((button) => !button.disabled);
+  (preferred || $("#editWatchlist"))?.focus();
+}
+function handleWatchlistClick(event) {
+  const action = event.target.closest("[data-watchlist-action]");
+  if (action) {
+    const { symbol: code, watchlistAction: kind } = action.dataset, index = state.watchlist.entries.findIndex((entry) => entry.code === code);
+    if (kind === "remove") { if (removeSymbolFromWatchlist(code)) { const neighbour = state.watchlist.entries[Math.min(index, state.watchlist.entries.length - 1)]; neighbour ? focusWatchlistControl(neighbour.code, "remove") : $("#editWatchlist")?.focus(); } return; }
+    if (moveWatchlistSymbol(code, kind === "up" ? -1 : 1)) focusWatchlistControl(code, kind);
+    return;
+  }
+  const row = event.target.closest("button.watchlist-row"); if (row) selectSymbol(row.dataset.symbol);
+}
+function setWatchlistEditing(editing) { state.watchlistEditing = editing; renderWatchlist(); }
 
 function renderSymbolDetail() {
   const symbol = activeChartSymbol(), timeframe = activeChartTimeframe(), item = symbolDefinition(symbol), data = state.activeChartSlot === 0 ? state.data : dataForSymbol(symbol, timeframe), last = data.at(-1);
@@ -1923,9 +1991,21 @@ function openIndicatorSettings(id, slot = state.activeChartSlot) {
   $("#settingsFields").innerHTML = settingsFieldsFor(id, indicatorSetting(id, slot), slot); openModal($("#settingsModal"));
 }
 
+// Search metadata may come from the remote provider, so every field is escaped before innerHTML.
 function renderSymbolResultItems(items, loading = false) {
-  $("#symbolResults").innerHTML = items.map((item) => `<button class="symbol-result" data-symbol-result="${item.code}"><span class="indicator-icon">${item.code.replace(/[^A-Z0-9]/gi, "").slice(0, 3)}</span><span><strong>${item.code}</strong><small>${item.name}</small></span><span class="exchange">${item.type || item.exchange}</span></button>`).join("") + (loading ? '<div class="object-empty">正在搜索美股与商品市场…</div>' : items.length ? "" : '<div class="object-empty">没有找到匹配品种</div>');
-  $$('[data-symbol-result]').forEach((button) => button.addEventListener("click", () => { selectSymbol(button.dataset.symbolResult); closeModals(); }));
+  const adding = state.symbolModalMode === "watchlist-add", members = new Set(state.watchlist.entries.map((entry) => entry.code)); lastSymbolResultItems = { items, loading };
+  $("#symbolResults").innerHTML = items.map((item) => { const code = escapeWatchlistHtml(item.code), added = adding && members.has(item.code); return `<button type="button" class="symbol-result${added ? " in-watchlist" : ""}" data-symbol-result="${code}"${added ? ' aria-disabled="true"' : ""}><span class="indicator-icon">${escapeWatchlistHtml(item.code.replace(/[^A-Z0-9]/gi, "").slice(0, 3))}</span><span><strong>${code}</strong><small>${escapeWatchlistHtml(item.name)}</small></span><span class="exchange">${adding ? (added ? "已在自选" : "＋ 添加") : escapeWatchlistHtml(item.type || item.exchange)}</span></button>`; }).join("") + (loading ? '<div class="object-empty">正在搜索美股与商品市场…</div>' : items.length ? "" : '<div class="object-empty">没有找到匹配品种</div>');
+  $$('[data-symbol-result]').forEach((button) => button.addEventListener("click", () => {
+    const code = button.dataset.symbolResult;
+    // Add mode only edits watchlist membership and keeps the dialog open for multiple additions; it never switches the chart.
+    if (state.symbolModalMode === "watchlist-add") { if (state.watchlist.entries.some((entry) => entry.code === code)) toast(`${code} 已在自选列表中`); else if (addSymbolToWatchlist(code)) { renderSymbolResultItems(lastSymbolResultItems.items, lastSymbolResultItems.loading); $(`[data-symbol-result="${CSS.escape(code)}"]`)?.focus(); } return; }
+    selectSymbol(code); closeModals();
+  }));
+}
+function openSymbolModal(mode = "switch") {
+  state.symbolModalMode = mode; const adding = mode === "watchlist-add";
+  $("#symbolModalTitle").textContent = adding ? "添加到自选列表" : "切换图表"; $("#symbolModalKicker").textContent = adding ? "自选列表" : "品种搜索";
+  renderSymbolResults(); openModal($("#symbolModal"));
 }
 async function renderSymbolResults(query = "") {
   const normalized = query.trim().toLowerCase(), sequence = ++symbolSearchSequence, local = symbols.filter((item) => `${item.code}${item.name}${item.exchange}${item.type || ""}${item.aliases || ""}`.toLowerCase().includes(normalized)).slice(0, 18); renderSymbolResultItems(local, normalized.length > 0);
@@ -2268,8 +2348,10 @@ $("#chartTypeButton").addEventListener("click", (event) => { event.stopPropagati
 $$('[data-chart-type]').forEach((button) => button.addEventListener("click", () => setChartType(button.dataset.chartType)));
 $("#stackAddIndicator").addEventListener("click", () => { setActiveChartSlot(0); renderIndicatorList(); openModal($("#indicatorModal")); });
 $("#collapseIndicators").addEventListener("click", () => $("#indicatorStackWrap").classList.toggle("collapsed"));
-$("#symbolSearch").addEventListener("click", () => { renderSymbolResults(); openModal($("#symbolModal")); });
-$("#addSymbol").addEventListener("click", () => { renderSymbolResults(); openModal($("#symbolModal")); });
+$("#symbolSearch").addEventListener("click", () => openSymbolModal("switch"));
+$("#addSymbol").addEventListener("click", () => openSymbolModal("watchlist-add"));
+$("#editWatchlist").addEventListener("click", () => setWatchlistEditing(!state.watchlistEditing));
+$("#watchlist").addEventListener("click", handleWatchlistClick);
 $("#indicatorSearch").addEventListener("input", (event) => renderIndicatorList(event.target.value));
 $("#symbolInput").addEventListener("input", (event) => renderSymbolResults(event.target.value));
 $("#settingsForm").addEventListener("submit", (event) => {
@@ -2367,7 +2449,7 @@ $$('[data-panel-tab]').forEach((button) => button.addEventListener("click", () =
 document.addEventListener("click", (event) => { if (!event.target.closest("#drawingMenu") && !event.target.closest("[data-tool-menu]")) closeDrawingMenu(); if (!event.target.closest(".chart-type-control")) $("#chartTypeMenu").hidden = true; if (!event.target.closest(".layout-control")) $("#layoutMenu").hidden = true; if (!event.target.closest(".event-control")) $("#eventMenu").hidden = true; if (!event.target.closest("#chartContextMenu")) closeChartContextMenu(); });
 document.addEventListener("keydown", (event) => {
   const key = event.key.toLowerCase();
-  if ((event.ctrlKey || event.metaKey) && key === "k") { event.preventDefault(); renderSymbolResults(); openModal($("#symbolModal")); return; }
+  if ((event.ctrlKey || event.metaKey) && key === "k") { event.preventDefault(); openSymbolModal("switch"); return; }
   if ((event.ctrlKey || event.metaKey) && key === "z" && !event.shiftKey) { event.preventDefault(); undoDrawings(); return; }
   if ((event.ctrlKey || event.metaKey) && (key === "y" || (key === "z" && event.shiftKey))) { event.preventDefault(); redoDrawings(); return; }
   if ((event.ctrlKey || event.metaKey) && key === "d" && state.selectedDrawingId) { event.preventDefault(); cloneSelectedDrawingObject(); return; }
