@@ -14,6 +14,12 @@ import {
 } from "./src/scripts/series-functions.js";
 import { ALERT_CONFIRMATIONS, ALERT_FREQUENCIES, evaluateAlert } from "./src/scripts/alert-policy.js";
 import { loadAlertRuntime, saveAlertRuntime } from "./src/scripts/alert-runtime-storage.js";
+import { cloneAlert, removeAlert, setAlertEnabled, updateAlert } from "./src/scripts/alert-registry.js";
+import { loadAlertRegistry, saveAlertRegistry } from "./src/scripts/alert-registry-storage.js";
+import {
+  ALERT_CONFIRMATION_LABELS, ALERT_FREQUENCY_LABELS, SCRIPT_ALERT_STATUS_LABELS, buildAlertEditPatch, parseScriptAlertSourceRef,
+  reconcileScriptAlertImport, scriptAlertRuleStatus, selectEvaluableScriptAlerts, shouldBootstrapScriptAlerts,
+} from "./src/scripts/alert-manager.js";
 
 function sameScriptAlertState(left, right) {
   return Boolean(left && right) && left.version === right.version && left.previousCondition === right.previousCondition
@@ -121,8 +127,10 @@ const initialWorkspaceResult = loadWorkspace(localStorage, { persistMigration: f
 const initialWorkspace = initialWorkspaceResult.workspace;
 const initialCharts = initialWorkspace.charts;
 const initialScriptAlertRuntime = loadAlertRuntime(localStorage);
+const initialAlertRegistry = loadAlertRegistry(localStorage);
 if (initialWorkspaceResult.warnings.length) console.warn("Northstar workspace recovery:", initialWorkspaceResult.warnings);
 if (initialScriptAlertRuntime.warnings.length) console.warn("Northstar script alert state recovery:", initialScriptAlertRuntime.warnings);
+if (initialAlertRegistry.warnings.length) console.warn("Northstar alert registry recovery:", initialAlertRegistry.warnings);
 if (DEBUG_MODE) document.title = `Northstar Debug · ${initialWorkspaceResult.source} · ${initialCharts[0].indicators.length} indicators`;
 
 const customIndicatorScripts = initialWorkspace.customIndicatorScripts.filter((item) => item?.id && item?.source);
@@ -155,6 +163,11 @@ const state = {
   scriptAlertLog: initialWorkspace.scriptAlertLog,
   scriptAlertSeen: new Set(),
   scriptAlertRuntime: initialScriptAlertRuntime.states,
+  alertRegistry: initialAlertRegistry.registry,
+  // revision/source/warnings distinguish a never-saved registry (one-time migration) from a user-emptied one.
+  alertRegistryStorage: { revision: initialAlertRegistry.revision, source: initialAlertRegistry.source, warnings: initialAlertRegistry.warnings },
+  alertManagerView: "rules",
+  alertEditorId: null,
   theme: initialWorkspace.preferences.theme,
   chartType: initialCharts[0].chartType,
   secondaryChartTypes: initialCharts.slice(1).map((chartState) => chartState.chartType),
@@ -1511,43 +1524,221 @@ function importScriptFile(event) {
   }; reader.onerror = () => showScriptDiagnostic("脚本文件读取失败。", "error"); reader.readAsText(file, "utf-8");
 }
 
+// Script alert manager: rules live in the persisted alert registry; alertcondition declarations are only an import source.
+// Evaluation is limited to the main chart (slot 0): its bars are live-refreshed, mini charts are not.
+function chartSeriesForSlot(slot) {
+  return { symbol: slot === 0 ? state.symbol : state.secondarySymbols[slot - 1], timeframe: slot === 0 ? state.timeframe : (state.chartsLinked ? state.timeframe : state.secondaryTimeframes[slot - 1]) };
+}
+function mainAlertDataReady() { return state.data.length > 0 && state.dataSource !== "正在载入行情"; }
+function persistScriptAlertRuntime() {
+  const saved = saveAlertRuntime(localStorage, state.scriptAlertRuntime);
+  if (!saved.ok) console.warn("Northstar script alert state persist:", saved.error?.message || "unknown error");
+  return saved.ok;
+}
+/** Saves first and only then replaces in-memory state, so a storage failure never leaves an unsaved rule set running. */
+function commitAlertRegistry(next) {
+  const saved = saveAlertRegistry(localStorage, next);
+  if (saved.warnings.length) console.warn("Northstar alert registry storage:", saved.warnings);
+  if (!saved.ok) { console.warn("Northstar alert registry persist:", saved.error?.message || "unknown error"); return false; }
+  state.alertRegistry = next; state.alertRegistryStorage = { revision: saved.revision, source: "canonical", warnings: [] };
+  return true;
+}
+function alertRuleById(id) { return state.alertRegistry.alerts.find((item) => item.id === id) || null; }
+/** Resolves a rule's sourceRef to the saved script and the settings of the chart slot it was imported from. */
+function scriptAlertSource(alert) {
+  const ref = parseScriptAlertSourceRef(alert.sourceRef), definition = ref && indicators.find((item) => item.id === ref.scriptId && item.custom);
+  if (!definition) return { ref, definition: null, settings: null };
+  return { ref, definition, settings: indicatorStateForSlot(ref.slot).settings[ref.scriptId] || definition.defaults };
+}
+/** Collects alertcondition declarations of every custom script assigned to `slot` (hidden ones too unless excluded), compiled on that slot's own bars and settings. */
+function scriptAlertCandidatesForSlot(slot, { includeHidden = true } = {}) {
+  const store = indicatorStateForSlot(slot), { symbol, timeframe } = chartSeriesForSlot(slot), data = slot === 0 ? state.data : dataForSymbol(symbol, timeframe);
+  const candidates = []; let scripts = 0, failed = 0;
+  store.active.forEach((id) => {
+    const definition = indicators.find((item) => item.id === id && item.custom); if (!definition || (!includeHidden && !indicatorVisible(id, slot))) return;
+    scripts++;
+    try {
+      cachedCompileCustomScript(definition.source, data, store.settings[id]).alerts.forEach((declaration, declarationIndex) => candidates.push({
+        scriptId: id, slot, declarationIndex, symbol, timeframe,
+        declaration: { title: declaration.title, message: declaration.message, frequency: declaration.frequency, confirmation: declaration.confirmation },
+      }));
+    } catch { failed++; }
+  });
+  return { candidates, scripts, failed, symbol, timeframe };
+}
+function importActiveChartScriptAlerts() {
+  const slot = state.activeChartSlot, scan = scriptAlertCandidatesForSlot(slot);
+  if (!scan.scripts) { toast(`图表 ${slot + 1} 没有自定义脚本指标`); return; }
+  if (!scan.candidates.length) { toast(scan.failed ? "脚本无法编译（行情可能尚未载入），未导入告警" : `图表 ${slot + 1} 的脚本没有 alertcondition 声明`); return; }
+  let result;
+  try { result = reconcileScriptAlertImport(state.alertRegistry, scan.candidates, Date.now()); }
+  catch (error) { console.warn("Northstar alert import:", error); toast("导入失败，规则未改变"); return; }
+  const notes = `${result.existing.length ? `，${result.existing.length} 条已存在` : ""}${scan.failed ? `，${scan.failed} 个脚本编译失败` : ""}${result.rejected.length ? `，${result.rejected.length} 条无效` : ""}${result.capacityReached ? "，已达规则上限" : ""}`;
+  if (!result.added.length) { toast(`没有新的告警规则${notes}`); return; }
+  if (!commitAlertRegistry(result.registry)) { toast("导入失败：本地存储不可用，规则未改变"); return; }
+  toast(`已导入 ${result.added.length} 条告警规则（${scan.symbol} · ${scan.timeframe}）${notes}`);
+  renderScriptAlertCenter(); scheduleAlertEvaluation();
+}
+let scriptAlertBootstrapDone = false;
+/** One-time migration for registries that were never saved: adopt the declarations the legacy evaluator ran (visible main-chart scripts). */
+function maybeBootstrapScriptAlerts() {
+  if (scriptAlertBootstrapDone || !shouldBootstrapScriptAlerts(state.alertRegistryStorage)) return;
+  const scan = scriptAlertCandidatesForSlot(0, { includeHidden: false });
+  if (!scan.candidates.length) return;
+  scriptAlertBootstrapDone = true;
+  try {
+    const result = reconcileScriptAlertImport(state.alertRegistry, scan.candidates, Date.now());
+    if (result.added.length && !commitAlertRegistry(result.registry)) console.warn("Northstar alert registry bootstrap was not persisted");
+  } catch (error) { console.warn("Northstar alert registry bootstrap:", error); }
+}
+
+function formatAlertTime(ms) { return new Date(ms).toLocaleString("zh-CN", { hour12: false }); }
+function localDateTimeInputValue(ms) {
+  const date = new Date(ms), pad = (value) => String(value).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+function scriptAlertRuleView(alert, asOf) {
+  const { ref, definition, settings } = scriptAlertSource(alert);
+  let sourceAvailable = Boolean(definition);
+  // Declarations do not depend on bar values; a compile failure (e.g. no bars yet) is not treated as a missing source.
+  if (definition) { try { sourceAvailable = ref.declarationIndex < cachedCompileCustomScript(definition.source, state.data, settings).alerts.length; } catch {} }
+  const status = scriptAlertRuleStatus(alert, { asOf, symbol: state.symbol, timeframe: state.timeframe, dataReady: mainAlertDataReady(), sourceAvailable });
+  return { status, scriptName: definition ? definition.name : "脚本已删除", slot: ref ? ref.slot : null };
+}
+function renderScriptAlertRules() {
+  const list = $("#scriptAlertRules"), alerts = state.alertRegistry.alerts, asOf = Date.now();
+  const html = alerts.length ? alerts.map((alert) => {
+    const view = scriptAlertRuleView(alert, asOf), id = escapeHtml(alert.id), title = escapeHtml(alert.title);
+    const expiry = alert.expiresAt === null ? "永不到期" : `到期 ${formatAlertTime(alert.expiresAt)}`;
+    return `<article class="alert-rule" data-status="${view.status}"><div class="alert-rule-main"><div class="alert-rule-head"><strong>${title}</strong><span class="alert-status">${SCRIPT_ALERT_STATUS_LABELS[view.status]}</span></div>`
+      + `<small>${escapeHtml(view.scriptName)} · ${escapeHtml(alert.symbol)} · ${escapeHtml(alert.timeframe)}${view.slot === null ? "" : ` · 导入自图表 ${view.slot + 1}`}</small>`
+      + `<small>${ALERT_FREQUENCY_LABELS[alert.frequency]} · ${ALERT_CONFIRMATION_LABELS[alert.confirmation]} · ${expiry}</small></div>`
+      + `<div class="alert-rule-actions"><button type="button" class="secondary-button" data-alert-action="toggle" data-alert-id="${id}" aria-label="${alert.enabled ? "暂停" : "恢复"} ${title}">${alert.enabled ? "暂停" : "恢复"}</button>`
+      + `<button type="button" class="secondary-button" data-alert-action="duplicate" data-alert-id="${id}" aria-label="复制 ${title}">复制</button>`
+      + `<button type="button" class="secondary-button" data-alert-action="edit" data-alert-id="${id}" aria-label="编辑 ${title}">编辑</button>`
+      + `<button type="button" class="secondary-button danger-button" data-alert-action="delete" data-alert-id="${id}" aria-label="删除 ${title}">删除</button></div></article>`;
+  }).join("") : `<div class="alert-empty">还没有告警规则。在脚本中写入 <code>alertcondition(条件, "标题", "消息")</code> 并把脚本添加到图表后，点击上方“导入当前图表脚本告警”即可为当前图表的品种和周期创建规则。</div>`;
+  if (renderScriptAlertRules.lastHtml === html) return;
+  // Evaluation re-renders periodically; keep keyboard focus on the same action button.
+  const focused = document.activeElement?.closest?.("[data-alert-action]"), focusKey = focused && list.contains(focused) ? [focused.dataset.alertAction, focused.dataset.alertId] : null;
+  list.innerHTML = html; renderScriptAlertRules.lastHtml = html;
+  if (focusKey) [...list.querySelectorAll("[data-alert-action]")].find((button) => button.dataset.alertAction === focusKey[0] && button.dataset.alertId === focusKey[1])?.focus();
+}
 function renderScriptAlertCenter() {
   const count = state.scriptAlertLog.length, button = $("#scriptAlertButton"), history = $("#scriptAlertHistory");
-  $("#scriptAlertCount").textContent = String(count); button.classList.toggle("has-alerts", count > 0);
-  history.innerHTML = count ? state.scriptAlertLog.map((item) => `<article class="alert-row"><i></i><div><strong>${escapeHtml(item.title)}</strong><small>${escapeHtml(item.indicator)} · ${escapeHtml(item.symbol)} · ${escapeHtml(item.timeframe)} · ${escapeHtml(item.message)}</small></div><time>${new Date(item.triggeredAt).toLocaleString("zh-CN", { hour12: false })}</time></article>`).join("") : `<div class="alert-empty">暂无触发记录。脚本可选择单次、每次触发或每根 K 线一次，并可等待收盘确认。</div>`;
+  $("#scriptAlertCount").textContent = String(count); button.classList.toggle("has-alerts", count > 0); $("#alertHistoryCount").textContent = String(count);
+  const total = state.alertRegistry.alerts.length, enabled = state.alertRegistry.alerts.filter((item) => item.enabled).length;
+  $("#scriptAlertSummary").textContent = `已启用 ${enabled} / 共 ${total} 条规则`;
+  const target = chartSeriesForSlot(state.activeChartSlot);
+  $("#alertImportTarget").textContent = `图表 ${state.activeChartSlot + 1} · ${target.symbol} · ${target.timeframe}`;
+  $("#alertMainSeries").textContent = `主图当前：${state.symbol} · ${state.timeframe}`;
+  history.innerHTML = count ? state.scriptAlertLog.map((item) => {
+    const label = (labels, key) => (typeof key === "string" && Object.hasOwn(labels, key) ? labels[key] : "");
+    const policy = [label(ALERT_FREQUENCY_LABELS, item.frequency), label(ALERT_CONFIRMATION_LABELS, item.confirmation)].filter(Boolean).join(" · ");
+    return `<article class="alert-row"><i></i><div><strong>${escapeHtml(item.title)}</strong><small>${escapeHtml(item.indicator)} · ${escapeHtml(item.symbol)} · ${escapeHtml(item.timeframe)}${policy ? ` · ${policy}` : ""} · ${escapeHtml(item.message)}</small></div><time>${formatAlertTime(item.triggeredAt)}</time></article>`;
+  }).join("") : `<div class="alert-empty">暂无触发记录。规则在主图载入对应品种和周期时评估，触发后会记录在这里。</div>`;
+  renderScriptAlertRules();
+}
+function setAlertManagerView(view, focus = false) {
+  state.alertManagerView = view === "history" ? "history" : "rules";
+  $$("[data-alert-view]").forEach((tab) => { const selected = tab.dataset.alertView === state.alertManagerView; tab.setAttribute("aria-selected", String(selected)); tab.tabIndex = selected ? 0 : -1; tab.classList.toggle("active", selected); if (selected && focus) tab.focus(); });
+  $("#alertRulesView").hidden = state.alertManagerView !== "rules"; $("#alertHistoryView").hidden = state.alertManagerView !== "history";
+  $("#clearScriptAlerts").hidden = state.alertManagerView !== "history";
+}
+function toggleAlertRule(id) {
+  const rule = alertRuleById(id); if (!rule) return;
+  let next;
+  try { next = setAlertEnabled(state.alertRegistry, id, !rule.enabled, Math.max(Date.now(), rule.updatedAt)); } catch (error) { toast(`操作失败：${error.message}`); return; }
+  if (!commitAlertRegistry(next)) { toast("保存失败：本地存储不可用，规则未改变"); return; }
+  // Pausing keeps the edge state untouched; resuming continues from it.
+  if (state.alertEditorId === id) $("#scriptAlertEditor").elements.alertEnabled.checked = !rule.enabled;
+  toast(rule.enabled ? `已暂停：${rule.title}` : `已恢复：${rule.title}`); renderScriptAlertCenter(); if (!rule.enabled) scheduleAlertEvaluation();
+}
+function duplicateAlertRule(id) {
+  const rule = alertRuleById(id); if (!rule) return;
+  let cloneId;
+  do { cloneId = `clone:${Date.now().toString(36)}:${Math.random().toString(36).slice(2, 10)}`; } while (alertRuleById(cloneId) || state.scriptAlertRuntime.has(cloneId));
+  const now = Date.now(); let next;
+  try { next = cloneAlert(state.alertRegistry, id, { id: cloneId, createdAt: now, updatedAt: now }); } catch (error) { toast(`复制失败：${error.message}`); return; }
+  if (!commitAlertRegistry(next)) { toast("保存失败：本地存储不可用，规则未改变"); return; }
+  toast("已复制规则（默认暂停，恢复后从新状态开始）"); renderScriptAlertCenter();
+}
+function deleteAlertRule(id) {
+  const rule = alertRuleById(id); if (!rule || !window.confirm(`删除告警规则“${rule.title}”？之后只能通过“导入当前图表脚本告警”重新创建。`)) return;
+  let next;
+  try { next = removeAlert(state.alertRegistry, id); } catch (error) { toast(`删除失败：${error.message}`); return; }
+  if (!commitAlertRegistry(next)) { toast("删除失败：本地存储不可用，规则未改变"); return; }
+  if (state.scriptAlertRuntime.delete(id)) persistScriptAlertRuntime();
+  if (state.alertEditorId === id) closeAlertEditor();
+  toast(`已删除：${rule.title}`); renderScriptAlertCenter(); $("#importScriptAlerts").focus();
+}
+function closeAlertEditor() { state.alertEditorId = null; const editor = $("#scriptAlertEditor"); editor.hidden = true; editor.innerHTML = ""; }
+function openAlertEditor(id) {
+  const rule = alertRuleById(id); if (!rule) return;
+  state.alertEditorId = id; const editor = $("#scriptAlertEditor"), expiryValue = rule.expiresAt === null ? "" : localDateTimeInputValue(rule.expiresAt);
+  const options = (labels, current) => Object.entries(labels).map(([value, label]) => `<option value="${value}"${value === current ? " selected" : ""}>${label}</option>`).join("");
+  editor.innerHTML = `<div class="alert-editor-head"><strong>编辑告警规则</strong><small>${escapeHtml(rule.symbol)} · ${escapeHtml(rule.timeframe)}</small></div><div class="alert-editor-fields">`
+    + `<label class="setting-field full"><span>标题</span><input name="alertTitle" maxlength="120" value="${escapeHtml(rule.title)}" required></label>`
+    + `<label class="setting-field full"><span>消息</span><textarea name="alertMessage" maxlength="1000" rows="2">\n${escapeHtml(rule.message)}</textarea></label>`
+    + `<label class="setting-field"><span>频率</span><select name="alertFrequency">${options(ALERT_FREQUENCY_LABELS, rule.frequency)}</select></label>`
+    + `<label class="setting-field"><span>确认方式</span><select name="alertConfirmation">${options(ALERT_CONFIRMATION_LABELS, rule.confirmation)}</select></label>`
+    + `<label class="setting-field"><span>到期</span><select name="alertExpiryMode"><option value="never"${rule.expiresAt === null ? " selected" : ""}>永不到期</option><option value="at"${rule.expiresAt === null ? "" : " selected"}>指定本地时间</option></select></label>`
+    + `<label class="setting-field"><span>到期时间（本地）</span><input type="datetime-local" name="alertExpiresAt" value="${expiryValue}" data-original="${expiryValue}"${rule.expiresAt === null ? " disabled" : ""}></label>`
+    + `<label class="setting-field boolean-field full"><span>启用</span><input type="checkbox" name="alertEnabled"${rule.enabled ? " checked" : ""}></label></div>`
+    + `<div class="alert-editor-error" id="alertEditorError" role="alert"></div>`
+    + `<div class="alert-editor-actions"><button type="button" class="secondary-button" data-alert-editor-cancel>取消</button><button type="submit" class="primary-button">保存规则</button></div>`;
+  editor.hidden = false; editor.elements.alertTitle.focus();
+}
+function saveAlertEditor(event) {
+  event.preventDefault();
+  const form = event.currentTarget, fields = form.elements, error = $("#alertEditorError"), rule = alertRuleById(state.alertEditorId);
+  const fail = (message) => { error.textContent = message; };
+  if (!rule) { fail("该规则已不存在。"); return; }
+  let expiresAt = null;
+  if (fields.alertExpiryMode.value === "at") {
+    const value = fields.alertExpiresAt.value;
+    // datetime-local has minute precision; an untouched value keeps the exact stored timestamp.
+    if (rule.expiresAt !== null && value === fields.alertExpiresAt.dataset.original) expiresAt = rule.expiresAt;
+    else { expiresAt = value ? new Date(value).getTime() : NaN; if (!Number.isSafeInteger(expiresAt)) { fail("请选择有效的到期时间。"); return; } }
+  }
+  const patch = buildAlertEditPatch(rule, { title: fields.alertTitle.value, message: fields.alertMessage.value, frequency: fields.alertFrequency.value, confirmation: fields.alertConfirmation.value, enabled: fields.alertEnabled.checked, expiresAt }, Date.now());
+  if (!patch) { closeAlertEditor(); toast("规则没有变化"); return; }
+  let next;
+  try { next = updateAlert(state.alertRegistry, rule.id, patch); } catch (updateError) { fail(`无法保存：${updateError.message}`); return; }
+  if (!commitAlertRegistry(next)) { fail("保存失败：本地存储不可用，规则未改变。"); return; }
+  closeAlertEditor(); $("#importScriptAlerts").focus(); toast("告警规则已更新"); renderScriptAlertCenter(); scheduleAlertEvaluation();
 }
 function evaluateCustomAlerts() {
-  if (!state.data.length || state.dataSource === "正在载入行情") { renderScriptAlertCenter(); return; }
-  const store = indicatorStateForSlot(0), evaluatedAt = Date.now(); let logChanged = false, runtimeChanged = false;
-  store.active.filter((id) => indicatorVisible(id, 0)).forEach((id) => {
-    const definition = indicators.find((item) => item.id === id && item.custom); if (!definition) return;
+  if (!mainAlertDataReady()) { renderScriptAlertCenter(); return; }
+  maybeBootstrapScriptAlerts();
+  const evaluatedAt = Date.now(); let logChanged = false, runtimeChanged = false, rules = [];
+  try { rules = selectEvaluableScriptAlerts(state.alertRegistry, { asOf: evaluatedAt, symbol: state.symbol, timeframe: state.timeframe }); }
+  catch (error) { console.warn("Northstar alert registry evaluation:", error); }
+  rules.forEach(({ alert }) => {
+    const { ref, definition, settings } = scriptAlertSource(alert); if (!definition) return;
     try {
-      const compiled = cachedCompileCustomScript(definition.source, state.data, store.settings[id]);
-      compiled.alerts.forEach((alert, alertIndex) => {
-        const barIndex = alert.confirmation === "bar_close" ? state.data.length - 2 : state.data.length - 1;
-        if (barIndex < 0) return;
-        const bar = state.data[barIndex], barTime = bar?.time instanceof Date ? bar.time.getTime() : Number(bar?.time);
-        if (!Number.isSafeInteger(barTime) || barTime < 0) return;
-        const alertId = `${id}|${state.symbol}|${state.timeframe}|${alertIndex}`;
-        const previous = state.scriptAlertRuntime.get(alertId);
-        const conditionValue = alert.values[barIndex];
-        const outcome = evaluateAlert(
-          { id: alertId, frequency: alert.frequency, confirmation: alert.confirmation },
-          { condition: conditionValue == null ? null : conditionValue === true, barTime, evaluatedAt, barClosed: alert.confirmation === "bar_close" },
-          previous,
-        );
-        if (!sameScriptAlertState(previous, outcome.state)) { state.scriptAlertRuntime.set(alertId, outcome.state); runtimeChanged = true; }
-        if (!outcome.event || state.scriptAlertSeen.has(outcome.event.key)) return;
-        state.scriptAlertSeen.add(outcome.event.key);
-        state.scriptAlertLog.unshift({ key: outcome.event.key, indicator: definition.name, title: alert.title, message: alert.message, frequency: alert.frequency, confirmation: alert.confirmation, symbol: state.symbol, timeframe: state.timeframe, barTime, triggeredAt: outcome.event.triggeredAt });
-        state.scriptAlertLog = state.scriptAlertLog.slice(0, 50); logChanged = true; toast(`告警 · ${alert.title}：${alert.message}`);
-      });
+      const declaration = cachedCompileCustomScript(definition.source, state.data, settings).alerts[ref.declarationIndex]; if (!declaration) return;
+      const barIndex = alert.confirmation === "bar_close" ? state.data.length - 2 : state.data.length - 1;
+      if (barIndex < 0) return;
+      const bar = state.data[barIndex], barTime = bar?.time instanceof Date ? bar.time.getTime() : Number(bar?.time);
+      if (!Number.isSafeInteger(barTime) || barTime < 0) return;
+      const previous = state.scriptAlertRuntime.get(alert.id);
+      const conditionValue = declaration.values[barIndex];
+      const outcome = evaluateAlert(
+        { id: alert.id, enabled: alert.enabled, frequency: alert.frequency, confirmation: alert.confirmation, expiresAt: alert.expiresAt },
+        { condition: conditionValue == null ? null : conditionValue === true, barTime, evaluatedAt, barClosed: alert.confirmation === "bar_close" },
+        previous,
+      );
+      if (!sameScriptAlertState(previous, outcome.state)) { state.scriptAlertRuntime.set(alert.id, outcome.state); runtimeChanged = true; }
+      // Persisted edge state is the primary dedupe; createdAt scopes the history guard to this rule instance so an explicitly re-imported rule can log again.
+      const logKey = outcome.event && `${outcome.event.key}@${alert.createdAt}`;
+      if (!outcome.event || state.scriptAlertSeen.has(logKey)) return;
+      state.scriptAlertSeen.add(logKey);
+      state.scriptAlertLog.unshift({ key: logKey, alertId: alert.id, indicator: definition.name, title: alert.title, message: alert.message, frequency: alert.frequency, confirmation: alert.confirmation, symbol: alert.symbol, timeframe: alert.timeframe, barTime, triggeredAt: outcome.event.triggeredAt });
+      state.scriptAlertLog = state.scriptAlertLog.slice(0, 50); logChanged = true; toast(`告警 · ${alert.title}${alert.message ? `：${alert.message}` : ""}`);
     } catch {}
   });
-  if (runtimeChanged) {
-    const saved = saveAlertRuntime(localStorage, state.scriptAlertRuntime);
-    if (!saved.ok) console.warn("Northstar script alert state persist:", saved.error?.message || "unknown error");
-  }
+  if (runtimeChanged) persistScriptAlertRuntime();
   if (logChanged) localStorage.setItem("northstar.scriptAlertLog", JSON.stringify(state.scriptAlertLog));
   renderScriptAlertCenter();
 }
@@ -1876,8 +2067,31 @@ $("#exportScript").addEventListener("click", exportCurrentScript);
 $("#checkScript").addEventListener("click", validateScriptEditor);
 $("#saveScript").addEventListener("click", saveScriptEditor);
 $("#deleteScript").addEventListener("click", deleteScriptEditor);
-$("#scriptAlertButton").addEventListener("click", () => { renderScriptAlertCenter(); openModal($("#scriptAlertModal")); });
-$("#clearScriptAlerts").addEventListener("click", () => { state.scriptAlertLog = []; state.scriptAlertSeen.clear(); localStorage.removeItem("northstar.scriptAlertLog"); renderScriptAlertCenter(); toast("本地告警记录已清空"); });
+$("#scriptAlertButton").addEventListener("click", () => {
+  closeAlertEditor(); setAlertManagerView(state.alertManagerView); renderScriptAlertCenter(); openModal($("#scriptAlertModal"));
+  setTimeout(() => $(`[data-alert-view="${state.alertManagerView}"]`)?.focus(), 40);
+});
+// Clearing history only drops log rows; rule edge state stays, so once alerts are not re-armed.
+$("#clearScriptAlerts").addEventListener("click", () => { state.scriptAlertLog = []; state.scriptAlertSeen.clear(); localStorage.removeItem("northstar.scriptAlertLog"); renderScriptAlertCenter(); toast("本地触发记录已清空，规则状态未改变"); });
+$$("[data-alert-view]").forEach((tab) => tab.addEventListener("click", () => setAlertManagerView(tab.dataset.alertView)));
+$(".alert-tabs").addEventListener("keydown", (event) => {
+  if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+  event.preventDefault();
+  const next = event.key === "Home" ? "rules" : event.key === "End" ? "history" : state.alertManagerView === "rules" ? "history" : "rules";
+  setAlertManagerView(next, true);
+});
+$("#importScriptAlerts").addEventListener("click", importActiveChartScriptAlerts);
+$("#scriptAlertRules").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-alert-action]"); if (!button) return;
+  const id = button.dataset.alertId, action = button.dataset.alertAction;
+  if (action === "toggle") toggleAlertRule(id); else if (action === "duplicate") duplicateAlertRule(id); else if (action === "edit") openAlertEditor(id); else if (action === "delete") deleteAlertRule(id);
+});
+$("#scriptAlertEditor").addEventListener("submit", saveAlertEditor);
+$("#scriptAlertEditor").addEventListener("click", (event) => { if (event.target.closest("[data-alert-editor-cancel]")) { closeAlertEditor(); $("#importScriptAlerts").focus(); } });
+$("#scriptAlertEditor").addEventListener("change", (event) => {
+  if (event.target.name !== "alertExpiryMode") return;
+  const input = event.currentTarget.elements.alertExpiresAt, never = event.target.value === "never"; input.disabled = never; if (!never) input.focus();
+});
 $("#layoutButton").addEventListener("click", (event) => { event.stopPropagation(); $("#layoutMenu").hidden = !$("#layoutMenu").hidden; updateLayoutUI(); });
 $$("#layoutMenu [data-layout]").forEach((button) => button.addEventListener("click", () => setChartLayout(button.dataset.layout)));
 $("#linkChartsButton").addEventListener("click", () => { state.chartsLinked = !state.chartsLinked; localStorage.setItem("northstar.chartsLinked", String(state.chartsLinked)); updateLayoutUI(); redraw(); toast(state.chartsLinked ? "图表联动已开启" : "图表联动已关闭"); });
