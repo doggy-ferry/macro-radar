@@ -265,7 +265,7 @@
       </div>
       <div class="alert-view" role="tabpanel" id="alertRulesView" aria-labelledby="alertTabRules">
         <div class="alert-toolbar"><button type="button" class="secondary-button" id="importScriptAlerts">导入当前图表脚本告警</button><span id="alertImportTarget"></span></div>
-        <div class="alert-note">仅在本页面打开期间评估，且只评估与主图（图表 1）当前品种和周期一致的规则（<span id="alertMainSeries"></span>）；其它规则显示“等待对应图表”。行情为轮询/延迟数据，不是后台监控、实时推送或系统通知。</div>
+        <div class="alert-note">仅在本页面打开期间评估，且只评估与主图（图表 1）当前品种和周期一致的规则（<span id="alertMainSeries"></span>）；其它规则显示“等待对应图表”。价格告警在主图价格区域右键创建，只使用主图已载入 K 线的收盘价。行情为轮询/延迟数据，不是后台监控、实时推送或系统通知。</div>
         <form class="alert-editor" id="scriptAlertEditor" hidden novalidate></form>
         <div class="alert-rules" id="scriptAlertRules"></div>
       </div>

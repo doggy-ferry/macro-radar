@@ -20,6 +20,11 @@ import {
   ALERT_CONFIRMATION_LABELS, ALERT_FREQUENCY_LABELS, SCRIPT_ALERT_STATUS_LABELS, buildAlertEditPatch, parseScriptAlertSourceRef,
   reconcileScriptAlertImport, scriptAlertRuleStatus, selectEvaluableScriptAlerts, shouldBootstrapScriptAlerts,
 } from "./src/scripts/alert-manager.js";
+import {
+  PRICE_ALERT_CONDITION_LABELS, PRICE_ALERT_INDICATOR_LABEL, PRICE_ALERT_STATUS_LABELS, addPriceAlert, buildPriceAlertRule, buildPriceAlertSample,
+  canonicalPriceTarget, editPriceAlertRule, listPriceAlertLines, parsePriceTargetInput, priceAlertRuleStatus, priceAlertRuleView,
+  roundPriceTarget, selectEvaluablePriceAlerts,
+} from "./src/scripts/price-alerts.js";
 
 function sameScriptAlertState(left, right) {
   return Boolean(left && right) && left.version === right.version && left.previousCondition === right.previousCondition
@@ -168,6 +173,10 @@ const state = {
   alertRegistryStorage: { revision: initialAlertRegistry.revision, source: initialAlertRegistry.source, warnings: initialAlertRegistry.warnings },
   alertManagerView: "rules",
   alertEditorId: null,
+  // Unsaved price-alert creation form ({ symbol, timeframe }); null when no creation is in progress.
+  priceAlertDraft: null,
+  // Main-plot price captured by the last right-click, consumed by the "create price alert" menu action.
+  contextPriceAlert: null,
   theme: initialWorkspace.preferences.theme,
   chartType: initialCharts[0].chartType,
   secondaryChartTypes: initialCharts.slice(1).map((chartState) => chartState.chartType),
@@ -560,6 +569,8 @@ function fitCanvas(canvas, context) {
 
 function themeColor(variable) { return getComputedStyle(document.documentElement).getPropertyValue(variable).trim(); }
 function formatPrice(value) { return value >= 10000 ? value.toLocaleString("en-US", { maximumFractionDigits: 1 }) : value.toFixed(value < 10 ? 4 : 2); }
+/** Decimal places formatPrice shows for `value`; used to snap chart-derived prices to the displayed precision. */
+function priceDisplayDecimals(value) { return value >= 10000 ? 1 : value < 10 ? 4 : 2; }
 function indicatorStateForSlot(slot = state.activeChartSlot) { return slot === 0 ? { active: state.activeIndicators, settings: state.indicatorSettings } : { active: state.secondaryIndicators[slot - 1], settings: state.secondaryIndicatorSettings[slot - 1] }; }
 function indicatorSetting(id, slot = state.activeChartSlot) { return indicatorStateForSlot(slot).settings[id] || indicators.find((item) => item.id === id)?.defaults || {}; }
 function indicatorVisible(id, slot = state.activeChartSlot) { return indicatorStateForSlot(slot).active.includes(id) && indicatorSetting(id, slot).visible !== false; }
@@ -939,6 +950,31 @@ function drawDrawingObject(ctx, drawing, metrics) {
   ctx.restore();
 }
 
+// Price-alert lines are cached per registry object and main series; only the cheap expiry check runs per frame.
+let priceAlertLineCache = { registry: null, symbol: null, timeframe: null, lines: [] };
+function mainChartPriceAlertLines() {
+  const cache = priceAlertLineCache;
+  if (cache.registry !== state.alertRegistry || cache.symbol !== state.symbol || cache.timeframe !== state.timeframe) {
+    let lines = [];
+    try { lines = listPriceAlertLines(state.alertRegistry, { symbol: state.symbol, timeframe: state.timeframe }); } catch (error) { console.warn("Northstar price alert lines:", error); }
+    priceAlertLineCache = { registry: state.alertRegistry, symbol: state.symbol, timeframe: state.timeframe, lines };
+  }
+  const now = Date.now();
+  return priceAlertLineCache.lines.filter((line) => line.expiresAt === null || now < line.expiresAt);
+}
+function drawPriceAlertLines(ctx, metrics) {
+  const lines = mainChartPriceAlertLines(); if (!lines.length) return;
+  const { pad, plotHeight, width, yFor } = metrics, color = themeColor("--yellow");
+  ctx.save(); ctx.font = "9px ui-monospace, monospace"; ctx.textAlign = "center";
+  lines.forEach((line) => {
+    const y = Math.round(yFor(line.target)) + .5; if (!(y >= pad.top && y <= pad.top + plotHeight)) return;
+    ctx.strokeStyle = color; ctx.globalAlpha = .5; ctx.lineWidth = 1; ctx.setLineDash([6, 4]);
+    ctx.beginPath(); ctx.moveTo(pad.left, y); ctx.lineTo(width - pad.right, y); ctx.stroke(); ctx.setLineDash([]);
+    ctx.globalAlpha = 1; ctx.fillStyle = themeColor("--panel"); ctx.fillRect(width - pad.right + 1, y - 8, pad.right - 2, 16);
+    ctx.strokeRect(width - pad.right + 1.5, y - 7.5, pad.right - 3, 15); ctx.fillStyle = color; ctx.fillText(formatPrice(line.target), width - pad.right / 2, y + 3);
+  });
+  ctx.restore();
+}
 function drawChart() {
   const rect = fitCanvas(chart, chartCtx); const width = rect.width; const height = rect.height;
   chartCtx.clearRect(0, 0, width, height); drawGrid(chartCtx, width, height);
@@ -999,6 +1035,8 @@ function drawChart() {
   if (state.pendingPoints.length) {
     const pending = state.pendingPoints.map((point) => drawingPointToScreen(point, drawingMetrics)); chartCtx.save(); chartCtx.strokeStyle = themeColor("--accent-strong"); chartCtx.fillStyle = themeColor("--panel"); chartCtx.lineWidth = 1.5; chartCtx.setLineDash([4, 3]); chartCtx.beginPath(); pending.forEach((point, index) => index ? chartCtx.lineTo(point.x, point.y) : chartCtx.moveTo(point.x, point.y)); chartCtx.stroke(); chartCtx.setLineDash([]); pending.forEach((point, index) => { chartCtx.beginPath(); chartCtx.arc(point.x, point.y, 4.5, 0, Math.PI * 2); chartCtx.fill(); chartCtx.stroke(); chartCtx.fillStyle = themeColor("--accent-strong"); chartCtx.font = "8px ui-monospace, monospace"; chartCtx.textAlign = "center"; chartCtx.fillText(String(index + 1), point.x, point.y - 8); chartCtx.fillStyle = themeColor("--panel"); }); chartCtx.restore();
   }
+
+  drawPriceAlertLines(chartCtx, drawingMetrics);
 
   const lastBar = state.data.at(-1), lastY = yFor(lastBar.close), risingNow = lastBar.close >= lastBar.open, liveColor = risingNow ? themeColor("--green") : themeColor("--red");
   if (lastY >= pad.top && lastY <= pad.top + plotHeight) { chartCtx.save(); chartCtx.strokeStyle = liveColor; chartCtx.globalAlpha = .55; chartCtx.setLineDash([2, 3]); chartCtx.beginPath(); chartCtx.moveTo(pad.left, lastY); chartCtx.lineTo(width - pad.right, lastY); chartCtx.stroke(); chartCtx.setLineDash([]); chartCtx.globalAlpha = 1; chartCtx.fillStyle = liveColor; chartCtx.fillRect(width - pad.right, lastY - 10, pad.right, 20); chartCtx.fillStyle = "#fff"; chartCtx.font = "bold 9px ui-monospace, monospace"; chartCtx.textAlign = "center"; chartCtx.fillText(formatPrice(lastBar.close), width - pad.right / 2, lastY + 3); chartCtx.restore(); }
@@ -1541,6 +1579,7 @@ function commitAlertRegistry(next) {
   if (saved.warnings.length) console.warn("Northstar alert registry storage:", saved.warnings);
   if (!saved.ok) { console.warn("Northstar alert registry persist:", saved.error?.message || "unknown error"); return false; }
   state.alertRegistry = next; state.alertRegistryStorage = { revision: saved.revision, source: "canonical", warnings: [] };
+  redraw(); // main-chart price-alert lines follow the active registry
   return true;
 }
 function alertRuleById(id) { return state.alertRegistry.alerts.find((item) => item.id === id) || null; }
@@ -1608,16 +1647,25 @@ function scriptAlertRuleView(alert, asOf) {
 function renderScriptAlertRules() {
   const list = $("#scriptAlertRules"), alerts = state.alertRegistry.alerts, asOf = Date.now();
   const html = alerts.length ? alerts.map((alert) => {
-    const view = scriptAlertRuleView(alert, asOf), id = escapeHtml(alert.id), title = escapeHtml(alert.title);
+    const id = escapeHtml(alert.id), title = escapeHtml(alert.title);
     const expiry = alert.expiresAt === null ? "永不到期" : `到期 ${formatAlertTime(alert.expiresAt)}`;
-    return `<article class="alert-rule" data-status="${view.status}"><div class="alert-rule-main"><div class="alert-rule-head"><strong>${title}</strong><span class="alert-status">${SCRIPT_ALERT_STATUS_LABELS[view.status]}</span></div>`
-      + `<small>${escapeHtml(view.scriptName)} · ${escapeHtml(alert.symbol)} · ${escapeHtml(alert.timeframe)}${view.slot === null ? "" : ` · 导入自图表 ${view.slot + 1}`}</small>`
+    let status, statusLabel, sourceLine;
+    if (alert.kind === "price") {
+      const price = priceAlertRuleView(alert);
+      status = priceAlertRuleStatus(alert, { asOf, symbol: state.symbol, timeframe: state.timeframe, dataReady: mainAlertDataReady() }); statusLabel = PRICE_ALERT_STATUS_LABELS[status];
+      sourceLine = `${PRICE_ALERT_INDICATOR_LABEL} · ${escapeHtml(price ? price.description : "条件无法解析")} · ${escapeHtml(alert.symbol)} · ${escapeHtml(alert.timeframe)} · 主图收盘价`;
+    } else {
+      const view = scriptAlertRuleView(alert, asOf); status = view.status; statusLabel = SCRIPT_ALERT_STATUS_LABELS[view.status];
+      sourceLine = `${escapeHtml(view.scriptName)} · ${escapeHtml(alert.symbol)} · ${escapeHtml(alert.timeframe)}${view.slot === null ? "" : ` · 导入自图表 ${view.slot + 1}`}`;
+    }
+    return `<article class="alert-rule" data-status="${status}" data-kind="${escapeHtml(alert.kind)}"><div class="alert-rule-main"><div class="alert-rule-head"><strong>${title}</strong><span class="alert-status">${statusLabel}</span></div>`
+      + `<small>${sourceLine}</small>`
       + `<small>${ALERT_FREQUENCY_LABELS[alert.frequency]} · ${ALERT_CONFIRMATION_LABELS[alert.confirmation]} · ${expiry}</small></div>`
       + `<div class="alert-rule-actions"><button type="button" class="secondary-button" data-alert-action="toggle" data-alert-id="${id}" aria-label="${alert.enabled ? "暂停" : "恢复"} ${title}">${alert.enabled ? "暂停" : "恢复"}</button>`
       + `<button type="button" class="secondary-button" data-alert-action="duplicate" data-alert-id="${id}" aria-label="复制 ${title}">复制</button>`
       + `<button type="button" class="secondary-button" data-alert-action="edit" data-alert-id="${id}" aria-label="编辑 ${title}">编辑</button>`
       + `<button type="button" class="secondary-button danger-button" data-alert-action="delete" data-alert-id="${id}" aria-label="删除 ${title}">删除</button></div></article>`;
-  }).join("") : `<div class="alert-empty">还没有告警规则。在脚本中写入 <code>alertcondition(条件, "标题", "消息")</code> 并把脚本添加到图表后，点击上方“导入当前图表脚本告警”即可为当前图表的品种和周期创建规则。</div>`;
+  }).join("") : `<div class="alert-empty">还没有告警规则。在脚本中写入 <code>alertcondition(条件, "标题", "消息")</code> 并把脚本添加到图表后，点击上方“导入当前图表脚本告警”即可为当前图表的品种和周期创建规则；也可以在主图价格区域右键选择“在此价格创建告警”。</div>`;
   if (renderScriptAlertRules.lastHtml === html) return;
   // Evaluation re-renders periodically; keep keyboard focus on the same action button.
   const focused = document.activeElement?.closest?.("[data-alert-action]"), focusKey = focused && list.contains(focused) ? [focused.dataset.alertAction, focused.dataset.alertId] : null;
@@ -1664,7 +1712,8 @@ function duplicateAlertRule(id) {
   toast("已复制规则（默认暂停，恢复后从新状态开始）"); renderScriptAlertCenter();
 }
 function deleteAlertRule(id) {
-  const rule = alertRuleById(id); if (!rule || !window.confirm(`删除告警规则“${rule.title}”？之后只能通过“导入当前图表脚本告警”重新创建。`)) return;
+  const rule = alertRuleById(id), recreate = rule?.kind === "price" ? "之后需要在主图右键重新创建。" : "之后只能通过“导入当前图表脚本告警”重新创建。";
+  if (!rule || !window.confirm(`删除告警规则“${rule.title}”？${recreate}`)) return;
   let next;
   try { next = removeAlert(state.alertRegistry, id); } catch (error) { toast(`删除失败：${error.message}`); return; }
   if (!commitAlertRegistry(next)) { toast("删除失败：本地存储不可用，规则未改变"); return; }
@@ -1672,13 +1721,22 @@ function deleteAlertRule(id) {
   if (state.alertEditorId === id) closeAlertEditor();
   toast(`已删除：${rule.title}`); renderScriptAlertCenter(); $("#importScriptAlerts").focus();
 }
-function closeAlertEditor() { state.alertEditorId = null; const editor = $("#scriptAlertEditor"); editor.hidden = true; editor.innerHTML = ""; }
+function closeAlertEditor() { state.alertEditorId = null; state.priceAlertDraft = null; const editor = $("#scriptAlertEditor"); editor.hidden = true; editor.innerHTML = ""; }
 function openAlertEditor(id) {
   const rule = alertRuleById(id); if (!rule) return;
-  state.alertEditorId = id; const editor = $("#scriptAlertEditor"), expiryValue = rule.expiresAt === null ? "" : localDateTimeInputValue(rule.expiresAt);
-  const options = (labels, current) => Object.entries(labels).map(([value, label]) => `<option value="${value}"${value === current ? " selected" : ""}>${label}</option>`).join("");
-  editor.innerHTML = `<div class="alert-editor-head"><strong>编辑告警规则</strong><small>${escapeHtml(rule.symbol)} · ${escapeHtml(rule.timeframe)}</small></div><div class="alert-editor-fields">`
-    + `<label class="setting-field full"><span>标题</span><input name="alertTitle" maxlength="120" value="${escapeHtml(rule.title)}" required></label>`
+  // A price rule whose sourceRef cannot be parsed falls back to the generic editor (title, policy, expiry only).
+  const price = rule.kind === "price" ? priceAlertRuleView(rule) : null;
+  state.alertEditorId = id; state.priceAlertDraft = null;
+  renderAlertEditorForm({ heading: price ? "编辑价格告警" : "编辑告警规则", rule, price: price ? { condition: price.condition, target: price.canonicalTarget } : null });
+}
+function alertOptionsHtml(labels, current) { return Object.entries(labels).map(([value, label]) => `<option value="${escapeHtml(value)}"${value === current ? " selected" : ""}>${escapeHtml(label)}</option>`).join(""); }
+/** Shared rule form. `price` = { condition, target } adds the price fields; title may be empty for new price rules (a default is derived). */
+function renderAlertEditorForm({ heading, rule, price, note = "" }) {
+  const editor = $("#scriptAlertEditor"), expiryValue = rule.expiresAt === null ? "" : localDateTimeInputValue(rule.expiresAt), options = alertOptionsHtml;
+  editor.innerHTML = `<div class="alert-editor-head"><strong>${escapeHtml(heading)}</strong><small>${escapeHtml(rule.symbol)} · ${escapeHtml(rule.timeframe)}</small></div>${note ? `<div class="alert-editor-note">${escapeHtml(note)}</div>` : ""}<div class="alert-editor-fields">`
+    + (price ? `<label class="setting-field"><span>条件</span><select name="alertCondition">${options(PRICE_ALERT_CONDITION_LABELS, price.condition)}</select></label>`
+      + `<label class="setting-field"><span>目标价</span><input name="alertTarget" inputmode="decimal" autocomplete="off" spellcheck="false" maxlength="24" value="${escapeHtml(price.target)}" required></label>` : "")
+    + `<label class="setting-field full"><span>标题</span><input name="alertTitle" maxlength="120" value="${escapeHtml(rule.title)}"${price && !rule.title ? ` placeholder="留空使用默认标题"` : " required"}></label>`
     + `<label class="setting-field full"><span>消息</span><textarea name="alertMessage" maxlength="1000" rows="2">\n${escapeHtml(rule.message)}</textarea></label>`
     + `<label class="setting-field"><span>频率</span><select name="alertFrequency">${options(ALERT_FREQUENCY_LABELS, rule.frequency)}</select></label>`
     + `<label class="setting-field"><span>确认方式</span><select name="alertConfirmation">${options(ALERT_CONFIRMATION_LABELS, rule.confirmation)}</select></label>`
@@ -1686,21 +1744,89 @@ function openAlertEditor(id) {
     + `<label class="setting-field"><span>到期时间（本地）</span><input type="datetime-local" name="alertExpiresAt" value="${expiryValue}" data-original="${expiryValue}"${rule.expiresAt === null ? " disabled" : ""}></label>`
     + `<label class="setting-field boolean-field full"><span>启用</span><input type="checkbox" name="alertEnabled"${rule.enabled ? " checked" : ""}></label></div>`
     + `<div class="alert-editor-error" id="alertEditorError" role="alert"></div>`
-    + `<div class="alert-editor-actions"><button type="button" class="secondary-button" data-alert-editor-cancel>取消</button><button type="submit" class="primary-button">保存规则</button></div>`;
-  editor.hidden = false; editor.elements.alertTitle.focus();
+    + `<div class="alert-editor-actions"><button type="button" class="secondary-button" data-alert-editor-cancel>取消</button><button type="submit" class="primary-button">${state.priceAlertDraft ? "创建告警" : "保存规则"}</button></div>`;
+  editor.hidden = false; (state.priceAlertDraft ? editor.elements.alertTarget : editor.elements.alertTitle).focus();
+}
+/** Opens the creation form for a main-chart price point. Nothing is written until the form is saved. */
+function openPriceAlertCreator(point) {
+  const target = canonicalPriceTarget(point?.price); if (target === null) { toast("该位置的价格无效，无法创建告警"); return; }
+  const lastClose = state.symbol === point.symbol && state.timeframe === point.timeframe ? state.data.at(-1)?.close : undefined;
+  const condition = Number.isFinite(lastClose) && lastClose > point.price ? "crossing_down" : "crossing_up";
+  closeAlertEditor(); setAlertManagerView("rules"); renderScriptAlertCenter();
+  state.priceAlertDraft = { symbol: point.symbol, timeframe: point.timeframe };
+  openModal($("#scriptAlertModal"));
+  renderAlertEditorForm({
+    heading: "新建价格告警",
+    rule: { symbol: point.symbol, timeframe: point.timeframe, title: "", message: "", frequency: "once", confirmation: "immediate", enabled: true, expiresAt: null },
+    price: { condition, target },
+    note: "使用主图已载入 K 线的收盘价评估；仅在本页面打开且主图为该品种和周期时运行，行情为轮询/延迟数据。",
+  });
+  // openModal focuses the first input after a short delay; keep focus on the target price.
+  setTimeout(() => { if (state.priceAlertDraft) $("#scriptAlertEditor").elements.alertTarget?.focus(); }, 40);
+}
+/** Reads the expiry fields; datetime-local has minute precision, so an untouched value keeps the exact stored timestamp. */
+function readAlertEditorExpiry(fields, storedExpiresAt) {
+  if (fields.alertExpiryMode.value !== "at") return { ok: true, value: null };
+  const value = fields.alertExpiresAt.value;
+  if (storedExpiresAt !== null && value === fields.alertExpiresAt.dataset.original) return { ok: true, value: storedExpiresAt };
+  const expiresAt = value ? new Date(value).getTime() : NaN;
+  return Number.isSafeInteger(expiresAt) ? { ok: true, value: expiresAt } : { ok: false, value: null };
+}
+function priceAlertFormValues(fields, fail) {
+  const target = parsePriceTargetInput(fields.alertTarget.value);
+  if (target === null) { fail("目标价必须是大于 0、不超过 1000000000、最多 6 位小数的数字。"); fields.alertTarget.focus(); return null; }
+  return { condition: fields.alertCondition.value, target };
+}
+const priceAlertSaveError = (error) => (error?.code === "DUPLICATE" ? `${error.message}。同一品种、周期、条件和目标价只能创建一条规则；如需副本请使用“复制”。` : `无法保存：${error?.message || "未知错误"}`);
+function savePriceAlertCreator(fields, fail) {
+  const draft = state.priceAlertDraft, price = priceAlertFormValues(fields, fail); if (!price) return;
+  const expiry = readAlertEditorExpiry(fields, null); if (!expiry.ok) { fail("请选择有效的到期时间。"); return; }
+  const now = Date.now(); if (expiry.value !== null && expiry.value <= now) { fail("到期时间必须晚于当前时间。"); return; }
+  // Run the one-time script-alert migration first so saving a price rule never skips it.
+  if (mainAlertDataReady()) maybeBootstrapScriptAlerts();
+  let id;
+  do { id = `price:${now.toString(36)}:${Math.random().toString(36).slice(2, 10)}`; } while (alertRuleById(id) || state.scriptAlertRuntime.has(id));
+  let next;
+  try {
+    next = addPriceAlert(state.alertRegistry, buildPriceAlertRule({
+      id, symbol: draft.symbol, timeframe: draft.timeframe, condition: price.condition, target: price.target, title: fields.alertTitle.value, message: fields.alertMessage.value,
+      frequency: fields.alertFrequency.value, confirmation: fields.alertConfirmation.value, enabled: fields.alertEnabled.checked, expiresAt: expiry.value, now,
+    }));
+  } catch (error) { fail(priceAlertSaveError(error)); return; }
+  if (!commitAlertRegistry(next)) { fail("保存失败：本地存储不可用，规则未创建。"); return; }
+  const created = alertRuleById(id);
+  closeAlertEditor(); $("#importScriptAlerts").focus(); toast(`已创建价格告警：${created?.title || ""}`); renderScriptAlertCenter(); scheduleAlertEvaluation();
+}
+function savePriceAlertEdit(rule, fields, fail) {
+  const price = priceAlertFormValues(fields, fail); if (!price) return;
+  const expiry = readAlertEditorExpiry(fields, rule.expiresAt); if (!expiry.ok) { fail("请选择有效的到期时间。"); return; }
+  let result;
+  try {
+    result = editPriceAlertRule(state.alertRegistry, rule.id, {
+      condition: price.condition, target: price.target, title: fields.alertTitle.value, message: fields.alertMessage.value,
+      frequency: fields.alertFrequency.value, confirmation: fields.alertConfirmation.value, enabled: fields.alertEnabled.checked, expiresAt: expiry.value,
+    }, Date.now());
+  } catch (error) { fail(priceAlertSaveError(error)); return; }
+  if (!result) { closeAlertEditor(); $("#importScriptAlerts").focus(); toast("规则没有变化"); return; }
+  if (!commitAlertRegistry(result.registry)) { fail("保存失败：本地存储不可用，规则未改变。"); return; }
+  // Only after the new registry is saved and active: a changed condition/target starts from fresh edge state.
+  if (result.sourceChanged && state.scriptAlertRuntime.delete(rule.id)) persistScriptAlertRuntime();
+  closeAlertEditor(); $("#importScriptAlerts").focus(); toast(result.sourceChanged ? "价格告警已更新，条件从新状态开始评估" : "告警规则已更新"); renderScriptAlertCenter(); scheduleAlertEvaluation();
 }
 function saveAlertEditor(event) {
   event.preventDefault();
-  const form = event.currentTarget, fields = form.elements, error = $("#alertEditorError"), rule = alertRuleById(state.alertEditorId);
+  const form = event.currentTarget, fields = form.elements, error = $("#alertEditorError");
   const fail = (message) => { error.textContent = message; };
+  if (state.priceAlertDraft) { savePriceAlertCreator(fields, fail); return; }
+  const rule = alertRuleById(state.alertEditorId);
   if (!rule) { fail("该规则已不存在。"); return; }
-  let expiresAt = null;
-  if (fields.alertExpiryMode.value === "at") {
-    const value = fields.alertExpiresAt.value;
-    // datetime-local has minute precision; an untouched value keeps the exact stored timestamp.
-    if (rule.expiresAt !== null && value === fields.alertExpiresAt.dataset.original) expiresAt = rule.expiresAt;
-    else { expiresAt = value ? new Date(value).getTime() : NaN; if (!Number.isSafeInteger(expiresAt)) { fail("请选择有效的到期时间。"); return; } }
+  if (fields.alertCondition) {
+    if (rule.kind !== "price") { fail("规则类型已变化，请关闭后重新编辑。"); return; }
+    savePriceAlertEdit(rule, fields, fail); return;
   }
+  const expiry = readAlertEditorExpiry(fields, rule.expiresAt);
+  if (!expiry.ok) { fail("请选择有效的到期时间。"); return; }
+  const expiresAt = expiry.value;
   const patch = buildAlertEditPatch(rule, { title: fields.alertTitle.value, message: fields.alertMessage.value, frequency: fields.alertFrequency.value, confirmation: fields.alertConfirmation.value, enabled: fields.alertEnabled.checked, expiresAt }, Date.now());
   if (!patch) { closeAlertEditor(); toast("规则没有变化"); return; }
   let next;
@@ -1737,6 +1863,25 @@ function evaluateCustomAlerts() {
       state.scriptAlertLog.unshift({ key: logKey, alertId: alert.id, indicator: definition.name, title: alert.title, message: alert.message, frequency: alert.frequency, confirmation: alert.confirmation, symbol: alert.symbol, timeframe: alert.timeframe, barTime, triggeredAt: outcome.event.triggeredAt });
       state.scriptAlertLog = state.scriptAlertLog.slice(0, 50); logChanged = true; toast(`告警 · ${alert.title}${alert.message ? `：${alert.message}` : ""}`);
     } catch {}
+  });
+  // Price rules: closes of the loaded main series only (immediate = last/previous bar, bar_close = second-last/third-last).
+  let priceRules = [];
+  try { priceRules = selectEvaluablePriceAlerts(state.alertRegistry, { asOf: evaluatedAt, symbol: state.symbol, timeframe: state.timeframe }); }
+  catch (error) { console.warn("Northstar price alert evaluation:", error); }
+  priceRules.forEach(({ alert, source }) => {
+    try {
+      const built = buildPriceAlertSample(alert, state.data, evaluatedAt); if (!built) return;
+      const previous = state.scriptAlertRuntime.get(alert.id);
+      const outcome = evaluateAlert({ id: alert.id, enabled: alert.enabled, frequency: alert.frequency, confirmation: alert.confirmation, expiresAt: alert.expiresAt }, built.sample, previous);
+      if (!sameScriptAlertState(previous, outcome.state)) { state.scriptAlertRuntime.set(alert.id, outcome.state); runtimeChanged = true; }
+      // updatedAt scopes the history guard to the rule revision: an edited condition/target (whose edge state was reset) can log again.
+      const logKey = outcome.event && `${outcome.event.key}@${alert.createdAt}:${alert.updatedAt}`;
+      if (!outcome.event || state.scriptAlertSeen.has(logKey)) return;
+      state.scriptAlertSeen.add(logKey);
+      const detail = `${PRICE_ALERT_CONDITION_LABELS[source.condition]} ${source.canonicalTarget} · 收盘 ${formatPrice(built.currentClose)}`;
+      state.scriptAlertLog.unshift({ key: logKey, alertId: alert.id, indicator: PRICE_ALERT_INDICATOR_LABEL, title: alert.title, message: alert.message ? `${detail} · ${alert.message}` : detail, frequency: alert.frequency, confirmation: alert.confirmation, symbol: alert.symbol, timeframe: alert.timeframe, barTime: built.barTime, triggeredAt: outcome.event.triggeredAt });
+      state.scriptAlertLog = state.scriptAlertLog.slice(0, 50); logChanged = true; toast(`告警 · ${alert.title}${alert.message ? `：${alert.message}` : ""}`);
+    } catch (error) { console.warn("Northstar price alert evaluation:", error); }
   });
   if (runtimeChanged) persistScriptAlertRuntime();
   if (logChanged) localStorage.setItem("northstar.scriptAlertLog", JSON.stringify(state.scriptAlertLog));
@@ -1868,9 +2013,11 @@ window.__northstarDiagnostics = renderDiagnostics;
 function openModal(modal) { modal.hidden = false; setTimeout(() => modal.querySelector("input")?.focus(), 30); }
 function closeModals() { $$(".modal-backdrop").forEach((modal) => modal.hidden = true); }
 function toast(message) { const node = $("#toast"); node.textContent = message; node.classList.add("show"); clearTimeout(toast.timer); toast.timer = setTimeout(() => node.classList.remove("show"), 1800); }
-function closeChartContextMenu() { $("#chartContextMenu").hidden = true; }
-function openChartContextMenu(event, drawing = null) {
+function closeChartContextMenu() { $("#chartContextMenu").hidden = true; state.contextPriceAlert = null; }
+function openChartContextMenu(event, drawing = null, priceAlertPoint = null) {
   const menu = $("#chartContextMenu"); const definition = drawing ? findDrawingTool(drawing.type) : null, slot = state.activeChartSlot;
+  state.contextPriceAlert = drawing ? null : priceAlertPoint;
+  const priceAlertItem = state.contextPriceAlert ? `<button data-context-action="price-alert"><span>◷</span><b>在此价格创建告警</b><kbd>${escapeHtml(formatPrice(state.contextPriceAlert.price))}</kbd></button><div class="context-menu-separator"></div>` : "";
   menu.innerHTML = drawing ? `<div class="context-menu-title">${definition?.name || "绘图对象"}</div>
     <button data-context-action="lock"><span>${drawing.locked ? "▣" : "▢"}</span><b>${drawing.locked ? "解锁对象" : "锁定对象"}</b></button>
     <button data-context-action="clone"><span>⧉</span><b>复制对象</b><kbd>Ctrl+D</kbd></button>
@@ -1878,7 +2025,7 @@ function openChartContextMenu(event, drawing = null) {
     <button data-context-action="forward"><span>↑</span><b>上移一层</b></button><button data-context-action="backward"><span>↓</span><b>下移一层</b></button>
     <button data-context-action="front"><span>⇈</span><b>置于顶层</b></button><button data-context-action="back"><span>⇊</span><b>置于底层</b></button>
     <div class="context-menu-separator"></div><button class="danger" data-context-action="delete"><span>⌫</span><b>删除对象</b><kbd>Del</kbd></button>`
-    : `<div class="context-menu-title">图表 ${slot + 1} · ${activeChartSymbol()}</div><button data-context-action="reset-view"><span>⌗</span><b>复位图表视图</b></button><button data-context-action="realtime"><span>↦</span><b>回到实时</b></button><button data-context-action="reset-price"><span>↕</span><b>恢复自动价格刻度</b></button><div class="context-menu-separator"></div><button data-context-action="toggle-drawings"><span>◉</span><b>${state.drawingsHidden ? "显示全部绘图" : "隐藏全部绘图"}</b></button><button class="danger" data-context-action="clear"><span>⌫</span><b>清除当前图表绘图</b></button>`;
+    : `<div class="context-menu-title">图表 ${slot + 1} · ${activeChartSymbol()}</div>${priceAlertItem}<button data-context-action="reset-view"><span>⌗</span><b>复位图表视图</b></button><button data-context-action="realtime"><span>↦</span><b>回到实时</b></button><button data-context-action="reset-price"><span>↕</span><b>恢复自动价格刻度</b></button><div class="context-menu-separator"></div><button data-context-action="toggle-drawings"><span>◉</span><b>${state.drawingsHidden ? "显示全部绘图" : "隐藏全部绘图"}</b></button><button class="danger" data-context-action="clear"><span>⌫</span><b>清除当前图表绘图</b></button>`;
   menu.hidden = false; const margin = 8, rect = menu.getBoundingClientRect(); menu.style.left = `${Math.max(margin, Math.min(window.innerWidth - rect.width - margin, event.clientX))}px`; menu.style.top = `${Math.max(margin, Math.min(window.innerHeight - rect.height - margin, event.clientY))}px`;
 }
 function resetActiveChartView() {
@@ -1890,7 +2037,8 @@ function goActiveChartRealtime() {
   else { const view = miniView(slot), width = view.end - view.start, end = dataForSymbol(activeChartSymbol(), activeChartTimeframe()).length + REALTIME_MARGIN_BARS; setMiniView(slot, end - width, end, true); }
 }
 function runChartContextAction(action) {
-  const drawing = selectedDrawing(), slot = state.activeChartSlot; closeChartContextMenu();
+  const drawing = selectedDrawing(), slot = state.activeChartSlot, pricePoint = state.contextPriceAlert; closeChartContextMenu();
+  if (action === "price-alert" && pricePoint) openPriceAlertCreator(pricePoint);
   if (action === "lock" && drawing) { const before = drawingSnapshot(slot); drawing.locked = !drawing.locked; commitDrawingChange(before, slot); renderDrawingEditToolbar(); redraw(); toast(drawing.locked ? "对象已锁定" : "对象已解锁"); }
   if (action === "clone") cloneSelectedDrawingObject();
   if (["forward", "backward", "front", "back"].includes(action) && drawing) moveDrawingLayer(drawing.id, action);
@@ -1966,9 +2114,17 @@ chart.addEventListener("dblclick", (event) => {
   setVisibleBars(120); resetPriceScale(); toast("图表视图已复位");
 });
 chart.addEventListener("contextmenu", (event) => {
-  event.preventDefault(); if (!chart._metrics) return; const rect = chart.getBoundingClientRect(); const hit = hitTestDrawing(event.clientX - rect.left, event.clientY - rect.top);
-  if (hit) setSelectedDrawing(hit.drawing.id); else setSelectedDrawing(null); openChartContextMenu(event, hit?.drawing || null);
+  event.preventDefault(); if (!chart._metrics) return; setActiveChartSlot(0); const rect = chart.getBoundingClientRect(); const hit = hitTestDrawing(event.clientX - rect.left, event.clientY - rect.top);
+  if (hit) setSelectedDrawing(hit.drawing.id); else setSelectedDrawing(null); openChartContextMenu(event, hit?.drawing || null, hit ? null : mainPlotPriceAt(event.clientX - rect.left, event.clientY - rect.top));
 });
+/** Price under an empty main price-plot point (not axes, volume band or future-free margins), rounded to the displayed precision; null otherwise. */
+function mainPlotPriceAt(x, y) {
+  const metrics = chart._metrics; if (!metrics || !state.data.length) return null;
+  const { pad, plotWidth, plotHeight, yMin, yMax } = metrics;
+  if (x < pad.left || x > pad.left + plotWidth || y < pad.top || y > pad.top + plotHeight || !(yMax > yMin)) return null;
+  const raw = yMax - (y - pad.top) / plotHeight * (yMax - yMin), price = roundPriceTarget(raw, priceDisplayDecimals(raw));
+  return price === null ? null : { price, symbol: state.symbol, timeframe: state.timeframe };
+}
 chart.addEventListener("click", (event) => {
   if (state.tool === "cursor" || state.drawingsLocked || !chart._metrics) return; const point = eventToDrawingPoint(event);
   const requiredPoints = multiPointRequirements[state.tool];
