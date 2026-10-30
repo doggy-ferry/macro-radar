@@ -221,8 +221,22 @@
       <header><div><small>本地指标库</small><h2 id="indicatorTitle">添加指标</h2></div><button class="close-button" data-close-modal>×</button></header>
       <div class="freedom-note"><span>∞</span><div><strong>指标数量不限</strong><small>全部在你的设备上计算，不设付费墙。</small></div></div>
       <button class="script-entry" id="openScriptEditor"><span>&lt;/&gt;</span><span><strong>指标脚本编辑器</strong><small>编写、运行并保存自己的指标</small></span><b>打开 →</b></button>
+      <button class="script-entry template-entry" id="openIndicatorTemplates"><span>▤</span><span><strong>指标模板</strong><small>保存整套指标、参数、顺序与窗格</small></span><b>管理 →</b></button>
       <input class="modal-search" id="indicatorSearch" placeholder="搜索指标，例如 RSI、均线、布林带…" />
       <div class="indicator-list" id="indicatorList"></div>
+    </section>
+  </div>
+
+  <div class="modal-backdrop" id="indicatorTemplateModal" hidden>
+    <section class="modal indicator-template-modal" role="dialog" aria-modal="true" aria-labelledby="indicatorTemplateTitle">
+      <header><div><small>当前图表 · 本地保存</small><h2 id="indicatorTemplateTitle">指标模板</h2></div><button class="close-button" data-close-modal>×</button></header>
+      <form class="template-create" id="indicatorTemplateForm">
+        <label for="indicatorTemplateName">模板名称</label>
+        <div><input id="indicatorTemplateName" name="name" maxlength="80" autocomplete="off" placeholder="例如：趋势 + 动量" /><button class="secondary-button" id="cancelIndicatorTemplateRename" type="button" hidden>取消</button><button class="primary-button" id="saveIndicatorTemplate" type="submit">保存当前指标</button></div>
+        <small id="indicatorTemplateHint">只保存所选图表的指标、参数、顺序和窗格，不包含标的与周期。</small>
+      </form>
+      <div class="template-list-head"><strong>我的模板</strong><small id="indicatorTemplateCount">0 / 50</small></div>
+      <div class="indicator-template-list" id="indicatorTemplateList"></div>
     </section>
   </div>
 

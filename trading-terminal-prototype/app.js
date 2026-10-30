@@ -28,6 +28,11 @@ import {
 import { addWatchlistEntry, moveWatchlistEntry, removeWatchlistEntry } from "./src/watchlist/watchlist.js";
 import { loadWatchlist, saveWatchlist } from "./src/watchlist/watchlist-storage.js";
 import { escapeWatchlistHtml, selectWatchlistQuotes, watchlistEntryFromSymbol, watchlistQuoteRequest, watchlistRowHtml } from "./src/watchlist/watchlist-view.js";
+import {
+  addIndicatorTemplate, applyIndicatorTemplate, captureIndicatorSnapshot, captureIndicatorTemplate, getIndicatorTemplate,
+  listIndicatorTemplates, removeIndicatorTemplate, renameIndicatorTemplate, replaceIndicatorTemplateSnapshot,
+} from "./src/indicators/indicator-templates.js";
+import { loadIndicatorTemplates, saveIndicatorTemplates } from "./src/indicators/indicator-template-storage.js";
 
 function sameScriptAlertState(left, right) {
   return Boolean(left && right) && left.version === right.version && left.previousCondition === right.previousCondition
@@ -136,7 +141,9 @@ const initialCharts = initialWorkspace.charts;
 const initialScriptAlertRuntime = loadAlertRuntime(localStorage);
 const initialAlertRegistry = loadAlertRegistry(localStorage);
 const initialWatchlist = loadWatchlist(localStorage);
+const initialIndicatorTemplates = loadIndicatorTemplates(localStorage);
 if (initialWatchlist.warnings.length) console.warn("Northstar watchlist recovery:", initialWatchlist.warnings);
+if (initialIndicatorTemplates.warnings.length) console.warn("Northstar indicator template recovery:", initialIndicatorTemplates.warnings);
 if (initialWorkspaceResult.warnings.length) console.warn("Northstar workspace recovery:", initialWorkspaceResult.warnings);
 if (initialScriptAlertRuntime.warnings.length) console.warn("Northstar script alert state recovery:", initialScriptAlertRuntime.warnings);
 if (initialAlertRegistry.warnings.length) console.warn("Northstar alert registry recovery:", initialAlertRegistry.warnings);
@@ -208,6 +215,9 @@ const state = {
   lastMarketUpdate: 0,
   // Ordered, persisted watchlist membership (src/watchlist); replaced only after a successful save.
   watchlist: initialWatchlist.watchlist,
+  indicatorTemplates: initialIndicatorTemplates.library,
+  indicatorTemplateStorage: { revision: initialIndicatorTemplates.revision, source: initialIndicatorTemplates.source, warnings: initialIndicatorTemplates.warnings },
+  indicatorTemplateEditingId: null,
   watchlistEditing: false,
   watchlistSaveError: null,
   // "switch" changes the active chart; "watchlist-add" only adds to the watchlist.
@@ -1319,6 +1329,96 @@ function renderIndicatorStack() {
   renderObjectTree();
 }
 
+function indicatorTemplateId() {
+  return `tpl-${globalThis.crypto?.randomUUID?.() || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`}`;
+}
+function persistIndicatorTemplates(nextLibrary) {
+  const result = saveIndicatorTemplates(localStorage, nextLibrary);
+  if (!result.ok) { toast(result.error?.message || "指标模板保存失败"); return false; }
+  state.indicatorTemplates = result.library;
+  state.indicatorTemplateStorage = { revision: result.revision, source: "canonical", warnings: result.warnings };
+  if (result.warnings.length) console.warn("Northstar indicator template save:", result.warnings);
+  renderIndicatorTemplates();
+  return true;
+}
+function currentIndicatorSnapshot(slot = state.activeChartSlot) {
+  const store = indicatorStateForSlot(slot);
+  return captureIndicatorSnapshot(store.active, store.settings);
+}
+function renderIndicatorTemplates() {
+  const templates = listIndicatorTemplates(state.indicatorTemplates), container = $("#indicatorTemplateList");
+  $("#indicatorTemplateCount").textContent = `${templates.length} / 50`;
+  if (!templates.length) { container.innerHTML = `<div class="template-empty">还没有模板。先在图表上配置指标和参数，再保存当前组合。</div>`; return; }
+  container.innerHTML = templates.map((template) => {
+    const names = template.indicators.map(({ definitionId }) => indicators.find((item) => item.id === definitionId)?.shortName || definitionId).join(" · ");
+    return `<article class="template-row" data-template-row="${escapeHtml(template.id)}"><div class="template-summary"><strong>${escapeHtml(template.name)}</strong><small>${template.indicators.length} 个指标 · ${escapeHtml(names)}</small></div><div class="template-actions"><button type="button" class="template-apply" data-template-action="apply" data-template-id="${escapeHtml(template.id)}">应用</button><button type="button" data-template-action="replace" data-template-id="${escapeHtml(template.id)}">覆盖</button><button type="button" data-template-action="rename" data-template-id="${escapeHtml(template.id)}">重命名</button><button type="button" class="template-delete" data-template-action="delete" data-template-id="${escapeHtml(template.id)}">删除</button></div></article>`;
+  }).join("");
+}
+function openIndicatorTemplateManager() {
+  closeModals(); cancelIndicatorTemplateRename(); renderIndicatorTemplates(); openModal($("#indicatorTemplateModal"));
+}
+function cancelIndicatorTemplateRename() {
+  state.indicatorTemplateEditingId = null; $("#indicatorTemplateName").value = "";
+  $("#saveIndicatorTemplate").textContent = "保存当前指标"; $("#cancelIndicatorTemplateRename").hidden = true;
+  $("#indicatorTemplateHint").textContent = "只保存所选图表的指标、参数、顺序和窗格，不包含标的与周期。";
+}
+function beginIndicatorTemplateRename(template) {
+  state.indicatorTemplateEditingId = template.id; $("#indicatorTemplateName").value = template.name;
+  $("#saveIndicatorTemplate").textContent = "保存名称"; $("#cancelIndicatorTemplateRename").hidden = false;
+  $("#indicatorTemplateHint").textContent = `正在重命名“${template.name}”，不会修改模板内容。`;
+  $("#indicatorTemplateName").focus(); $("#indicatorTemplateName").select();
+}
+function createIndicatorTemplateFromChart(event) {
+  event.preventDefault();
+  const name = $("#indicatorTemplateName").value.trim(), store = indicatorStateForSlot();
+  try {
+    if (state.indicatorTemplateEditingId) {
+      const current = getIndicatorTemplate(state.indicatorTemplates, state.indicatorTemplateEditingId); if (!current) { cancelIndicatorTemplateRename(); return; }
+      const next = renameIndicatorTemplate(state.indicatorTemplates, current.id, name, Date.now());
+      if (persistIndicatorTemplates(next)) { cancelIndicatorTemplateRename(); toast(`模板已重命名为：${name}`); }
+      return;
+    }
+    const template = captureIndicatorTemplate({ id: indicatorTemplateId(), name, now: Date.now(), activeIds: store.active, settingsById: store.settings });
+    if (!persistIndicatorTemplates(addIndicatorTemplate(state.indicatorTemplates, template))) return;
+    $("#indicatorTemplateName").value = ""; toast(`已保存指标模板：${template.name}`);
+  } catch (error) { toast(error?.message || "当前指标无法保存为模板"); }
+}
+function replaceIndicatorState(slot, activeIds, settingsById) {
+  const active = [...activeIds], settings = Object.fromEntries(active.map((id) => [id, structuredClone(settingsById[id])]));
+  if (slot === 0) { state.activeIndicators = active; state.indicatorSettings = settings; }
+  else { state.secondaryIndicators[slot - 1] = active; state.secondaryIndicatorSettings[slot - 1] = settings; }
+}
+function applySavedIndicatorTemplate(id) {
+  const template = getIndicatorTemplate(state.indicatorTemplates, id); if (!template) return;
+  try {
+    const applied = applyIndicatorTemplate(template, indicators.map((item) => item.id));
+    if (!applied.activeIds.length) { toast("模板中的指标当前都不可用，图表未被修改"); return; }
+    const slot = state.activeChartSlot; replaceIndicatorState(slot, applied.activeIds, applied.settingsById); saveIndicatorState(slot);
+    renderIndicatorStack(); renderIndicatorList(); renderObjectTree(); redraw(); if (slot === 0) scheduleAlertEvaluation(); closeModals();
+    toast(applied.warnings.length ? `模板已应用，跳过 ${applied.warnings.length} 个当前不可用指标` : `已应用指标模板：${template.name}`);
+  } catch (error) { toast(error?.message || "指标模板应用失败"); }
+}
+function handleIndicatorTemplateAction(event) {
+  const button = event.target.closest("[data-template-action]"); if (!button) return;
+  const { templateAction: action, templateId: id } = button.dataset, template = getIndicatorTemplate(state.indicatorTemplates, id); if (!template) return;
+  try {
+    if (action === "apply") { applySavedIndicatorTemplate(id); return; }
+    if (action === "replace") {
+      if (!confirm(`用当前图表的指标覆盖“${template.name}”？`)) return;
+      const next = replaceIndicatorTemplateSnapshot(state.indicatorTemplates, id, currentIndicatorSnapshot(), Date.now());
+      if (persistIndicatorTemplates(next)) toast(`已覆盖指标模板：${template.name}`);
+      return;
+    }
+    if (action === "rename") {
+      beginIndicatorTemplateRename(template);
+      return;
+    }
+    if (action === "delete" && confirm(`删除指标模板“${template.name}”？`)) {
+      if (persistIndicatorTemplates(removeIndicatorTemplate(state.indicatorTemplates, id))) toast(`已删除指标模板：${template.name}`);
+    }
+  } catch (error) { toast(error?.message || "指标模板操作失败"); }
+}
+
 function renderIndicatorList(query = "") {
   const filtered = indicators.filter((item) => `${item.name}${item.shortName}${item.id}`.toLowerCase().includes(query.toLowerCase()));
   const store = indicatorStateForSlot(); $("#indicatorList").innerHTML = filtered.map((item) => { const active = store.active.includes(item.id); return `<button class="indicator-item ${active ? "added" : ""}" data-indicator="${item.id}"><span class="indicator-icon">${item.custom ? "&lt;/&gt;" : item.id}</span><span><strong>${escapeHtml(item.name)}</strong><small>${escapeHtml(item.shortName)} ${indicatorParams(item.id)} · ${indicatorPane(item.id) === "main" ? "主图" : "副图"}</small></span>${item.custom ? `<span class="edit-script" data-edit-script="${item.id}">编辑</span>` : ""}<span>${active ? "✓ 已添加" : "＋"}</span></button>`; }).join("");
@@ -2272,6 +2372,10 @@ function updateGlobalToolButtons() {
 }
 
 $("#indicatorButton").addEventListener("click", () => { renderIndicatorList(); openModal($("#indicatorModal")); });
+$("#openIndicatorTemplates").addEventListener("click", openIndicatorTemplateManager);
+$("#indicatorTemplateForm").addEventListener("submit", createIndicatorTemplateFromChart);
+$("#cancelIndicatorTemplateRename").addEventListener("click", cancelIndicatorTemplateRename);
+$("#indicatorTemplateList").addEventListener("click", handleIndicatorTemplateAction);
 $("#openScriptEditor").addEventListener("click", () => openScriptEditor());
 $("#loadScriptExample").addEventListener("click", () => { flushScriptDraft(); setScriptSource(DEFAULT_CUSTOM_SCRIPT); scriptEditorSession.previewVersionId = null; scheduleScriptDraft(); renderScriptHistory(); showScriptDiagnostic("已载入彩色均线告警示例，点击“检查脚本”可先验证。"); });
 $("#scriptSource").addEventListener("input", () => { scheduleScriptDraft(); if (scriptEditorSession.errorLine === null) renderScriptGutter(); else clearScriptErrorLine(); });
