@@ -643,19 +643,27 @@ function subPaneLayout(slot, height, top = 0) {
 }
 function persistSubPaneWeights() { writeWorkspaceKey("northstar.subPaneWeights", JSON.stringify(state.subPaneWeights)); }
 function refreshIndicatorViews(slot) { renderIndicatorStack(); renderObjectTree(); redraw(); if (slot === 0) scheduleAlertEvaluation(); }
-/** Applies `[instanceId, settingsPatch]` pairs to one slot's collection and returns the new collection (nothing is stored). */
-function patchedInstances(slot, patches) {
-  let collection = state.indicatorInstances[slot];
+/** Applies `[instanceId, settingsPatch]` pairs to a collection and returns the new collection (nothing is stored). */
+function patchCollection(collection, patches) {
   for (const [id, patch] of patches) { const instance = collection.instances.find((item) => item.id === id); if (instance) collection = replaceIndicatorInstanceSettings(collection, id, { ...instance.settings, ...patch }); }
   return collection;
 }
-/** Replaces one slot's collection and persists all slots; a rejected change leaves the chart untouched. */
-function commitIndicatorInstances(slot, build) {
-  try { state.indicatorInstances[slot] = typeof build === "function" ? build(state.indicatorInstances[slot]) : build; }
-  catch (error) { console.warn("Northstar indicator change rejected:", error); toast(error?.message || "指标更改无效，已忽略"); return false; }
-  saveIndicatorState(); return true;
+function patchedInstances(slot, patches) { return patchCollection(state.indicatorInstances[slot], patches); }
+/** Transaction: persist the candidate collections first; only a successful save replaces `state.indicatorInstances` (all slots at once). A failed save leaves state and UI untouched. */
+function commitIndicatorSlots(candidate) {
+  if (!saveIndicatorState(candidate)) return false;
+  state.indicatorInstances = candidate; return true;
 }
-function splitIndicatorSubPane(id, slot = state.activeChartSlot) { const instance = indicatorInstance(id, slot); if (!instance) return; if (!commitIndicatorInstances(slot, patchedInstances(slot, [[id, { subPane: defaultSubPaneKey(instance) }]]))) return; refreshIndicatorViews(slot); toast(`${indicatorLabel(id, slot)} 已拆分为独立窗格`); }
+/** Builds a candidate for one slot from the current state (never mutating it) and commits it transactionally. */
+function commitIndicatorInstances(slot, build) {
+  let candidate;
+  try {
+    const next = typeof build === "function" ? build(state.indicatorInstances[slot]) : build;
+    candidate = state.indicatorInstances.map((collection, index) => (index === slot ? next : collection));
+  } catch (error) { console.warn("Northstar indicator change rejected:", error); toast(error?.message || "指标更改无效，已忽略"); return false; }
+  return commitIndicatorSlots(candidate);
+}
+function commitIndicatorOrder(slot, orderedIds) { return commitIndicatorInstances(slot, (collection) => reorderInstances(collection, orderedIds)); }function splitIndicatorSubPane(id, slot = state.activeChartSlot) { const instance = indicatorInstance(id, slot); if (!instance) return; if (!commitIndicatorInstances(slot, patchedInstances(slot, [[id, { subPane: defaultSubPaneKey(instance) }]]))) return; refreshIndicatorViews(slot); toast(`${indicatorLabel(id, slot)} 已拆分为独立窗格`); }
 function mergeIndicatorSubPane(id, slot = state.activeChartSlot) {
   const groups = subPaneGroups(slot), currentIndex = groups.findIndex((group) => group.ids.includes(id)); if (currentIndex <= 0) return; const current = groups[currentIndex], target = groups[currentIndex - 1];
   if (!commitIndicatorInstances(slot, patchedInstances(slot, current.ids.map((itemId) => [itemId, { subPane: target.key }])))) return; refreshIndicatorViews(slot); toast(`已与上方窗格合并`);
@@ -668,8 +676,8 @@ function setIndicatorPane(id, pane, slot = state.activeChartSlot) {
   if (!commitIndicatorInstances(slot, patchedInstances(slot, [[id, patch]]))) return; refreshIndicatorViews(slot); toast(`${indicatorLabel(id, slot)} 已移动到${pane === "main" ? "主图" : "独立副图窗格"}`);
 }
 /** Persists all four slots into the canonical workspace (indicatorInstances only); legacy northstar.* keys are left untouched for rollback. */
-function saveIndicatorState() {
-  const result = saveShellInstances(localStorage, state.indicatorInstances);
+function saveIndicatorState(candidate = state.indicatorInstances) {
+  const result = saveShellInstances(localStorage, candidate);
   if (!result.ok) { console.warn("Northstar indicator instance save failed:", result.error); toast("指标布局保存失败：本地存储不可用或空间不足，刷新后可能丢失"); }
   return result.ok;
 }
@@ -1230,10 +1238,10 @@ function updateLayoutUI() {
 function setChartLayout(layout) { if (!["single", "split-v", "split-h", "grid"].includes(layout)) return; state.chartLayout = layout; writeWorkspaceKey("northstar.chartLayout", layout); $("#layoutMenu").hidden = true; updateLayoutUI(); setTimeout(redraw, 40); toast(`图表布局：${$(`#layoutMenu [data-layout="${layout}"] b`)?.textContent || layout}`); }
 function cycleMiniSymbol(slot) { const index = slot - 1, current = state.secondarySymbols[index], currentIndex = Math.max(0, symbols.findIndex((item) => item.code === current)), occupied = new Set([state.symbol, ...state.secondarySymbols.filter((_, itemIndex) => itemIndex !== index)]); let next = current; for (let offset = 1; offset <= symbols.length; offset++) { const candidate = symbols[(currentIndex + offset) % symbols.length].code; if (!occupied.has(candidate)) { next = candidate; break; } } state.secondarySymbols[index] = next; setPriceStateForSlot(slot, 1, 0, true); writeWorkspaceKey("northstar.secondarySymbols", JSON.stringify(state.secondarySymbols)); drawMiniCharts(); loadMarketDataForSlot(slot, true); toast(`图表 ${slot + 1}：${next}`); }
 function promoteMiniChart(slot) {
-  const index = slot - 1, targetSymbol = state.secondarySymbols[index]; if (!targetSymbol) return; const previousSymbol = state.symbol, previousTimeframe = state.timeframe, previousView = { start: state.viewStart, end: state.viewEnd }, previousChartType = state.chartType, previousPriceState = priceStateForSlot(0), previousDrawings = state.drawings, targetTimeframe = state.chartsLinked ? state.timeframe : (state.secondaryTimeframes[index] || "1D"), targetView = { ...miniView(slot) }, targetChartType = chartTypeForSlot(slot), targetPriceState = priceStateForSlot(slot), targetDrawings = state.secondaryDrawings[index];
+  const index = slot - 1, targetSymbol = state.secondarySymbols[index]; if (!targetSymbol) return; if (!commitIndicatorSlots(state.indicatorInstances.map((collection, position) => (position === 0 ? state.indicatorInstances[slot] : position === slot ? state.indicatorInstances[0] : collection)))) return; const previousSymbol = state.symbol, previousTimeframe = state.timeframe, previousView = { start: state.viewStart, end: state.viewEnd }, previousChartType = state.chartType, previousPriceState = priceStateForSlot(0), previousDrawings = state.drawings, targetTimeframe = state.chartsLinked ? state.timeframe : (state.secondaryTimeframes[index] || "1D"), targetView = { ...miniView(slot) }, targetChartType = chartTypeForSlot(slot), targetPriceState = priceStateForSlot(slot), targetDrawings = state.secondaryDrawings[index];
   state.secondarySymbols[index] = previousSymbol; state.secondaryTimeframes[index] = previousTimeframe; state.symbol = targetSymbol; state.timeframe = targetTimeframe; state.data = dataForSymbol(state.symbol, state.timeframe); state.selectedDrawingId = null;
   state.chartType = targetChartType; state.secondaryChartTypes[index] = previousChartType; setPriceStateForSlot(0, targetPriceState.scale, targetPriceState.offset); setPriceStateForSlot(slot, previousPriceState.scale, previousPriceState.offset, true);
-  [state.indicatorInstances[0], state.indicatorInstances[slot]] = [state.indicatorInstances[slot], state.indicatorInstances[0]]; [state.subPaneWeights[0], state.subPaneWeights[slot]] = [state.subPaneWeights[slot], state.subPaneWeights[0]]; saveIndicatorState(); persistSubPaneWeights();
+  [state.subPaneWeights[0], state.subPaneWeights[slot]] = [state.subPaneWeights[slot], state.subPaneWeights[0]]; persistSubPaneWeights();
   state.drawings = targetDrawings; state.secondaryDrawings[index] = previousDrawings; [state.drawingHistories[0], state.drawingHistories[slot]] = [state.drawingHistories[slot], state.drawingHistories[0]]; persistDrawings(0); persistDrawings(slot);
   if (state.chartsLinked) { const sharedScale = targetPriceState.scale, sharedOffset = targetPriceState.offset; resetViewState(); setPriceStateForSlot(0, sharedScale, sharedOffset); } else { const mainView = clampView(targetView.start, targetView.end); state.viewStart = mainView.start; state.viewEnd = mainView.end; state.secondaryViews[index] = clampMiniView(previousView.start, previousView.end); persistSecondaryViews(); updateViewportStatus(); }
   writeWorkspaceKey("northstar.symbol", state.symbol); writeWorkspaceKey("northstar.timeframe", state.timeframe); writeWorkspaceKey("northstar.chartType", state.chartType); writeWorkspaceKey("northstar.secondaryChartTypes", JSON.stringify(state.secondaryChartTypes)); writeWorkspaceKey("northstar.secondarySymbols", JSON.stringify(state.secondarySymbols)); writeWorkspaceKey("northstar.secondaryTimeframes", JSON.stringify(state.secondaryTimeframes));
@@ -1391,11 +1399,11 @@ function renderIndicatorStack() {
     handle.addEventListener("pointerdown", (event) => { if (event.button !== 0) return; state.indicatorPointerDrag = { id: row.dataset.indicatorRow, changed: false }; row.classList.add("dragging"); row.setPointerCapture?.(event.pointerId); event.preventDefault(); });
     row.addEventListener("pointermove", (event) => {
       const drag = state.indicatorPointerDrag; if (!drag) return; const target = document.elementFromPoint(event.clientX, event.clientY)?.closest("[data-indicator-row]"); $$(".indicator-row").forEach((item) => item.classList.toggle("drag-target", item === target && item.dataset.indicatorRow !== drag.id)); if (!target || target.dataset.indicatorRow === drag.id) return;
-      const current = state.indicatorInstances[0].instances.map((item) => item.id), next = current.filter((id) => id !== drag.id), targetIndex = next.indexOf(target.dataset.indicatorRow); next.splice(targetIndex < 0 ? next.length : targetIndex, 0, drag.id);
+      const current = drag.order ?? state.indicatorInstances[0].instances.map((item) => item.id), next = current.filter((id) => id !== drag.id), targetIndex = next.indexOf(target.dataset.indicatorRow); next.splice(targetIndex < 0 ? next.length : targetIndex, 0, drag.id);
       if (next.every((id, index) => id === current[index])) return;
-      try { state.indicatorInstances[0] = reorderInstances(state.indicatorInstances[0], next); drag.changed = true; } catch (error) { console.warn("Northstar indicator reorder rejected:", error); }
+      drag.order = next; drag.changed = true;
     });
-    const finishIndicatorPointerDrag = (event) => { const drag = state.indicatorPointerDrag; if (!drag) return; state.indicatorPointerDrag = null; row.releasePointerCapture?.(event.pointerId); if (drag.changed) { saveIndicatorState(); renderIndicatorStack(); redraw(); toast("指标顺序已更新"); } else $$(".indicator-row").forEach((item) => item.classList.remove("dragging", "drag-target")); };
+    const finishIndicatorPointerDrag = (event) => { const drag = state.indicatorPointerDrag; if (!drag) return; state.indicatorPointerDrag = null; row.releasePointerCapture?.(event.pointerId); if (drag.changed) { const committed = commitIndicatorOrder(0, drag.order); renderIndicatorStack(); if (committed) { redraw(); toast("指标顺序已更新"); } } else $$(".indicator-row").forEach((item) => item.classList.remove("dragging", "drag-target")); };
     row.addEventListener("pointerup", finishIndicatorPointerDrag); row.addEventListener("pointercancel", finishIndicatorPointerDrag);
   });
   renderObjectTree();
@@ -1761,21 +1769,25 @@ function saveScriptEditor() {
   const versionNote = commit.created ? `新版本 ${commit.version.id}${previewId ? `（由 ${previewId} 恢复）` : ""}` : "内容未变化，未新增版本";
   showScriptDiagnostic(`保存成功：${compiled.meta.title} · ${versionNote}`, "success");
   definition.defaults = { ...definition.defaults, ...Object.fromEntries(compiled.meta.inputs.map((input) => [`input_${input.key}`, input.defaultValue])) };
-  // Every existing copy of the script (in every slot) gains newly declared inputs; copies keep their own values.
-  for (let slot = 0; slot < 4; slot++) {
-    const missing = state.indicatorInstances[slot].instances.filter((instance) => instance.definitionId === definition.id).map((instance) => [instance.id, Object.fromEntries(compiled.meta.inputs.map((input) => [`input_${input.key}`, input.defaultValue]).filter(([key]) => !(key in instance.settings)))]).filter(([, patch]) => Object.keys(patch).length);
-    if (missing.length) commitIndicatorInstances(slot, patchedInstances(slot, missing));
-  }
-  if (!state.indicatorInstances[state.activeChartSlot].instances.some((instance) => instance.definitionId === definition.id)) commitIndicatorInstances(state.activeChartSlot, (collection) => appendDefinitionInstance(collection, definition, nextIndicatorInstanceId()));
-  saveIndicatorState(); renderIndicatorStack(); renderObjectTree(); redraw(); scheduleAlertEvaluation(); closeModals(); toast(`${compiled.meta.title} 已保存并添加到图表 · ${versionNote}`);
-}
-function deleteScriptEditor() {
+  // Every existing copy of the script (in every slot) gains newly declared inputs; copies keep their own values. One transaction for all slots.
+  let candidate;
+  try {
+    candidate = state.indicatorInstances.map((collection) => {
+      const missing = collection.instances.filter((instance) => instance.definitionId === definition.id).map((instance) => [instance.id, Object.fromEntries(compiled.meta.inputs.map((input) => [`input_${input.key}`, input.defaultValue]).filter(([key]) => !(key in instance.settings)))]).filter(([, patch]) => Object.keys(patch).length);
+      return missing.length ? patchCollection(collection, missing) : collection;
+    });
+    const activeSlot = state.activeChartSlot;
+    if (!candidate[activeSlot].instances.some((instance) => instance.definitionId === definition.id)) candidate[activeSlot] = appendDefinitionInstance(candidate[activeSlot], definition, nextIndicatorInstanceId());
+  } catch (error) { showScriptDiagnostic(`脚本已保存，但图表指标未更新：${error?.message || error}`, "error"); return; }
+  if (!commitIndicatorSlots(candidate)) { showScriptDiagnostic("脚本已保存，但图表指标未能保存到本地存储，图表保持不变。", "error"); return; }
+  renderIndicatorStack(); renderObjectTree(); redraw(); scheduleAlertEvaluation(); closeModals(); toast(`${compiled.meta.title} 已保存并添加到图表 · ${versionNote}`);
+}function deleteScriptEditor() {
   const id = state.scriptTargetId, definition = indicators.find((item) => item.id === id && item.custom); if (!definition || !window.confirm(`删除自定义指标“${definition.name}”？`)) return;
-  const nextScripts = customIndicatorScripts.filter((item) => item.id !== id);
-  if (!persistCustomIndicatorScripts(nextScripts)) { showScriptDiagnostic("删除失败：本地存储不可用或空间不足，脚本和图表均未改变。", "error"); return; }
+  const nextScripts = customIndicatorScripts.filter((item) => item.id !== id), previousInstances = state.indicatorInstances;
+  let candidate; try { candidate = previousInstances.map((collection) => createIndicatorInstanceCollection(collection.instances.filter((instance) => instance.definitionId !== id))); } catch (error) { showScriptDiagnostic(`删除失败：${error?.message || error}`, "error"); return; }
+  if (!commitIndicatorSlots(candidate)) { showScriptDiagnostic("删除失败：本地存储不可用或空间不足，脚本和图表均未改变。", "error"); return; }
+  if (!persistCustomIndicatorScripts(nextScripts)) { commitIndicatorSlots(previousInstances); showScriptDiagnostic("删除失败：本地存储不可用或空间不足，脚本和图表均未改变。", "error"); return; }
   customIndicatorScripts.splice(0, customIndicatorScripts.length, ...nextScripts); const definitionIndex = indicators.findIndex((item) => item.id === id); if (definitionIndex >= 0) indicators.splice(definitionIndex, 1);
-  for (let slot = 0; slot < 4; slot++) state.indicatorInstances[slot] = createIndicatorInstanceCollection(state.indicatorInstances[slot].instances.filter((instance) => instance.definitionId !== id));
-  saveIndicatorState();
   cancelScriptDraft(); clearDraft(localStorage, id);
   state.scriptTargetId = null; renderIndicatorStack(); renderIndicatorList(); renderObjectTree(); redraw(); scheduleAlertEvaluation(); closeModals(); toast("自定义指标脚本已删除");
 }

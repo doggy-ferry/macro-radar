@@ -48,9 +48,10 @@ function syntheticBars(count = 400) {
 }
 
 let promptAnswer = null;
+let failWrites = false; // simulates a full / unavailable localStorage
 Object.assign(globalThis, {
   document: new Proxy({}, { get: (_, key) => (key === "addEventListener" ? noop : key === "hidden" ? false : key === "querySelectorAll" ? () => [] : key === "querySelector" ? (selector) => stub(selector) : stub()), set: () => true }),
-  localStorage: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) },
+  localStorage: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => { if (failWrites) throw new Error("QuotaExceededError"); store.set(k, String(v)); }, removeItem: (k) => store.delete(k) },
   window: new Proxy(globalThis, { get: (t, k) => (k === "prompt" ? () => promptAnswer : k === "confirm" ? () => true : k === "addEventListener" ? noop : k === "devicePixelRatio" ? 1 : t[k]) }),
   location: { search: "", href: "http://x/", hash: "", origin: "http://x" },
   getComputedStyle: () => ({ getPropertyValue: () => "#fff" }),
@@ -70,7 +71,7 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "northstar-shell-"));
 let bootCount = 0;
 async function boot() {
   const source = fs.readFileSync(path.join(root, "app.js"), "utf8").replaceAll('from "./src/', `from "${pathToFileURL(root).href}/src/`)
-    + "\nglobalThis.__t = { state, miniCharts, drawMiniChart, indicatorPane, indicatorPlots, indicatorSetting, commitIndicatorInstances, patchedInstances, addIndicatorInstanceToSlot, duplicateIndicatorInstanceInSlot, renameIndicatorInstanceInSlot, removeIndicatorInstanceFromSlot, toggleIndicatorVisibility, setIndicatorPane, applySavedIndicatorTemplate, promoteMiniChart, selectSymbol, selectTimeframe, setChartLayout, setChartType, persistDrawings, scriptAlertCandidatesForSlot, scriptAlertSource };\n";
+    + "\nglobalThis.__t = { state, miniCharts, drawMiniChart, indicatorPane, indicatorPlots, indicatorSetting, commitIndicatorInstances, patchedInstances, addIndicatorInstanceToSlot, duplicateIndicatorInstanceInSlot, renameIndicatorInstanceInSlot, removeIndicatorInstanceFromSlot, toggleIndicatorVisibility, setIndicatorPane, applySavedIndicatorTemplate, promoteMiniChart, indicators, commitIndicatorOrder, deleteScriptEditor, selectSymbol, selectTimeframe, setChartLayout, setChartType, persistDrawings, scriptAlertCandidatesForSlot, scriptAlertSource };\n";
   const file = path.join(tmp, `app-${bootCount += 1}.mjs`);
   fs.writeFileSync(file, source);
   await import(pathToFileURL(file).href);
@@ -226,4 +227,57 @@ test("script alerts: copies of one custom script resolve to their own instance s
   assert.equal(resolve(copy.id), null);
   assert.equal(resolve("script-1"), 5, "removing a copy leaves legacy refs working");
   assert.deepEqual(errors.filter((e) => !e.includes("template skipped")), []);
+});
+test("a failed save leaves state and slot collections untouched for every instance write path", async () => {
+  store.clear(); errors.length = 0;
+  const source = 'indicator("T", overlay=true)\nlen = input("周期", 5, min=1, max=100)\nfast = ema(close, len)\nplot(fast, "#ffffff", 1.5, "line")';
+  store.set("northstar.customIndicatorScripts", JSON.stringify([{ id: "script-1", title: "T", source }]));
+  store.set("northstar.indicators", JSON.stringify(["MA20", "RSI", "script-1"]));
+  store.set("northstar.indicatorSettings", "{}");
+  store.set("northstar.secondaryIndicators", JSON.stringify([["VOL"], [], []]));
+  const app = await boot();
+  const { captureInstanceTemplate } = await import(`${pathToFileURL(root).href}/src/indicators/indicator-template-instances.js`);
+  const { snapshotsFromCollection, addInstanceTemplate } = await import(`${pathToFileURL(root).href}/src/indicators/instance-shell.js`);
+  app.state.indicatorTemplates = addInstanceTemplate(app.state.indicatorTemplates, captureInstanceTemplate({ id: "tpl-x", name: "x", now: 1, snapshots: snapshotsFromCollection(app.state.indicatorInstances[0]) }));
+
+  const slotsBefore = app.state.indicatorInstances, perSlotBefore = [...slotsBefore], jsonBefore = JSON.stringify(slotsBefore);
+  const symbolBefore = [app.state.symbol, [...app.state.secondarySymbols]];
+  const assertUntouched = (label) => {
+    assert.equal(app.state.indicatorInstances, slotsBefore, `${label}: state array replaced`);
+    app.state.indicatorInstances.forEach((collection, slot) => assert.equal(collection, perSlotBefore[slot], `${label}: slot ${slot} replaced`));
+    assert.equal(JSON.stringify(app.state.indicatorInstances), jsonBefore, `${label}: content changed`);
+  };
+
+  failWrites = true;
+  errors.length = 0;
+  const attempts = [
+    ["add", () => app.addIndicatorInstanceToSlot("MA20", 0)],
+    ["duplicate", () => app.duplicateIndicatorInstanceInSlot("legacy:MA20", 0)],
+    ["rename", () => { promptAnswer = "新名称"; app.renameIndicatorInstanceInSlot("legacy:MA20", 0); }],
+    ["remove", () => app.removeIndicatorInstanceFromSlot("legacy:MA20", 0)],
+    ["visibility", () => app.toggleIndicatorVisibility("legacy:MA20", 0)],
+    ["pane move", () => app.setIndicatorPane("legacy:MA20", "sub", 0)],
+    ["settings", () => assert.equal(app.commitIndicatorInstances(0, app.patchedInstances(0, [["legacy:MA20", { period: 7 }]])), false)],
+    ["reorder", () => assert.equal(app.commitIndicatorOrder(0, ["script-1", "legacy:RSI", "legacy:MA20"].map((id) => (id === "script-1" ? "legacy:script-1" : id))), false)],
+    ["template apply", () => { app.state.activeChartSlot = 1; app.applySavedIndicatorTemplate("tpl-x"); app.state.activeChartSlot = 0; }],
+    ["slot exchange", () => app.promoteMiniChart(1)],
+    ["script delete", () => { app.state.scriptTargetId = "script-1"; app.deleteScriptEditor(); }],
+  ];
+  for (const [label, run] of attempts) {
+    run();
+    assertUntouched(label);
+  }
+  assert.deepEqual([app.state.symbol, [...app.state.secondarySymbols]], symbolBefore, "a failed exchange aborts before touching other state");
+  assert.ok(app.indicators.some((item) => item.id === "script-1"), "a failed script delete keeps the definition");
+  assert.ok(errors.filter((e) => e.includes("instance save failed")).length >= 8, "failures were reported");
+  assert.equal(errors.some((e) => e.startsWith("uncaught") || e.startsWith("unhandledRejection")), false);
+
+  // Control: once storage works again the same operation commits and persists.
+  failWrites = false; errors.length = 0;
+  app.addIndicatorInstanceToSlot("MA20", 0);
+  assert.notEqual(app.state.indicatorInstances, slotsBefore);
+  assert.equal(app.state.indicatorInstances[0].instances.length, 4);
+  assert.equal(JSON.parse(store.get(WORKSPACE_KEY)).workspace.charts[0].indicatorInstances.instances.length, 4);
+  app.promoteMiniChart(1);
+  assert.deepEqual(app.state.indicatorInstances[1].instances.map((i) => i.definitionId), ["MA20", "RSI", "script-1", "MA20"], "exchange commits once storage recovers");
 });
