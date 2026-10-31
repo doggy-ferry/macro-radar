@@ -168,3 +168,19 @@ test("no legacy keys and no workspace yields defaults without writing", () => {
   assert.equal(result.workspace.charts[0].symbol, "NVDA");
   assert.deepEqual(result.workspace.charts.slice(1).map((chart) => chart.symbol), ["QQQ", "SPY", "TSLA"]);
 });
+
+test("schema-0 migration keeps legacy indicator fields and invents no instances", () => {
+  const fixture = legacyFixture();
+  const storage = createMemoryStorage(fixture);
+  const { workspace } = loadWorkspace(storage);
+  for (const chart of workspace.charts) assert.equal("indicatorInstances" in chart, false);
+  assert.deepEqual(workspace.charts[0].indicators, ["MA20", "RSI"]);
+  assert.deepEqual(workspace.charts[1].indicators, ["VOL"]);
+  assert.deepEqual(workspace.charts[2].indicators, []);
+  assert.deepEqual(workspace.charts[3].indicators, ["MACD"]);
+  workspace.charts[1].indicatorSettings.VOL.visible = true;
+  assert.deepEqual(workspace.charts[2].indicatorSettings, {});
+  assert.equal(JSON.parse(storage.map.get("northstar.secondaryIndicatorSettings"))[0].VOL.visible, false);
+  assert.equal(storage.map.has("northstar.indicatorInstances"), false);
+  for (const [key, value] of Object.entries(fixture)) assert.equal(storage.map.get(key), value, key);
+});

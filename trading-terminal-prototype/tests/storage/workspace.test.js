@@ -222,3 +222,122 @@ test("slot state stays isolated after load", () => {
   assert.deepEqual(workspace.charts[2].indicatorSettings, {});
   assert.notEqual(workspace.charts[1].view, workspace.charts[2].view);
 });
+
+const ma = (id, period, subPane, extra = {}) => ({ id, definitionId: "MA", name: `MA ${period}`, settings: { period, color: "#f3b23f", visible: true, pane: subPane ? "sub" : "main", ...(subPane ? { subPane } : {}), ...extra } });
+const collection = (...instances) => ({ version: 1, instances });
+
+test("two MA instances with different ids, periods and panes round-trip in one slot", () => {
+  const workspace = createDefaultWorkspace();
+  workspace.charts[1].indicatorInstances = collection(ma("i-a", 10), ma("i-b", 50, "pane-x", { futureStyle: { dash: [2, 2] } }), ma("i-c", 20));
+  delete workspace.charts[1].indicators;
+  delete workspace.charts[1].indicatorSettings;
+  const storage = createMemoryStorage();
+  assert.equal(saveWorkspace(storage, workspace).ok, true);
+  const loaded = loadWorkspace(storage);
+  assert.deepEqual(loaded.warnings, []);
+  const chart = loaded.workspace.charts[1];
+  assert.deepEqual(chart.indicatorInstances, workspace.charts[1].indicatorInstances);
+  assert.deepEqual(chart.indicatorInstances.instances.map((item) => item.id), ["i-a", "i-b", "i-c"]);
+  assert.deepEqual(chart.indicatorInstances.instances.map((item) => item.definitionId), ["MA", "MA", "MA"]);
+  assert.deepEqual(chart.indicatorInstances.instances[1].settings.futureStyle, { dash: [2, 2] });
+  assert.equal("indicators" in chart, false);
+  assert.equal("indicatorSettings" in chart, false);
+});
+
+test("valid instances win over coexisting legacy fields with deterministic warnings", () => {
+  const workspace = createDefaultWorkspace();
+  workspace.charts[0].indicatorInstances = collection(ma("i-a", 10));
+  const first = normalizeWorkspace(JSON.parse(JSON.stringify(workspace)));
+  const second = normalizeWorkspace(JSON.parse(JSON.stringify(workspace)));
+  const chart = first.workspace.charts[0];
+  assert.equal("indicators" in chart, false);
+  assert.equal("indicatorSettings" in chart, false);
+  assert.deepEqual(chart.indicatorInstances.instances.map((item) => item.id), ["i-a"]);
+  assert.deepEqual(first.warnings, [
+    "charts[0].indicators: legacy field ignored, charts[0].indicatorInstances takes precedence",
+    "charts[0].indicatorSettings: legacy field ignored, charts[0].indicatorInstances takes precedence",
+  ]);
+  assert.deepEqual(second, first);
+});
+
+test("corrupt indicatorInstances fails alone and falls back to legacy fields", () => {
+  const corrupt = [
+    collection(ma("dup", 10), ma("dup", 20)),
+    { version: 2, instances: [] },
+    { version: 1, instances: [{ id: "x", definitionId: "MA", name: "", settings: {} }] },
+    "nope",
+    null,
+  ];
+  for (const bad of corrupt) {
+    const workspace = createDefaultWorkspace();
+    workspace.charts[2].symbol = "BTC-USD";
+    workspace.charts[2].timeframe = "1h";
+    workspace.charts[2].futureChart = { keep: true };
+    workspace.charts[2].indicators = ["RSI"];
+    workspace.charts[2].indicatorSettings = { RSI: { length: 14 } };
+    workspace.charts[2].indicatorInstances = bad;
+    const { workspace: out, warnings } = normalizeWorkspace(JSON.parse(JSON.stringify(workspace)));
+    const chart = out.charts[2];
+    assert.equal("indicatorInstances" in chart, false);
+    assert.deepEqual(chart.indicators, ["RSI"]);
+    assert.deepEqual(chart.indicatorSettings, { RSI: { length: 14 } });
+    assert.deepEqual([chart.symbol, chart.timeframe, chart.futureChart], ["BTC-USD", "1h", { keep: true }]);
+    assert.ok(warnings.some((item) => item.startsWith("charts[2].indicatorInstances: invalid indicator instances")), JSON.stringify(bad));
+    assert.deepEqual(out.charts[3], createDefaultWorkspace().charts[3]);
+  }
+  const noLegacy = createDefaultWorkspace();
+  noLegacy.charts[1].indicatorInstances = "bad";
+  delete noLegacy.charts[1].indicators;
+  assert.deepEqual(normalizeWorkspace(noLegacy).workspace.charts[1].indicators, []);
+});
+
+test("four chart slots never share instance or settings references", () => {
+  const shared = collection(ma("i-a", 10), ma("i-b", 20));
+  const workspace = createDefaultWorkspace();
+  for (const chart of workspace.charts) chart.indicatorInstances = shared;
+  const { workspace: out } = normalizeWorkspace(workspace);
+  out.charts[0].indicatorInstances.instances[0].settings.period = 99;
+  out.charts[0].indicatorInstances.instances.pop();
+  assert.equal(shared.instances[0].settings.period, 10);
+  assert.equal(shared.instances.length, 2);
+  for (let slot = 1; slot < 4; slot++) {
+    assert.equal(out.charts[slot].indicatorInstances.instances.length, 2);
+    assert.equal(out.charts[slot].indicatorInstances.instances[0].settings.period, 10);
+    assert.notEqual(out.charts[slot].indicatorInstances, out.charts[0].indicatorInstances);
+    assert.notEqual(out.charts[slot].indicatorInstances.instances[0].settings, out.charts[1 + (slot % 3)].indicatorInstances.instances[0].settings);
+  }
+});
+
+test("normalization does not mutate frozen input and never collapses repeated definitions or duplicate ids", () => {
+  const input = JSON.parse(JSON.stringify(createDefaultWorkspace()));
+  input.charts[1].indicatorInstances = collection(ma("i-a", 10), ma("i-b", 10));
+  const deepFreeze = (value) => { if (value && typeof value === "object") { Object.freeze(value); Object.values(value).forEach(deepFreeze); } return value; };
+  const before = JSON.stringify(input);
+  const { workspace } = normalizeWorkspace(deepFreeze(input));
+  assert.equal(JSON.stringify(input), before);
+  assert.equal(workspace.charts[1].indicatorInstances.instances.length, 2);
+
+  const dup = normalizeWorkspace({ charts: [{}, {}, { indicatorInstances: collection(ma("same", 10), ma("same", 20)) }] });
+  assert.equal("indicatorInstances" in dup.workspace.charts[2], false);
+  assert.ok(dup.warnings.some((item) => item.includes("DUPLICATE_ID")));
+});
+
+test("legacy-only workspaces keep their original shape with no instance field", () => {
+  const { workspace, warnings } = normalizeWorkspace(JSON.parse(JSON.stringify(createDefaultWorkspace())));
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(workspace.charts[0].indicators, ["MA20", "MA50", "VOL", "RSI"]);
+  for (const chart of workspace.charts) assert.equal("indicatorInstances" in chart, false);
+});
+
+test("staged recovery carries indicator instances through promotion", () => {
+  const older = createDefaultWorkspace();
+  const newer = createDefaultWorkspace();
+  newer.charts[3].indicatorInstances = collection(ma("i-a", 10), ma("i-b", 30, "pane-1"));
+  delete newer.charts[3].indicators;
+  delete newer.charts[3].indicatorSettings;
+  const storage = createMemoryStorage({ [WORKSPACE_KEY]: envelope(older, 3), [STAGED_KEY]: envelope(newer, 4) });
+  const result = loadWorkspace(storage);
+  assert.equal(result.source, "staged");
+  assert.deepEqual(result.workspace.charts[3].indicatorInstances, newer.charts[3].indicatorInstances);
+  assert.deepEqual(JSON.parse(storage.map.get(WORKSPACE_KEY)).workspace.charts[3].indicatorInstances, newer.charts[3].indicatorInstances);
+});

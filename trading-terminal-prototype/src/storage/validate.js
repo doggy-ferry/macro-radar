@@ -14,6 +14,10 @@ import {
   createDefaultChart,
   createDefaultWorkspace,
 } from "./schema.js";
+import {
+  normalizeIndicatorInstanceCollection,
+  serializeIndicatorInstanceCollection,
+} from "../indicators/indicator-instances.js";
 
 const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const MAX_DEPTH = 32;
@@ -187,19 +191,48 @@ function normalizeView(value, fallback, path, warnings) {
   return invalid(warnings, path, value, fallback);
 }
 
-const CHART_KEYS = new Set(["symbol", "timeframe", "chartType", "indicators", "indicatorSettings", "drawings", "subPaneWeights", "view", "priceScale", "priceOffset"]);
+const CHART_KEYS = new Set(["symbol", "timeframe", "chartType", "indicators", "indicatorSettings", "indicatorInstances", "drawings", "subPaneWeights", "view", "priceScale", "priceOffset"]);
+
+/**
+ * Validates `indicatorInstances` with the strict Package A contract. Returns a
+ * detached, mutable canonical copy, or null (with a path warning) on failure so
+ * the caller can fall back to the legacy fields.
+ */
+function normalizeIndicatorInstances(value, path, warnings) {
+  if (value === undefined) return null;
+  try {
+    return JSON.parse(serializeIndicatorInstanceCollection(normalizeIndicatorInstanceCollection(value)));
+  } catch (error) {
+    const code = typeof error?.code === "string" ? error.code : "INVALID_COLLECTION";
+    let detail = "";
+    try { detail = typeof error?.details?.path === "string" ? ` at ${error.details.path}` : Number.isInteger(error?.details?.index) ? ` at instances[${error.details.index}]` : ""; } catch { /* ignore */ }
+    warnings.push(`${path}: invalid indicator instances (${code}${detail}), falling back to legacy indicator fields`);
+    return null;
+  }
+}
 
 function normalizeChart(input, slot, warnings) {
   const path = `charts[${slot}]`;
   const defaults = createDefaultChart(slot);
   if (input === undefined) return defaults;
   if (!isPlainObject(input)) { warnings.push(`${path}: chart slot is not an object, using defaults`); return defaults; }
+  const instances = normalizeIndicatorInstances(input.indicatorInstances, `${path}.indicatorInstances`, warnings);
+  if (instances) {
+    // Cutover: the instance collection is the single source of truth.
+    for (const key of ["indicators", "indicatorSettings"]) {
+      if (input[key] !== undefined) warnings.push(`${path}.${key}: legacy field ignored, ${path}.indicatorInstances takes precedence`);
+    }
+  }
   const chart = {
     symbol: pickSymbol(input.symbol, defaults.symbol, `${path}.symbol`, warnings),
     timeframe: pickEnum(input.timeframe, TIMEFRAMES, defaults.timeframe, `${path}.timeframe`, warnings),
     chartType: pickEnum(input.chartType, CHART_TYPES, defaults.chartType, `${path}.chartType`, warnings),
-    indicators: normalizeStringList(input.indicators, defaults.indicators, `${path}.indicators`, warnings),
-    indicatorSettings: normalizeObjectMap(input.indicatorSettings, `${path}.indicatorSettings`, warnings, acceptSettings),
+    ...(instances
+      ? { indicatorInstances: instances }
+      : {
+        indicators: normalizeStringList(input.indicators, defaults.indicators, `${path}.indicators`, warnings),
+        indicatorSettings: normalizeObjectMap(input.indicatorSettings, `${path}.indicatorSettings`, warnings, acceptSettings),
+      }),
     drawings: normalizeDrawings(input.drawings, `${path}.drawings`, warnings),
     subPaneWeights: normalizeObjectMap(input.subPaneWeights, `${path}.subPaneWeights`, warnings, acceptWeight),
     view: normalizeView(input.view, defaults.view, `${path}.view`, warnings),
