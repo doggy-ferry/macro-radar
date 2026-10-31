@@ -1845,7 +1845,7 @@ function scriptAlertCandidatesForSlot(slot, { includeHidden = true } = {}) {
     scripts++;
     try {
       cachedCompileCustomScript(definition.source, data, instance.settings).alerts.forEach((declaration, declarationIndex) => candidates.push({
-        // New rules carry the instance id; migrated `legacy:` instances keep the definition id so pre-existing rules stay identical.
+        // New rules always carry the instance id (migrated `legacy:` ids included); only pre-cutover definition-id refs use the resolver fallback.
         scriptId: scriptAlertSourceId(instance), slot, declarationIndex, symbol, timeframe,
         declaration: { title: declaration.title, message: declaration.message, frequency: declaration.frequency, confirmation: declaration.confirmation },
       }));

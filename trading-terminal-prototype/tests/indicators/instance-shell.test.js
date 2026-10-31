@@ -277,12 +277,13 @@ test("calculation cache key ignores display names and instance identity", () => 
   assert.notEqual(calculationCacheKey("SMA", params), calculationCacheKey("EMA", params));
 });
 
-test("script alert sources: new refs carry the instance id; legacy instances keep the definition id", () => {
+test("script alert sources: every new ref carries the instance id, migrated `legacy:` ids included", () => {
   const slot0 = createIndicatorInstanceCollection([
     { id: "legacy:script-1", definitionId: "script-1", name: "S", settings: { input_len: 5 } },
     { id: "ind-copy", definitionId: "script-1", name: "S2", settings: { input_len: 9 } },
   ]);
-  assert.deepEqual(slot0.instances.map(scriptAlertSourceId), ["script-1", "ind-copy"]);
+  assert.deepEqual(slot0.instances.map(scriptAlertSourceId), ["legacy:script-1", "ind-copy"]);
+  assert.ok(slot0.instances.every((instance) => scriptAlertSourceId(instance) !== instance.definitionId), "never a definition-bound ref");
 });
 
 test("script alert resolver: instance id first, other slots next, then legacy definition id; unknown refs are null", () => {
@@ -303,4 +304,18 @@ test("script alert resolver: instance id first, other slots next, then legacy de
   assert.deepEqual(settings({ slot: 2, scriptId: "script-1" }), null, "definition fallback never crosses slots");
   assert.equal(resolveScriptAlertInstance(collections, { slot: 0, scriptId: "ind-gone" }), null);
   assert.equal(resolveScriptAlertInstance(collections, null), null);
+});
+
+test("a newly imported alert on a migrated instance stays bound through duplicate and reorder; an old definition-id ref falls back", () => {
+  let slot0 = createIndicatorInstanceCollection([{ id: "legacy:script-1", definitionId: "script-1", name: "S", settings: { input_len: 5 } }]);
+  const newRef = { slot: 0, scriptId: scriptAlertSourceId(slot0.instances[0]) }, oldRef = { slot: 0, scriptId: "script-1" };
+  assert.equal(newRef.scriptId, "legacy:script-1");
+  slot0 = duplicateInstance(slot0, "legacy:script-1", "ind-copy");
+  slot0 = replaceIndicatorInstanceSettings(slot0, "ind-copy", { input_len: 13 });
+  slot0 = reorderInstances(slot0, ["ind-copy", "legacy:script-1"]);
+  const len = (ref) => { const hit = resolveScriptAlertInstance([slot0, slot0, slot0, slot0], ref); return hit && [hit.via, hit.instance.id, hit.instance.settings.input_len]; };
+  assert.deepEqual(len(newRef), ["instance", "legacy:script-1", 5], "new rule still targets the instance it was imported on");
+  // Old pre-cutover ref: resolved only by the definition fallback (first copy of that definition in the slot).
+  assert.deepEqual(len(oldRef), ["definition", "ind-copy", 13]);
+  assert.equal(resolveScriptAlertInstance([createIndicatorInstanceCollection([]), slot0, slot0, slot0], oldRef), null);
 });

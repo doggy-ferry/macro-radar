@@ -8,6 +8,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { WORKSPACE_KEY } from "../../src/storage/index.js";
 import { encodeScriptAlertSourceRef } from "../../src/scripts/alert-manager.js";
+import { reorderInstances } from "../../src/indicators/instance-shell.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const store = new Map();
@@ -180,6 +181,12 @@ test("settings changed after an indicator edit write through to the canonical wo
   const persisted = JSON.parse(store.get(WORKSPACE_KEY)).workspace;
   assert.deepEqual([persisted.charts[0].symbol, persisted.charts[0].timeframe, persisted.layout.chartLayout, persisted.charts[0].drawings.length], ["TSLA", "1W", "grid", 1], "tampered legacy mirrors never refresh canonical");
 
+  // Launch-time no-op suppression: relaunching with no user change must not bump the canonical revision.
+  const revision = () => JSON.parse(store.get(WORKSPACE_KEY)).revision;
+  const settledRevision = revision();
+  app = await boot();
+  assert.equal(revision(), settledRevision, "an unchanged relaunch does not rewrite canonical");
+
   // A later indicator edit must not revert the earlier non-indicator changes either.
   app.addIndicatorInstanceToSlot("RSI", 0);
   app = await boot();
@@ -203,14 +210,20 @@ test("script alerts: copies of one custom script resolve to their own instance s
 
   const scan = app.scriptAlertCandidatesForSlot(0);
   assert.equal(scan.failed, 0);
-  assert.deepEqual(scan.candidates.map((c) => c.scriptId), ["script-1", copy.id], "legacy instance keeps its definition id; the copy carries its instance id");
+  assert.deepEqual(scan.candidates.map((c) => c.scriptId), ["legacy:script-1", copy.id], "every new rule carries its instance id, migrated ids included");
   const resolve = (scriptId) => { const hit = app.scriptAlertSource({ sourceRef: encodeScriptAlertSourceRef({ scriptId, slot: 0, declarationIndex: 0 }) }); return hit.definition && hit.settings[inputKey]; };
   assert.equal(resolve(copy.id), 13, "instance ref uses that copy's settings");
-  assert.equal(resolve("legacy:script-1"), original.settings[inputKey]);
-  assert.equal(resolve("script-1"), original.settings[inputKey], "legacy definition-id ref falls back to the slot's first copy");
+  assert.equal(resolve("legacy:script-1"), 5);
+
+  // A newly imported alert on the migrated instance stays bound after reorder; an old definition-id ref only falls back.
+  app.commitIndicatorInstances(0, reorderInstances(app.state.indicatorInstances[0], [copy.id, "legacy:script-1"]));
+  assert.equal(resolve("legacy:script-1"), 5, "new rule did not retarget after reorder");
+  assert.equal(resolve("script-1"), 13, "pre-cutover definition-id ref falls back to the slot's first copy");
+  app.commitIndicatorInstances(0, reorderInstances(app.state.indicatorInstances[0], ["legacy:script-1", copy.id]));
+  assert.equal(resolve("script-1"), 5);
   assert.equal(resolve("ind-missing"), null, "deleted instances report a missing source");
   app.removeIndicatorInstanceFromSlot(copy.id, 0);
   assert.equal(resolve(copy.id), null);
-  assert.equal(resolve("script-1"), original.settings[inputKey], "removing a copy leaves legacy refs working");
+  assert.equal(resolve("script-1"), 5, "removing a copy leaves legacy refs working");
   assert.deepEqual(errors.filter((e) => !e.includes("template skipped")), []);
 });

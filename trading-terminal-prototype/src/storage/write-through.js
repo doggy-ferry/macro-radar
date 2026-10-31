@@ -61,35 +61,45 @@ function perSecondary(ws, values, field) {
 /** 壳层可写入的旧键（含义与 LEGACY_KEYS 中的工作区字段一一对应；指标键由 indicatorInstances 取代）。 */
 export const WRITE_THROUGH_KEYS = Object.freeze(Object.keys(FIELD_WRITERS));
 
+/** 键序无关的稳定序列化，用于比较变更前后的工作区内容。 */
+function stableStringify(value) {
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  if (Array.isArray(value)) return `[${value.map((item) => stableStringify(item)).join(",")}]`;
+  return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${stableStringify(value[key])}`).join(",")}}`;
+}
+
 /**
  * 读取最新规范工作区，应用 mutate(workspace)，再保存。mutate 直接修改传入的副本。
- * @returns {{ ok: boolean, error: string|null, warnings: string[] }}
+ * 变更前后内容相同则不保存（不增加 revision、不重写存储），changed 为 false。
+ * @returns {{ ok: boolean, changed: boolean, error: string|null, warnings: string[] }}
  */
 export function updateCanonicalWorkspace(storage, mutate) {
   try {
     const loaded = loadWorkspace(storage, { persistMigration: false });
+    const before = stableStringify(loaded.workspace);
     mutate(loaded.workspace);
+    if (stableStringify(loaded.workspace) === before) return { ok: true, changed: false, error: null, warnings: [...loaded.warnings] };
     const saved = saveWorkspace(storage, loaded.workspace);
-    return { ok: saved.ok, error: saved.error, warnings: [...loaded.warnings, ...saved.warnings] };
+    return { ok: saved.ok, changed: saved.ok, error: saved.error, warnings: [...loaded.warnings, ...saved.warnings] };
   } catch (error) {
-    return { ok: false, error: String(error?.message ?? error), warnings: [] };
+    return { ok: false, changed: false, error: String(error?.message ?? error), warnings: [] };
   }
 }
-
 /**
  * 与旧 localStorage.setItem(key, text) 同形的写入：text 是壳层原本写入旧键的字符串。
- * 先写规范工作区；成功后再把 text 镜像到旧键（尽力而为，失败不影响结果）。
- * @returns {{ ok: boolean, error: string|null, mirrored: boolean }}
+ * 先写规范工作区（内容未变化时跳过保存）；成功后再把 text 镜像到旧键（尽力而为，失败不影响结果），
+ * 因此兼容镜像在无变更时依然保持最新。
+ * @returns {{ ok: boolean, changed: boolean, error: string|null, mirrored: boolean }}
  */
 export function writeThroughWorkspace(storage, key, text) {
   const writer = FIELD_WRITERS[key];
-  if (!writer) return { ok: false, error: `未映射的工作区键 ${String(key)}`, mirrored: false };
+  if (!writer) return { ok: false, changed: false, error: `未映射的工作区键 ${String(key)}`, mirrored: false };
   const [parse, apply] = writer;
   let value;
-  try { value = parse(String(text)); } catch (error) { return { ok: false, error: `值无法解析：${String(error?.message ?? error)}`, mirrored: false }; }
+  try { value = parse(String(text)); } catch (error) { return { ok: false, changed: false, error: `值无法解析：${String(error?.message ?? error)}`, mirrored: false }; }
   const result = updateCanonicalWorkspace(storage, (workspace) => apply(workspace, value));
-  if (!result.ok) return { ok: false, error: result.error, mirrored: false };
+  if (!result.ok) return { ok: false, changed: false, error: result.error, mirrored: false };
   let mirrored = true;
   try { storage.setItem(key, String(text)); } catch { mirrored = false; }
-  return { ok: true, error: null, mirrored };
+  return { ok: true, changed: result.changed, error: null, mirrored };
 }

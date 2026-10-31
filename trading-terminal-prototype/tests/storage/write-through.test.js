@@ -92,7 +92,40 @@ test("failures are returned, not thrown; legacy mirror is skipped when the canon
   assert.equal(writeThroughWorkspace(createMemoryStorage(), "northstar.unknown", "x").ok, false);
   assert.equal(writeThroughWorkspace(createMemoryStorage(), "northstar.drawings", "{not json").ok, false);
   const mirrorFails = createMemoryStorage({}, { failSet: (key) => key.startsWith("northstar.") && !key.includes("workspace") });
-  assert.deepEqual(writeThroughWorkspace(mirrorFails, "northstar.symbol", "AMD"), { ok: true, error: null, mirrored: false });
+  assert.deepEqual(writeThroughWorkspace(mirrorFails, "northstar.symbol", "AMD"), { ok: true, changed: true, error: null, mirrored: false });
   assert.equal(canonical(mirrorFails).workspace.charts[0].symbol, "AMD");
   assert.equal(updateCanonicalWorkspace(createMemoryStorage(), () => { throw new Error("boom"); }).ok, false);
+});
+
+const revisionOf = (storage) => JSON.parse(storage.getItem(WORKSPACE_KEY)).revision;
+
+test("no-op writes skip saveWorkspace (no revision bump, no rewrite) but still refresh the legacy mirror", () => {
+  const storage = createMemoryStorage();
+  assert.equal(writeThroughWorkspace(storage, "northstar.symbol", "AMD").changed, true);
+  const revision = revisionOf(storage), raw = storage.getItem(WORKSPACE_KEY);
+  storage.writes.length = 0;
+  storage.setItem("northstar.symbol", "STALE"); storage.writes.length = 0;
+  const same = writeThroughWorkspace(storage, "northstar.symbol", "AMD");
+  assert.deepEqual([same.ok, same.changed, same.mirrored], [true, false, true]);
+  assert.equal(revisionOf(storage), revision);
+  assert.equal(storage.getItem(WORKSPACE_KEY), raw, "canonical bytes untouched");
+  assert.deepEqual(storage.writes, ["northstar.symbol"], "only the compatibility mirror was written");
+  assert.equal(storage.getItem("northstar.symbol"), "AMD");
+  // Equal content in a different key order / re-serialized form is still a no-op.
+  const views = JSON.stringify([{ start: 10, end: 90 }, { start: 20, end: 100 }, { start: 30, end: 110 }]);
+  assert.equal(writeThroughWorkspace(storage, "northstar.secondaryViews", views).changed, true);
+  const afterViews = revisionOf(storage);
+  assert.equal(writeThroughWorkspace(storage, "northstar.secondaryViews", JSON.stringify([{ end: 90, start: 10 }, { end: 100, start: 20 }, { end: 110, start: 30 }])).changed, false);
+  assert.equal(revisionOf(storage), afterViews);
+  assert.equal(writeThroughWorkspace(storage, "northstar.secondaryViews", JSON.stringify([{ start: 11, end: 90 }, { start: 20, end: 100 }, { start: 30, end: 110 }])).changed, true);
+  assert.equal(revisionOf(storage), afterViews + 1);
+});
+
+test("a no-op write on a legacy-only profile does not create the canonical workspace but keeps the mirror", () => {
+  const storage = createMemoryStorage({ "northstar.symbol": "QQQ" });
+  const result = writeThroughWorkspace(storage, "northstar.symbol", "QQQ");
+  assert.deepEqual([result.ok, result.changed], [true, false]);
+  assert.equal(storage.map.has(WORKSPACE_KEY), false);
+  assert.equal(writeThroughWorkspace(storage, "northstar.symbol", "SPY").changed, true);
+  assert.equal(storage.map.has(WORKSPACE_KEY), true);
 });

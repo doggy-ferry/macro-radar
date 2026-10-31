@@ -158,13 +158,14 @@ export function saveShellInstances(storage, collections) {
 }
 
 /**
- * 脚本告警来源：新规则的 sourceRef.scriptId 携带所选指标实例 id。迁移实例（`legacy:<definitionId>`）
- * 继续使用 definitionId，使升级前已导入的规则 id、边沿状态和 sourceRef 保持不变。
+ * 脚本告警来源：新导入规则的 sourceRef.scriptId 始终是所选指标实例的 id，包括迁移实例
+ * （`legacy:<definitionId>`）。规则因此绑定到具体实例，复制或重排后不会改指向。
+ * 升级前已导入的、以 definitionId 为 scriptId 的旧规则只通过 resolveScriptAlertInstance 的回退兼容，
+ * 新规则从不生成 definitionId 引用。
  */
 export function scriptAlertSourceId(instance) {
-  return instance.id.startsWith(LEGACY_PREFIX) ? instance.definitionId : instance.id;
+  return instance.id;
 }
-
 /**
  * 解析脚本告警来源：先按实例 id（ref.slot 优先，其次其余槽位，因为主 / 副图交换会移动实例），
  * 再回退到旧的 definitionId 引用（ref.slot 中第一个该定义的实例）。找不到返回 null。
