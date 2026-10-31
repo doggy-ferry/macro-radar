@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { WORKSPACE_KEY } from "../../src/storage/index.js";
+import { encodeScriptAlertSourceRef } from "../../src/scripts/alert-manager.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const store = new Map();
@@ -68,7 +69,7 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "northstar-shell-"));
 let bootCount = 0;
 async function boot() {
   const source = fs.readFileSync(path.join(root, "app.js"), "utf8").replaceAll('from "./src/', `from "${pathToFileURL(root).href}/src/`)
-    + "\nglobalThis.__t = { state, miniCharts, drawMiniChart, indicatorPane, indicatorPlots, indicatorSetting, commitIndicatorInstances, patchedInstances, addIndicatorInstanceToSlot, duplicateIndicatorInstanceInSlot, renameIndicatorInstanceInSlot, removeIndicatorInstanceFromSlot, toggleIndicatorVisibility, setIndicatorPane, applySavedIndicatorTemplate, promoteMiniChart };\n";
+    + "\nglobalThis.__t = { state, miniCharts, drawMiniChart, indicatorPane, indicatorPlots, indicatorSetting, commitIndicatorInstances, patchedInstances, addIndicatorInstanceToSlot, duplicateIndicatorInstanceInSlot, renameIndicatorInstanceInSlot, removeIndicatorInstanceFromSlot, toggleIndicatorVisibility, setIndicatorPane, applySavedIndicatorTemplate, promoteMiniChart, selectSymbol, selectTimeframe, setChartLayout, setChartType, persistDrawings, scriptAlertCandidatesForSlot, scriptAlertSource };\n";
   const file = path.join(tmp, `app-${bootCount += 1}.mjs`);
   fs.writeFileSync(file, source);
   await import(pathToFileURL(file).href);
@@ -77,14 +78,16 @@ async function boot() {
 }
 const snapshot = (collection) => JSON.stringify(collection);
 
-test("shell cutover: mini-chart render, instance edits, canonical persistence and slot isolation", async (t) => {
-  t.after(() => { console.warn = realWarn; fs.rmSync(tmp, { recursive: true, force: true }); });
+test.after(() => { console.warn = realWarn; fs.rmSync(tmp, { recursive: true, force: true }); });
+
+test("shell cutover: mini-chart render, instance edits, canonical persistence and slot isolation", async () => {
   const legacy = { "northstar.indicators": JSON.stringify(["MA20", "VOL", "RSI"]), "northstar.indicatorSettings": JSON.stringify({ MA20: { period: 33 }, RSI: { pane: "sub", subPane: "pane-RSI" } }), "northstar.symbol": "AMD", "northstar.secondaryIndicators": JSON.stringify([["MA50", "RSI"], [], []]) };
   for (const [key, value] of Object.entries(legacy)) store.set(key, value);
 
   let app = await boot();
   assert.deepEqual(app.state.indicatorInstances[0].instances.map((i) => i.id), ["legacy:MA20", "legacy:VOL", "legacy:RSI"]);
-  assert.equal(store.has(WORKSPACE_KEY), false, "no write before the first edit");
+  assert.equal(app.state.indicatorInstances[0].instances.length, 3, "legacy state migrated in memory");
+  assert.ok(!store.has(WORKSPACE_KEY) || JSON.parse(store.get(WORKSPACE_KEY)).workspace.charts.every((chart) => !chart.indicatorInstances), "startup (e.g. view resets) never fabricates instance state before the first edit");
 
   // Regression: the mini-chart summary path (previously read a removed `.active` field) must render.
   recorded.clear();
@@ -147,5 +150,67 @@ test("shell cutover: mini-chart render, instance edits, canonical persistence an
   // Slot exchange rewrites non-indicator legacy keys (symbol, timeframe...) by design; the indicator keys must stay frozen.
   for (const key of ["northstar.indicators", "northstar.indicatorSettings", "northstar.secondaryIndicators"]) assert.equal(store.get(key), legacy[key], `${key} still untouched`);
 
+  assert.deepEqual(errors.filter((e) => !e.includes("template skipped")), []);
+});
+
+test("settings changed after an indicator edit write through to the canonical workspace and survive reload", async () => {
+  store.clear(); errors.length = 0;
+  store.set("northstar.symbol", "NVDA"); store.set("northstar.timeframe", "1D"); store.set("northstar.chartLayout", "single");
+  store.set("northstar.indicators", JSON.stringify(["MA20"])); store.set("northstar.indicatorSettings", "{}");
+  let app = await boot();
+  assert.equal(app.state.symbol, "NVDA");
+  app.addIndicatorInstanceToSlot("MA50", 0); // first edit creates the canonical workspace
+  assert.equal(store.has(WORKSPACE_KEY), true);
+
+  app.selectSymbol("TSLA");
+  app.selectTimeframe("1W");
+  app.setChartLayout("grid");
+  app.setChartType("line");
+  app.state.drawings.push({ id: "d1", type: "trend", p1: { time: 1700000000000, price: 100 }, p2: { time: 1700500000000, price: 110 }, symbol: "TSLA", timeframe: "1W" });
+  app.persistDrawings(0);
+  const instances = JSON.stringify(app.state.indicatorInstances[0]);
+
+  // Tamper with the legacy mirrors: canonical must win and never be refreshed from them.
+  store.set("northstar.symbol", "SPY"); store.set("northstar.timeframe", "1m"); store.set("northstar.chartLayout", "single");
+  store.set("northstar.drawings", "[]");
+  app = await boot();
+  assert.deepEqual([app.state.symbol, app.state.timeframe, app.state.chartLayout, app.state.chartType], ["TSLA", "1W", "grid", "line"]);
+  assert.deepEqual(app.state.drawings.map((d) => d.id), ["d1"]);
+  assert.equal(JSON.stringify(app.state.indicatorInstances[0]), instances);
+  const persisted = JSON.parse(store.get(WORKSPACE_KEY)).workspace;
+  assert.deepEqual([persisted.charts[0].symbol, persisted.charts[0].timeframe, persisted.layout.chartLayout, persisted.charts[0].drawings.length], ["TSLA", "1W", "grid", 1], "tampered legacy mirrors never refresh canonical");
+
+  // A later indicator edit must not revert the earlier non-indicator changes either.
+  app.addIndicatorInstanceToSlot("RSI", 0);
+  app = await boot();
+  assert.deepEqual([app.state.symbol, app.state.timeframe, app.state.chartLayout, app.state.drawings.length], ["TSLA", "1W", "grid", 1]);
+  assert.deepEqual(errors.filter((e) => !e.includes("template skipped")), []);
+});
+
+test("script alerts: copies of one custom script resolve to their own instance settings; legacy definition refs still work", async () => {
+  store.clear(); errors.length = 0;
+  const source = 'indicator("T", overlay=true)\nlen = input("周期", 5, min=1, max=100)\nfast = ema(close, len)\nplot(fast, "#ffffff", 1.5, "line")\nalertcondition(crossover(close, fast), "上穿", "m")';
+  store.set("northstar.customIndicatorScripts", JSON.stringify([{ id: "script-1", title: "T", source }]));
+  store.set("northstar.indicators", JSON.stringify(["script-1"])); store.set("northstar.indicatorSettings", "{}");
+  const app = await boot();
+  const inputKey = "input_len";
+  assert.equal(app.state.indicatorInstances[0].instances[0].id, "legacy:script-1");
+  app.commitIndicatorInstances(0, app.patchedInstances(0, [["legacy:script-1", { [inputKey]: 5 }]]));
+  app.duplicateIndicatorInstanceInSlot("legacy:script-1", 0);
+  const original = app.state.indicatorInstances[0].instances[0], copy = app.state.indicatorInstances[0].instances[1];
+  assert.equal(copy.settings[inputKey], 5, "duplicate copies the complete settings");
+  app.commitIndicatorInstances(0, app.patchedInstances(0, [[copy.id, { [inputKey]: 13 }]]));
+
+  const scan = app.scriptAlertCandidatesForSlot(0);
+  assert.equal(scan.failed, 0);
+  assert.deepEqual(scan.candidates.map((c) => c.scriptId), ["script-1", copy.id], "legacy instance keeps its definition id; the copy carries its instance id");
+  const resolve = (scriptId) => { const hit = app.scriptAlertSource({ sourceRef: encodeScriptAlertSourceRef({ scriptId, slot: 0, declarationIndex: 0 }) }); return hit.definition && hit.settings[inputKey]; };
+  assert.equal(resolve(copy.id), 13, "instance ref uses that copy's settings");
+  assert.equal(resolve("legacy:script-1"), original.settings[inputKey]);
+  assert.equal(resolve("script-1"), original.settings[inputKey], "legacy definition-id ref falls back to the slot's first copy");
+  assert.equal(resolve("ind-missing"), null, "deleted instances report a missing source");
+  app.removeIndicatorInstanceFromSlot(copy.id, 0);
+  assert.equal(resolve(copy.id), null);
+  assert.equal(resolve("script-1"), original.settings[inputKey], "removing a copy leaves legacy refs working");
   assert.deepEqual(errors.filter((e) => !e.includes("template skipped")), []);
 });

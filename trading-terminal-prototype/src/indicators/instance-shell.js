@@ -21,7 +21,7 @@ import {
 import {
   applyInstanceTemplate, captureInstanceSnapshots, normalizeInstanceTemplateLibrary,
 } from "./indicator-template-instances.js";
-import { loadWorkspace, saveWorkspace } from "../storage/index.js";
+import { updateCanonicalWorkspace } from "../storage/write-through.js";
 
 export const SHELL_SLOT_COUNT = 4;
 
@@ -144,18 +144,41 @@ export function patchWorkspaceInstances(workspace, collections) {
 }
 
 /**
- * 把 4 个槽位的实例集合持久化进规范工作区。从不抛错；失败时返回 ok:false。
+ * 把 4 个槽位的实例集合持久化进规范工作区（与其余字段共用 write-through）。从不抛错；失败时返回 ok:false。
  * 首次保存（只有旧键时）会创建规范工作区；旧 northstar.* 键保持不变。
  */
 export function saveShellInstances(storage, collections) {
+  if (!Array.isArray(collections) || collections.length !== SHELL_SLOT_COUNT) return { ok: false, error: "需要 4 个图表槽的实例集合" };
   try {
-    if (!Array.isArray(collections) || collections.length !== SHELL_SLOT_COUNT) return { ok: false, error: "需要 4 个图表槽的实例集合" };
-    const loaded = loadWorkspace(storage, { persistMigration: false });
-    const result = saveWorkspace(storage, patchWorkspaceInstances(loaded.workspace, collections));
+    const result = updateCanonicalWorkspace(storage, (workspace) => { Object.assign(workspace, patchWorkspaceInstances(workspace, collections)); });
     return result.ok ? { ok: true, error: null } : { ok: false, error: result.error };
   } catch (error) {
     return { ok: false, error: String(error?.message ?? error) };
   }
+}
+
+/**
+ * 脚本告警来源：新规则的 sourceRef.scriptId 携带所选指标实例 id。迁移实例（`legacy:<definitionId>`）
+ * 继续使用 definitionId，使升级前已导入的规则 id、边沿状态和 sourceRef 保持不变。
+ */
+export function scriptAlertSourceId(instance) {
+  return instance.id.startsWith(LEGACY_PREFIX) ? instance.definitionId : instance.id;
+}
+
+/**
+ * 解析脚本告警来源：先按实例 id（ref.slot 优先，其次其余槽位，因为主 / 副图交换会移动实例），
+ * 再回退到旧的 definitionId 引用（ref.slot 中第一个该定义的实例）。找不到返回 null。
+ * @returns {{ slot: number, instance: object, via: "instance"|"definition" } | null}
+ */
+export function resolveScriptAlertInstance(collections, ref) {
+  if (!ref) return null;
+  const order = [ref.slot, ...collections.map((_, slot) => slot).filter((slot) => slot !== ref.slot)];
+  for (const slot of order) {
+    const instance = collections[slot]?.instances.find((item) => item.id === ref.scriptId);
+    if (instance) return { slot, instance, via: "instance" };
+  }
+  const instance = collections[ref.slot]?.instances.find((item) => item.definitionId === ref.scriptId);
+  return instance ? { slot: ref.slot, instance, via: "definition" } : null;
 }
 /** 复制：新 id、完整复制 settings，副本不继承来源的显式副图窗格键，因此默认拥有独立窗格。 */
 export function duplicateInstance(collection, sourceId, newId) {

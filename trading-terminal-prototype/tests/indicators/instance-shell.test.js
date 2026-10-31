@@ -4,7 +4,7 @@ import {
   addInstanceTemplate, appendDefinitionInstance, applyTemplateToCollection, buildDefinitionCatalog,
   calculationCacheKey, createInstanceIdFactory, defaultSubPaneKey, duplicateInstance, getInstanceTemplate,
   removeInstanceTemplate, renameInstanceTemplate, reorderInstances, replaceInstanceTemplateSnapshots, resolveShellInstanceSlots,
-  resolveSlotCollection, saveShellInstances, snapshotsFromCollection,
+  resolveScriptAlertInstance, resolveSlotCollection, saveShellInstances, scriptAlertSourceId, snapshotsFromCollection,
 } from "../../src/indicators/instance-shell.js";
 import {
   createIndicatorInstanceCollection, getIndicatorInstance, removeIndicatorInstance, replaceIndicatorInstanceSettings,
@@ -275,4 +275,32 @@ test("calculation cache key ignores display names and instance identity", () => 
   assert.equal(calculationCacheKey("SMA", params), calculationCacheKey("SMA", { length: 20, source: "close" }));
   assert.notEqual(calculationCacheKey("SMA", params), calculationCacheKey("SMA", { length: 21, source: "close" }));
   assert.notEqual(calculationCacheKey("SMA", params), calculationCacheKey("EMA", params));
+});
+
+test("script alert sources: new refs carry the instance id; legacy instances keep the definition id", () => {
+  const slot0 = createIndicatorInstanceCollection([
+    { id: "legacy:script-1", definitionId: "script-1", name: "S", settings: { input_len: 5 } },
+    { id: "ind-copy", definitionId: "script-1", name: "S2", settings: { input_len: 9 } },
+  ]);
+  assert.deepEqual(slot0.instances.map(scriptAlertSourceId), ["script-1", "ind-copy"]);
+});
+
+test("script alert resolver: instance id first, other slots next, then legacy definition id; unknown refs are null", () => {
+  const collections = [
+    createIndicatorInstanceCollection([
+      { id: "legacy:script-1", definitionId: "script-1", name: "S", settings: { input_len: 5 } },
+      { id: "ind-copy", definitionId: "script-1", name: "S2", settings: { input_len: 9 } },
+    ]),
+    createIndicatorInstanceCollection([{ id: "ind-moved", definitionId: "script-1", name: "S3", settings: { input_len: 20 } }]),
+    createIndicatorInstanceCollection([]),
+    createIndicatorInstanceCollection([]),
+  ];
+  const settings = (ref) => { const hit = resolveScriptAlertInstance(collections, ref); return hit && [hit.via, hit.slot, hit.instance.settings.input_len]; };
+  assert.deepEqual(settings({ slot: 0, scriptId: "ind-copy" }), ["instance", 0, 9], "distinct copies resolve to their own settings");
+  assert.deepEqual(settings({ slot: 0, scriptId: "legacy:script-1" }), ["instance", 0, 5]);
+  assert.deepEqual(settings({ slot: 0, scriptId: "script-1" }), ["definition", 0, 5], "legacy definition-id ref uses the slot's first copy");
+  assert.deepEqual(settings({ slot: 0, scriptId: "ind-moved" }), ["instance", 1, 20], "instance moved by a slot exchange is still found");
+  assert.deepEqual(settings({ slot: 2, scriptId: "script-1" }), null, "definition fallback never crosses slots");
+  assert.equal(resolveScriptAlertInstance(collections, { slot: 0, scriptId: "ind-gone" }), null);
+  assert.equal(resolveScriptAlertInstance(collections, null), null);
 });

@@ -36,8 +36,9 @@ import {
 import {
   addInstanceTemplate, appendDefinitionInstance, applyTemplateToCollection, buildDefinitionCatalog, calculationCacheKey,
   createInstanceIdFactory, defaultSubPaneKey, duplicateInstance, getInstanceTemplate, removeInstanceTemplate,
-  renameInstanceTemplate, reorderInstances, replaceInstanceTemplateSnapshots, resolveShellInstanceSlots, saveShellInstances, snapshotsFromCollection,
+  renameInstanceTemplate, reorderInstances, replaceInstanceTemplateSnapshots, resolveScriptAlertInstance, resolveShellInstanceSlots, saveShellInstances, scriptAlertSourceId, snapshotsFromCollection,
 } from "./src/indicators/instance-shell.js";
+import { writeThroughWorkspace } from "./src/storage/write-through.js";
 
 function sameScriptAlertState(left, right) {
   return Boolean(left && right) && left.version === right.version && left.previousCondition === right.previousCondition
@@ -139,6 +140,14 @@ const drawingFamilies = {
   ] }] },
 };
 const multiPointRequirements = { pattern: 5, cypher: 5, "head-shoulders": 5, triangle: 3, "elliott-impulse": 6, "elliott-correction": 4, polyline: 4 };
+
+/** The canonical workspace is the only source of truth: every persisted setting is patched into it first, then mirrored to the legacy northstar.* key for rollback only. */
+function writeWorkspaceKey(key, text) {
+  const result = writeThroughWorkspace(localStorage, key, text);
+  if (!result.ok) console.warn("Northstar workspace write failed:", key, result.error);
+  else if (!result.mirrored) console.warn("Northstar legacy mirror write failed:", key);
+  return result.ok;
+}
 
 const initialWorkspaceResult = loadWorkspace(localStorage, { persistMigration: false });
 const initialWorkspace = initialWorkspaceResult.workspace;
@@ -632,7 +641,7 @@ function subPaneLayout(slot, height, top = 0) {
   const groups = subPaneGroups(slot), weights = state.subPaneWeights[slot] || {}, totalWeight = groups.reduce((sum, group) => sum + Math.max(.25, Number(weights[group.key]) || 1), 0) || 1; let cursor = top;
   return groups.map((group, index) => { const laneHeight = index === groups.length - 1 ? top + height - cursor : height * Math.max(.25, Number(weights[group.key]) || 1) / totalWeight; const lane = { ...group, top: cursor, height: laneHeight, bottom: cursor + laneHeight }; cursor += laneHeight; return lane; });
 }
-function persistSubPaneWeights() { localStorage.setItem("northstar.subPaneWeights", JSON.stringify(state.subPaneWeights)); }
+function persistSubPaneWeights() { writeWorkspaceKey("northstar.subPaneWeights", JSON.stringify(state.subPaneWeights)); }
 function refreshIndicatorViews(slot) { renderIndicatorStack(); renderObjectTree(); redraw(); if (slot === 0) scheduleAlertEvaluation(); }
 /** Applies `[instanceId, settingsPatch]` pairs to one slot's collection and returns the new collection (nothing is stored). */
 function patchedInstances(slot, patches) {
@@ -794,7 +803,7 @@ function rangeViewForData(data, range = state.activeRange) {
   return { start: Math.max(0, Math.min(start, data.length - 1)), end };
 }
 function setActiveVisibleRange(range) {
-  state.activeRange = range; localStorage.setItem("northstar.activeRange", range);
+  state.activeRange = range; writeWorkspaceKey("northstar.activeRange", range);
   const data = dataForSymbol(activeChartSymbol(), activeChartTimeframe()), view = rangeViewForData(data, range);
   if (state.activeChartSlot === 0 || state.chartsLinked) setView(view.start, view.end);
   else setMiniView(state.activeChartSlot, view.start, view.end, true);
@@ -882,8 +891,8 @@ function drawingStoreForSlot(slot = state.activeChartSlot) { return slot === 0 ?
 function drawingHistoryForSlot(slot = state.activeChartSlot) { return state.drawingHistories[slot] || state.drawingHistories[0]; }
 function drawingSnapshot(slot = state.activeChartSlot) { return drawingStoreForSlot(slot).map((item) => structuredClone(item)); }
 function persistDrawings(slot = state.activeChartSlot) {
-  if (slot === 0) localStorage.setItem("northstar.drawings", JSON.stringify(state.drawings)); else localStorage.setItem("northstar.secondaryDrawings", JSON.stringify(state.secondaryDrawings));
-  localStorage.setItem("northstar.nextDrawingId", String(state.nextDrawingId));
+  if (slot === 0) writeWorkspaceKey("northstar.drawings", JSON.stringify(state.drawings)); else writeWorkspaceKey("northstar.secondaryDrawings", JSON.stringify(state.secondaryDrawings));
+  writeWorkspaceKey("northstar.nextDrawingId", String(state.nextDrawingId));
 }
 function updateHistoryButtons() {
   const history = drawingHistoryForSlot();
@@ -1174,17 +1183,17 @@ function priceStateForSlot(slot = state.activeChartSlot) { return slot === 0 ? {
 function setPriceStateForSlot(slot, scale, offset, persist = false) {
   if (slot === 0) { state.priceScale = scale; state.priceOffset = offset; }
   else { state.secondaryPriceScales[slot - 1] = scale; state.secondaryPriceOffsets[slot - 1] = offset; }
-  if (persist && slot > 0) { localStorage.setItem("northstar.secondaryPriceScales", JSON.stringify(state.secondaryPriceScales)); localStorage.setItem("northstar.secondaryPriceOffsets", JSON.stringify(state.secondaryPriceOffsets)); }
+  if (persist && slot > 0) { writeWorkspaceKey("northstar.secondaryPriceScales", JSON.stringify(state.secondaryPriceScales)); writeWorkspaceKey("northstar.secondaryPriceOffsets", JSON.stringify(state.secondaryPriceOffsets)); }
 }
 function clampMiniView(start, end, total = 720) { const width = Math.max(12, Math.min(total + MAX_FUTURE_BARS, end - start)), maxStart = Math.max(0, Math.min(total - 12, total + MAX_FUTURE_BARS - width)), nextStart = Math.max(0, Math.min(maxStart, start)); return { start: nextStart, end: nextStart + width }; }
-function persistSecondaryViews() { localStorage.setItem("northstar.secondaryViews", JSON.stringify(state.secondaryViews)); }
+function persistSecondaryViews() { writeWorkspaceKey("northstar.secondaryViews", JSON.stringify(state.secondaryViews)); }
 function miniView(slot) { return state.chartsLinked ? { start: state.viewStart, end: state.viewEnd } : state.secondaryViews[slot - 1]; }
 function updateActiveChartControls() {
   const symbol = activeChartSymbol(), timeframe = activeChartTimeframe(), item = symbolDefinition(symbol); $("#activeSymbol").textContent = `${item.exchange}: ${item.code}`;
   $$('[data-timeframe]').forEach((button) => button.classList.toggle("active", button.dataset.timeframe === timeframe)); $$('[data-chart-slot]').forEach((panel) => panel.classList.toggle("active-chart", Number(panel.dataset.chartSlot) === state.activeChartSlot));
   updateChartTypeUI();
 }
-function setActiveChartSlot(slot) { const panel = $(`[data-chart-slot="${slot}"]`); if (!panel || panel.hidden) slot = 0; const changed = state.activeChartSlot !== slot; state.activeChartSlot = slot; if (changed) { state.pendingPoint = null; state.pendingPoints = []; state.selectedDrawingId = null; renderDrawingEditToolbar(); } localStorage.setItem("northstar.activeChartSlot", String(slot)); updateActiveChartControls(); updateViewportStatus(); updateHistoryButtons(); renderWatchlist(); renderSymbolDetail(); renderObjectTree(); }
+function setActiveChartSlot(slot) { const panel = $(`[data-chart-slot="${slot}"]`); if (!panel || panel.hidden) slot = 0; const changed = state.activeChartSlot !== slot; state.activeChartSlot = slot; if (changed) { state.pendingPoint = null; state.pendingPoints = []; state.selectedDrawingId = null; renderDrawingEditToolbar(); } writeWorkspaceKey("northstar.activeChartSlot", String(slot)); updateActiveChartControls(); updateViewportStatus(); updateHistoryButtons(); renderWatchlist(); renderSymbolDetail(); renderObjectTree(); }
 
 function drawMiniChart(entry) {
   const index = entry.slot - 1, symbol = state.secondarySymbols[index] || symbols[(entry.slot) % symbols.length].code;
@@ -1214,12 +1223,12 @@ function drawMiniCharts() { miniCharts.forEach((entry) => { if (!entry.canvas.cl
 function updateLayoutUI() {
   const glyphs = { single: "▣", "split-v": "▥", "split-h": "▤", grid: "▦" }; $("#layoutButton").textContent = glyphs[state.chartLayout] || "▣"; $("#chartGrid").dataset.layout = state.chartLayout;
   const visibleSlots = { single: 0, "split-v": 1, "split-h": 1, grid: 3 }[state.chartLayout] ?? 0; $$(".mini-chart-panel").forEach((panel) => { panel.hidden = Number(panel.dataset.chartSlot) > visibleSlots; });
-  if (state.activeChartSlot > visibleSlots) { state.activeChartSlot = 0; localStorage.setItem("northstar.activeChartSlot", "0"); }
+  if (state.activeChartSlot > visibleSlots) { state.activeChartSlot = 0; writeWorkspaceKey("northstar.activeChartSlot", "0"); }
   $$('#layoutMenu [data-layout]').forEach((button) => button.classList.toggle("active", button.dataset.layout === state.chartLayout)); $("#linkChartsButton").classList.toggle("active", state.chartsLinked); $("#linkChartsButton").setAttribute("aria-pressed", String(state.chartsLinked));
   updateActiveChartControls();
 }
-function setChartLayout(layout) { if (!["single", "split-v", "split-h", "grid"].includes(layout)) return; state.chartLayout = layout; localStorage.setItem("northstar.chartLayout", layout); $("#layoutMenu").hidden = true; updateLayoutUI(); setTimeout(redraw, 40); toast(`图表布局：${$(`#layoutMenu [data-layout="${layout}"] b`)?.textContent || layout}`); }
-function cycleMiniSymbol(slot) { const index = slot - 1, current = state.secondarySymbols[index], currentIndex = Math.max(0, symbols.findIndex((item) => item.code === current)), occupied = new Set([state.symbol, ...state.secondarySymbols.filter((_, itemIndex) => itemIndex !== index)]); let next = current; for (let offset = 1; offset <= symbols.length; offset++) { const candidate = symbols[(currentIndex + offset) % symbols.length].code; if (!occupied.has(candidate)) { next = candidate; break; } } state.secondarySymbols[index] = next; setPriceStateForSlot(slot, 1, 0, true); localStorage.setItem("northstar.secondarySymbols", JSON.stringify(state.secondarySymbols)); drawMiniCharts(); loadMarketDataForSlot(slot, true); toast(`图表 ${slot + 1}：${next}`); }
+function setChartLayout(layout) { if (!["single", "split-v", "split-h", "grid"].includes(layout)) return; state.chartLayout = layout; writeWorkspaceKey("northstar.chartLayout", layout); $("#layoutMenu").hidden = true; updateLayoutUI(); setTimeout(redraw, 40); toast(`图表布局：${$(`#layoutMenu [data-layout="${layout}"] b`)?.textContent || layout}`); }
+function cycleMiniSymbol(slot) { const index = slot - 1, current = state.secondarySymbols[index], currentIndex = Math.max(0, symbols.findIndex((item) => item.code === current)), occupied = new Set([state.symbol, ...state.secondarySymbols.filter((_, itemIndex) => itemIndex !== index)]); let next = current; for (let offset = 1; offset <= symbols.length; offset++) { const candidate = symbols[(currentIndex + offset) % symbols.length].code; if (!occupied.has(candidate)) { next = candidate; break; } } state.secondarySymbols[index] = next; setPriceStateForSlot(slot, 1, 0, true); writeWorkspaceKey("northstar.secondarySymbols", JSON.stringify(state.secondarySymbols)); drawMiniCharts(); loadMarketDataForSlot(slot, true); toast(`图表 ${slot + 1}：${next}`); }
 function promoteMiniChart(slot) {
   const index = slot - 1, targetSymbol = state.secondarySymbols[index]; if (!targetSymbol) return; const previousSymbol = state.symbol, previousTimeframe = state.timeframe, previousView = { start: state.viewStart, end: state.viewEnd }, previousChartType = state.chartType, previousPriceState = priceStateForSlot(0), previousDrawings = state.drawings, targetTimeframe = state.chartsLinked ? state.timeframe : (state.secondaryTimeframes[index] || "1D"), targetView = { ...miniView(slot) }, targetChartType = chartTypeForSlot(slot), targetPriceState = priceStateForSlot(slot), targetDrawings = state.secondaryDrawings[index];
   state.secondarySymbols[index] = previousSymbol; state.secondaryTimeframes[index] = previousTimeframe; state.symbol = targetSymbol; state.timeframe = targetTimeframe; state.data = dataForSymbol(state.symbol, state.timeframe); state.selectedDrawingId = null;
@@ -1227,8 +1236,8 @@ function promoteMiniChart(slot) {
   [state.indicatorInstances[0], state.indicatorInstances[slot]] = [state.indicatorInstances[slot], state.indicatorInstances[0]]; [state.subPaneWeights[0], state.subPaneWeights[slot]] = [state.subPaneWeights[slot], state.subPaneWeights[0]]; saveIndicatorState(); persistSubPaneWeights();
   state.drawings = targetDrawings; state.secondaryDrawings[index] = previousDrawings; [state.drawingHistories[0], state.drawingHistories[slot]] = [state.drawingHistories[slot], state.drawingHistories[0]]; persistDrawings(0); persistDrawings(slot);
   if (state.chartsLinked) { const sharedScale = targetPriceState.scale, sharedOffset = targetPriceState.offset; resetViewState(); setPriceStateForSlot(0, sharedScale, sharedOffset); } else { const mainView = clampView(targetView.start, targetView.end); state.viewStart = mainView.start; state.viewEnd = mainView.end; state.secondaryViews[index] = clampMiniView(previousView.start, previousView.end); persistSecondaryViews(); updateViewportStatus(); }
-  localStorage.setItem("northstar.symbol", state.symbol); localStorage.setItem("northstar.timeframe", state.timeframe); localStorage.setItem("northstar.chartType", state.chartType); localStorage.setItem("northstar.secondaryChartTypes", JSON.stringify(state.secondaryChartTypes)); localStorage.setItem("northstar.secondarySymbols", JSON.stringify(state.secondarySymbols)); localStorage.setItem("northstar.secondaryTimeframes", JSON.stringify(state.secondaryTimeframes));
-  state.activeChartSlot = 0; localStorage.setItem("northstar.activeChartSlot", "0"); updateHeader(); updateHistoryButtons(); renderWatchlist(); renderIndicatorStack(); renderDrawingEditToolbar(); renderObjectTree(); redraw(); loadMarketDataForSlot(0, false); loadMarketDataForSlot(slot, false); toast(`${targetSymbol} 已切换到主图`);
+  writeWorkspaceKey("northstar.symbol", state.symbol); writeWorkspaceKey("northstar.timeframe", state.timeframe); writeWorkspaceKey("northstar.chartType", state.chartType); writeWorkspaceKey("northstar.secondaryChartTypes", JSON.stringify(state.secondaryChartTypes)); writeWorkspaceKey("northstar.secondarySymbols", JSON.stringify(state.secondarySymbols)); writeWorkspaceKey("northstar.secondaryTimeframes", JSON.stringify(state.secondaryTimeframes));
+  state.activeChartSlot = 0; writeWorkspaceKey("northstar.activeChartSlot", "0"); updateHeader(); updateHistoryButtons(); renderWatchlist(); renderIndicatorStack(); renderDrawingEditToolbar(); renderObjectTree(); redraw(); loadMarketDataForSlot(0, false); loadMarketDataForSlot(slot, false); toast(`${targetSymbol} 已切换到主图`);
 }
 function setMiniView(slot, start, end, persist = false) { const symbol = state.secondarySymbols[slot - 1], timeframe = state.chartsLinked ? state.timeframe : state.secondaryTimeframes[slot - 1], total = dataForSymbol(symbol, timeframe).length, next = clampMiniView(start, end, total); state.secondaryViews[slot - 1] = next; if (persist) persistSecondaryViews(); updateViewportStatus(); drawMiniCharts(); }
 function zoomMiniChart(entry, event) {
@@ -1488,7 +1497,7 @@ function renderIndicatorList(query = "") {
 const DEFAULT_CUSTOM_SCRIPT = `indicator("彩色均线告警", overlay=true)\n\nfastLength = input("快速周期", 9, min=1, max=100)\nslowLength = input("慢速周期", 21, min=2, max=300)\nshowSignals = input.bool("显示买卖信号", true)\nfastColor = input.color("快线颜色", "#2dd4bf")\nslowColor = input.color("慢线颜色", "#f59e0b")\n\nfast = ema(close, fastLength)\nslow = ema(close, slowLength)\nbuy = crossover(fast, slow)\nsell = crossunder(fast, slow)\n\nplot(fast, fastColor, 2, "line")\nplot(slow, slowColor, 2, "dashed")\nsignal(showSignals && buy, "买", "up", fastColor)\nsignal(showSignals && sell, "卖", "down", "#fb7185")\nalertcondition(showSignals && buy, "均线金叉", "快速均线上穿慢速均线")\nalertcondition(showSignals && sell, "均线死叉", "快速均线下穿慢速均线")`;
 const SCRIPT_DRAFT_DELAY_MS = 600;
 const scriptEditorSession = { draftTimer: null, draftTargetId: null, draftSource: "", previewVersionId: null, diffVersionId: null, diffCollapsed: false, errorLine: null, gutterLines: 0, gutterErrorLine: null };
-function persistCustomIndicatorScripts(list = customIndicatorScripts) { try { localStorage.setItem("northstar.customIndicatorScripts", JSON.stringify(list)); return true; } catch (error) { console.warn("Northstar script storage failed:", error); return false; } }
+function persistCustomIndicatorScripts(list = customIndicatorScripts) { return writeWorkspaceKey("northstar.customIndicatorScripts", JSON.stringify(list)); }
 function showScriptDiagnostic(message, type = "") { const node = $("#scriptDiagnostics"); node.textContent = message; node.className = `script-diagnostics ${type}`.trim(); }
 function formatScriptTime(ms) { return ms ? new Date(ms).toLocaleString("zh-CN", { hour12: false }) : "未知时间"; }
 function savedScriptRecord(id = state.scriptTargetId) { return id ? customIndicatorScripts.find((item) => item.id === id) || null : null; }
@@ -1820,32 +1829,30 @@ function commitAlertRegistry(next) {
   return true;
 }
 function alertRuleById(id) { return state.alertRegistry.alerts.find((item) => item.id === id) || null; }
-/** Resolves a rule's sourceRef to the saved script and the settings of the chart slot it was imported from. */
+/** Resolves a rule's sourceRef: instance id first (its own settings), then the legacy definition-id reference (the slot's first copy). */
 function scriptAlertSource(alert) {
-  const ref = parseScriptAlertSourceRef(alert.sourceRef), definition = ref && indicators.find((item) => item.id === ref.scriptId && item.custom);
-  if (!definition) return { ref, definition: null, settings: null };
-  // sourceRef addresses a script definition (scriptId) + slot, not an instance, so the slot's first copy supplies the settings.
-  return { ref, definition, settings: state.indicatorInstances[ref.slot].instances.find((instance) => instance.definitionId === ref.scriptId)?.settings || definition.defaults };
+  const ref = parseScriptAlertSourceRef(alert.sourceRef), resolved = resolveScriptAlertInstance(state.indicatorInstances, ref);
+  const definition = resolved && definitionById(resolved.instance.definitionId);
+  if (!definition?.custom) return { ref, definition: null, settings: null, instance: null };
+  return { ref, definition, settings: resolved.instance.settings, instance: resolved.instance };
 }
-/** Collects alertcondition declarations of every custom script assigned to `slot` (hidden ones too unless excluded), compiled on that slot's own bars and settings. */
+/** Collects alertcondition declarations of every custom script instance assigned to `slot` (hidden ones too unless excluded), compiled on that slot's own bars and each instance's own settings. */
 function scriptAlertCandidatesForSlot(slot, { includeHidden = true } = {}) {
   const store = indicatorStateForSlot(slot), { symbol, timeframe } = chartSeriesForSlot(slot), data = slot === 0 ? state.data : dataForSymbol(symbol, timeframe);
-  const candidates = []; let scripts = 0, failed = 0; const seenDefinitions = new Set();
+  const candidates = []; let scripts = 0, failed = 0;
   store.instances.forEach((instance) => {
-    // Alert rules reference a script definition, not an instance, so only the first eligible copy of each script contributes declarations.
-    const definition = definitionById(instance.definitionId); if (!definition?.custom || seenDefinitions.has(definition.id) || (!includeHidden && !indicatorVisible(instance.id, slot))) return;
-    seenDefinitions.add(definition.id);
+    const definition = definitionById(instance.definitionId); if (!definition?.custom || (!includeHidden && !indicatorVisible(instance.id, slot))) return;
     scripts++;
     try {
       cachedCompileCustomScript(definition.source, data, instance.settings).alerts.forEach((declaration, declarationIndex) => candidates.push({
-        scriptId: definition.id, slot, declarationIndex, symbol, timeframe,
+        // New rules carry the instance id; migrated `legacy:` instances keep the definition id so pre-existing rules stay identical.
+        scriptId: scriptAlertSourceId(instance), slot, declarationIndex, symbol, timeframe,
         declaration: { title: declaration.title, message: declaration.message, frequency: declaration.frequency, confirmation: declaration.confirmation },
       }));
     } catch { failed++; }
   });
   return { candidates, scripts, failed, symbol, timeframe };
-}
-function importActiveChartScriptAlerts() {
+}function importActiveChartScriptAlerts() {
   const slot = state.activeChartSlot, scan = scriptAlertCandidatesForSlot(slot);
   if (!scan.scripts) { toast(`图表 ${slot + 1} 没有自定义脚本指标`); return; }
   if (!scan.candidates.length) { toast(scan.failed ? "脚本无法编译（行情可能尚未载入），未导入告警" : `图表 ${slot + 1} 的脚本没有 alertcondition 声明`); return; }
@@ -1877,12 +1884,12 @@ function localDateTimeInputValue(ms) {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 function scriptAlertRuleView(alert, asOf) {
-  const { ref, definition, settings } = scriptAlertSource(alert);
+  const { ref, definition, settings, instance } = scriptAlertSource(alert);
   let sourceAvailable = Boolean(definition);
   // Declarations do not depend on bar values; a compile failure (e.g. no bars yet) is not treated as a missing source.
   if (definition) { try { sourceAvailable = ref.declarationIndex < cachedCompileCustomScript(definition.source, state.data, settings).alerts.length; } catch {} }
   const status = scriptAlertRuleStatus(alert, { asOf, symbol: state.symbol, timeframe: state.timeframe, dataReady: mainAlertDataReady(), sourceAvailable });
-  return { status, scriptName: definition ? definition.name : "脚本已删除", slot: ref ? ref.slot : null };
+  return { status, scriptName: definition ? (instance && instance.name !== definition.shortName && instance.name !== definition.name ? `${definition.name} · ${instance.name}` : definition.name) : "脚本已删除", slot: ref ? ref.slot : null };
 }
 function renderScriptAlertRules() {
   const list = $("#scriptAlertRules"), alerts = state.alertRegistry.alerts, asOf = Date.now();
@@ -2124,7 +2131,7 @@ function evaluateCustomAlerts() {
     } catch (error) { console.warn("Northstar price alert evaluation:", error); }
   });
   if (runtimeChanged) persistScriptAlertRuntime();
-  if (logChanged) localStorage.setItem("northstar.scriptAlertLog", JSON.stringify(state.scriptAlertLog));
+  if (logChanged) writeWorkspaceKey("northstar.scriptAlertLog", JSON.stringify(state.scriptAlertLog));
   renderScriptAlertCenter();
 }
 
@@ -2206,20 +2213,20 @@ function updateChartTypeUI() {
   const activeType = chartTypeForSlot(), glyphs = { candles: "▥", hollow: "♙", line: "⌁", area: "▰" }; $("#chartTypeButton").textContent = glyphs[activeType] || "▥";
   $$('[data-chart-type]').forEach((button) => button.classList.toggle("active", button.dataset.chartType === activeType));
 }
-function setChartType(type) { if (state.activeChartSlot === 0) { state.chartType = type; localStorage.setItem("northstar.chartType", type); drawChart(); } else { state.secondaryChartTypes[state.activeChartSlot - 1] = type; localStorage.setItem("northstar.secondaryChartTypes", JSON.stringify(state.secondaryChartTypes)); drawMiniCharts(); } updateChartTypeUI(); $("#chartTypeMenu").hidden = true; toast(`图表类型：${$(`[data-chart-type="${type}"] b`)?.textContent || type}`); }
+function setChartType(type) { if (state.activeChartSlot === 0) { state.chartType = type; writeWorkspaceKey("northstar.chartType", type); drawChart(); } else { state.secondaryChartTypes[state.activeChartSlot - 1] = type; writeWorkspaceKey("northstar.secondaryChartTypes", JSON.stringify(state.secondaryChartTypes)); drawMiniCharts(); } updateChartTypeUI(); $("#chartTypeMenu").hidden = true; toast(`图表类型：${$(`[data-chart-type="${type}"] b`)?.textContent || type}`); }
 function resetPriceScale(slot = state.activeChartSlot) { setPriceStateForSlot(slot, 1, 0, true); updateViewportStatus(); slot === 0 ? drawChart() : drawMiniCharts(); }
 function resetViewState(bars = null) { const view = bars == null ? rangeViewForData(state.data) : { start: Math.max(0, state.data.length + REALTIME_MARGIN_BARS - bars), end: state.data.length + REALTIME_MARGIN_BARS }; state.viewStart = view.start; state.viewEnd = view.end; state.hoverIndex = null; state.hoverPoint = null; state.priceScale = 1; state.priceOffset = 0; updateViewportStatus(); }
 function selectSymbol(code) {
-  upsertSymbol(symbolDefinition(code)); if (state.activeChartSlot > 0) { const slot = state.activeChartSlot, index = slot - 1; state.secondarySymbols[index] = code; state.selectedDrawingId = null; renderDrawingEditToolbar(); setPriceStateForSlot(slot, 1, 0, true); localStorage.setItem("northstar.secondarySymbols", JSON.stringify(state.secondarySymbols)); updateActiveChartControls(); renderWatchlist(); renderSymbolDetail(); redraw(); loadMarketDataForSlot(slot, true); toast(`图表 ${slot + 1} 已切换为 ${code}`); return; }
-  state.symbol = code; state.data = dataForSymbol(code, state.timeframe); state.selectedDrawingId = null; resetViewState(); localStorage.setItem("northstar.symbol", code); updateHeader(); renderWatchlist(); renderDrawingEditToolbar(); renderObjectTree(); redraw(); loadMarketDataForSlot(0, true);
+  upsertSymbol(symbolDefinition(code)); if (state.activeChartSlot > 0) { const slot = state.activeChartSlot, index = slot - 1; state.secondarySymbols[index] = code; state.selectedDrawingId = null; renderDrawingEditToolbar(); setPriceStateForSlot(slot, 1, 0, true); writeWorkspaceKey("northstar.secondarySymbols", JSON.stringify(state.secondarySymbols)); updateActiveChartControls(); renderWatchlist(); renderSymbolDetail(); redraw(); loadMarketDataForSlot(slot, true); toast(`图表 ${slot + 1} 已切换为 ${code}`); return; }
+  state.symbol = code; state.data = dataForSymbol(code, state.timeframe); state.selectedDrawingId = null; resetViewState(); writeWorkspaceKey("northstar.symbol", code); updateHeader(); renderWatchlist(); renderDrawingEditToolbar(); renderObjectTree(); redraw(); loadMarketDataForSlot(0, true);
 }
 function selectTimeframe(timeframe) {
-  if (state.chartsLinked || state.activeChartSlot === 0) { state.timeframe = timeframe; state.data = dataForSymbol(state.symbol, timeframe); state.selectedDrawingId = null; resetViewState(); localStorage.setItem("northstar.timeframe", timeframe); if (state.chartsLinked) { state.secondaryTimeframes = state.secondaryTimeframes.map(() => timeframe); localStorage.setItem("northstar.secondaryTimeframes", JSON.stringify(state.secondaryTimeframes)); } updateHeader(); renderDrawingEditToolbar(); renderObjectTree(); redraw(); loadMarketDataForSlot(0, true); if (state.chartsLinked) miniCharts.forEach((entry) => loadMarketDataForSlot(entry.slot, true)); return; }
-  const slot = state.activeChartSlot, index = slot - 1, data = dataForSymbol(state.secondarySymbols[index], timeframe), end = data.length + REALTIME_MARGIN_BARS; state.secondaryTimeframes[index] = timeframe; state.secondaryViews[index] = clampMiniView(end - 120, end, data.length); state.selectedDrawingId = null; renderDrawingEditToolbar(); setPriceStateForSlot(slot, 1, 0, true); localStorage.setItem("northstar.secondaryTimeframes", JSON.stringify(state.secondaryTimeframes)); persistSecondaryViews(); updateActiveChartControls(); renderSymbolDetail(); redraw(); loadMarketDataForSlot(slot, true); toast(`图表 ${slot + 1} 周期：${timeframe}`);
+  if (state.chartsLinked || state.activeChartSlot === 0) { state.timeframe = timeframe; state.data = dataForSymbol(state.symbol, timeframe); state.selectedDrawingId = null; resetViewState(); writeWorkspaceKey("northstar.timeframe", timeframe); if (state.chartsLinked) { state.secondaryTimeframes = state.secondaryTimeframes.map(() => timeframe); writeWorkspaceKey("northstar.secondaryTimeframes", JSON.stringify(state.secondaryTimeframes)); } updateHeader(); renderDrawingEditToolbar(); renderObjectTree(); redraw(); loadMarketDataForSlot(0, true); if (state.chartsLinked) miniCharts.forEach((entry) => loadMarketDataForSlot(entry.slot, true)); return; }
+  const slot = state.activeChartSlot, index = slot - 1, data = dataForSymbol(state.secondarySymbols[index], timeframe), end = data.length + REALTIME_MARGIN_BARS; state.secondaryTimeframes[index] = timeframe; state.secondaryViews[index] = clampMiniView(end - 120, end, data.length); state.selectedDrawingId = null; renderDrawingEditToolbar(); setPriceStateForSlot(slot, 1, 0, true); writeWorkspaceKey("northstar.secondaryTimeframes", JSON.stringify(state.secondaryTimeframes)); persistSecondaryViews(); updateActiveChartControls(); renderSymbolDetail(); redraw(); loadMarketDataForSlot(slot, true); toast(`图表 ${slot + 1} 周期：${timeframe}`);
 }
 function toggleSessionMode() {
   state.sessionMode = state.sessionMode === "regular" ? "extended" : "regular";
-  localStorage.setItem("northstar.sessionMode", state.sessionMode);
+  writeWorkspaceKey("northstar.sessionMode", state.sessionMode);
   state.data = dataForSymbol(state.symbol, state.timeframe);
   resetViewState(); updateHeader(); redraw();
   loadMarketDataForSlot(0, true);
@@ -2480,7 +2487,7 @@ $("#scriptAlertButton").addEventListener("click", () => {
   setTimeout(() => $(`[data-alert-view="${state.alertManagerView}"]`)?.focus(), 40);
 });
 // Clearing history only drops log rows; rule edge state stays, so once alerts are not re-armed.
-$("#clearScriptAlerts").addEventListener("click", () => { state.scriptAlertLog = []; state.scriptAlertSeen.clear(); localStorage.removeItem("northstar.scriptAlertLog"); renderScriptAlertCenter(); toast("本地触发记录已清空，规则状态未改变"); });
+$("#clearScriptAlerts").addEventListener("click", () => { state.scriptAlertLog = []; state.scriptAlertSeen.clear(); writeWorkspaceKey("northstar.scriptAlertLog", "[]"); renderScriptAlertCenter(); toast("本地触发记录已清空，规则状态未改变"); });
 $$("[data-alert-view]").forEach((tab) => tab.addEventListener("click", () => setAlertManagerView(tab.dataset.alertView)));
 $(".alert-tabs").addEventListener("keydown", (event) => {
   if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
@@ -2502,7 +2509,7 @@ $("#scriptAlertEditor").addEventListener("change", (event) => {
 });
 $("#layoutButton").addEventListener("click", (event) => { event.stopPropagation(); $("#layoutMenu").hidden = !$("#layoutMenu").hidden; updateLayoutUI(); });
 $$("#layoutMenu [data-layout]").forEach((button) => button.addEventListener("click", () => setChartLayout(button.dataset.layout)));
-$("#linkChartsButton").addEventListener("click", () => { state.chartsLinked = !state.chartsLinked; localStorage.setItem("northstar.chartsLinked", String(state.chartsLinked)); updateLayoutUI(); redraw(); toast(state.chartsLinked ? "图表联动已开启" : "图表联动已关闭"); });
+$("#linkChartsButton").addEventListener("click", () => { state.chartsLinked = !state.chartsLinked; writeWorkspaceKey("northstar.chartsLinked", String(state.chartsLinked)); updateLayoutUI(); redraw(); toast(state.chartsLinked ? "图表联动已开启" : "图表联动已关闭"); });
 $$("[data-chart-slot]").forEach((panel) => panel.addEventListener("pointerdown", () => setActiveChartSlot(Number(panel.dataset.chartSlot)), { capture: true }));
 $$('[data-mini-cycle]').forEach((button) => button.addEventListener("click", (event) => { event.stopPropagation(); cycleMiniSymbol(Number(button.dataset.miniCycle)); }));
 miniCharts.forEach((entry) => {
@@ -2550,7 +2557,7 @@ $$('[data-tool-menu]').forEach((button) => button.addEventListener("click", (eve
 $("#closeDrawingMenu").addEventListener("click", closeDrawingMenu);
 $("#drawingMenuList").addEventListener("click", (event) => {
   const favorite = event.target.closest("[data-favorite-drawing]");
-  if (favorite) { event.stopPropagation(); const id = favorite.dataset.favoriteDrawing; state.drawingFavorites = state.drawingFavorites.includes(id) ? state.drawingFavorites.filter((item) => item !== id) : [...state.drawingFavorites, id]; localStorage.setItem("northstar.drawingFavorites", JSON.stringify(state.drawingFavorites)); renderDrawingMenu(state.drawingFamily); return; }
+  if (favorite) { event.stopPropagation(); const id = favorite.dataset.favoriteDrawing; state.drawingFavorites = state.drawingFavorites.includes(id) ? state.drawingFavorites.filter((item) => item !== id) : [...state.drawingFavorites, id]; writeWorkspaceKey("northstar.drawingFavorites", JSON.stringify(state.drawingFavorites)); renderDrawingMenu(state.drawingFamily); return; }
   const row = event.target.closest("[data-select-drawing]"); if (row) selectDrawingTool(row.dataset.selectDrawing, state.drawingFamily);
 });
 $("#undoDrawing").addEventListener("click", undoDrawings);
@@ -2565,15 +2572,15 @@ $("#bringSelectedDrawingForward").addEventListener("click", () => { const drawin
 $("#chartContextMenu").addEventListener("click", (event) => { const button = event.target.closest("[data-context-action]"); if (button) runChartContextAction(button.dataset.contextAction); });
 $$('[data-global-tool]').forEach((button) => button.addEventListener("click", () => {
   const key = button.dataset.globalTool;
-  if (key === "magnet") { state.magnet = !state.magnet; localStorage.setItem("northstar.magnet", String(state.magnet)); }
-  if (key === "keep") { state.keepDrawing = !state.keepDrawing; localStorage.setItem("northstar.keepDrawing", String(state.keepDrawing)); }
+  if (key === "magnet") { state.magnet = !state.magnet; writeWorkspaceKey("northstar.magnet", String(state.magnet)); }
+  if (key === "keep") { state.keepDrawing = !state.keepDrawing; writeWorkspaceKey("northstar.keepDrawing", String(state.keepDrawing)); }
   if (key === "lock") state.drawingsLocked = !state.drawingsLocked;
   if (key === "hide") { state.drawingsHidden = !state.drawingsHidden; redraw(); }
   updateGlobalToolButtons(); toast(`${button.title}${button.classList.contains("active") ? "：开启" : "：关闭"}`);
 }));
 $("#clearDrawings").addEventListener("click", () => { const slot = state.activeChartSlot, store = drawingStoreForSlot(slot), currentIds = new Set((slot === 0 ? store.filter(drawingBelongsToCurrentChart) : store.filter((item) => (!item.symbol || item.symbol === activeChartSymbol()) && (!item.timeframe || item.timeframe === activeChartTimeframe()))).map((item) => item.id)); if (!currentIds.size) return; const before = drawingSnapshot(slot); if (slot === 0) state.drawings = store.filter((item) => !currentIds.has(item.id)); else state.secondaryDrawings[slot - 1] = store.filter((item) => !currentIds.has(item.id)); state.pendingPoint = null; state.pendingPoints = []; state.selectedDrawingId = null; commitDrawingChange(before, slot); renderDrawingEditToolbar(); redraw(); toast("当前图表绘图已清除"); });
-$("#saveButton").addEventListener("click", () => { localStorage.setItem("northstar.savedAt", new Date().toISOString()); toast("布局已保存到本机"); });
-$("#themeButton").addEventListener("click", () => { state.theme = state.theme === "dark" ? "light" : "dark"; document.documentElement.dataset.theme = state.theme; localStorage.setItem("northstar.theme", state.theme); redraw(); });
+$("#saveButton").addEventListener("click", () => { writeWorkspaceKey("northstar.savedAt", new Date().toISOString()); toast("布局已保存到本机"); });
+$("#themeButton").addEventListener("click", () => { state.theme = state.theme === "dark" ? "light" : "dark"; document.documentElement.dataset.theme = state.theme; writeWorkspaceKey("northstar.theme", state.theme); redraw(); });
 $$("[data-range]").forEach((button) => button.addEventListener("click", () => setActiveVisibleRange(button.dataset.range)));
 $("#goRealtime").addEventListener("click", () => {
   if (state.activeChartSlot > 0 && !state.chartsLinked) {
@@ -2588,7 +2595,7 @@ $("#goRealtime").addEventListener("click", () => {
 $("#sessionToggle").addEventListener("click", toggleSessionMode);
 $("#eventButton").addEventListener("click", (event) => { event.stopPropagation(); $("#eventMenu").hidden = !$("#eventMenu").hidden; });
 $("#eventMenu").addEventListener("click", (event) => event.stopPropagation());
-$$('[data-corporate-event]').forEach((input) => input.addEventListener("change", () => { state.corporateEvents[input.dataset.corporateEvent] = input.checked; localStorage.setItem("northstar.corporateEvents", JSON.stringify(state.corporateEvents)); updateCorporateEventsUI(); drawChart(); }));
+$$('[data-corporate-event]').forEach((input) => input.addEventListener("change", () => { state.corporateEvents[input.dataset.corporateEvent] = input.checked; writeWorkspaceKey("northstar.corporateEvents", JSON.stringify(state.corporateEvents)); updateCorporateEventsUI(); drawChart(); }));
 $("#resetPriceScale").addEventListener("click", () => { resetPriceScale(); toast("价格刻度已恢复自动"); });
 const subchartResizeHandle = $("#subchartResizeHandle");
 subchartResizeHandle.addEventListener("pointerdown", (event) => {
@@ -2597,7 +2604,7 @@ subchartResizeHandle.addEventListener("pointerdown", (event) => {
 subchartResizeHandle.addEventListener("pointermove", (event) => {
   if (!state.subchartResize) return; const panelHeight = $(".chart-panel").clientHeight; const maxHeight = Math.max(120, Math.min(360, panelHeight - 330)); state.subchartHeight = Math.max(72, Math.min(maxHeight, state.subchartResize.height - (event.clientY - state.subchartResize.originY))); $(".chart-panel").style.setProperty("--subchart-height", `${Math.round(state.subchartHeight)}px`); redraw();
 });
-function finishSubchartResize(event) { if (!state.subchartResize) return; state.subchartResize = null; subchartResizeHandle.classList.remove("dragging"); localStorage.setItem("northstar.subchartHeight", String(Math.round(state.subchartHeight))); if (event?.pointerId != null) subchartResizeHandle.releasePointerCapture?.(event.pointerId); redraw(); }
+function finishSubchartResize(event) { if (!state.subchartResize) return; state.subchartResize = null; subchartResizeHandle.classList.remove("dragging"); writeWorkspaceKey("northstar.subchartHeight", String(Math.round(state.subchartHeight))); if (event?.pointerId != null) subchartResizeHandle.releasePointerCapture?.(event.pointerId); redraw(); }
 subchartResizeHandle.addEventListener("pointerup", finishSubchartResize); subchartResizeHandle.addEventListener("pointercancel", finishSubchartResize);
 const subchartPaneControls = $("#subchartPaneControls");
 subchartPaneControls.addEventListener("click", (event) => {
@@ -2613,7 +2620,7 @@ subchartPaneControls.addEventListener("pointermove", (event) => {
 });
 function finishSubPaneResize(event) { if (!state.subPaneResize) return; state.subPaneResize = null; persistSubPaneWeights(); if (event?.pointerId != null) subchartPaneControls.releasePointerCapture?.(event.pointerId); redraw(); }
 subchartPaneControls.addEventListener("pointerup", finishSubPaneResize); subchartPaneControls.addEventListener("pointercancel", finishSubPaneResize);
-$("#panelButton").addEventListener("click", () => { state.panelClosed = !state.panelClosed; $(".workspace").classList.toggle("panel-closed", state.panelClosed); localStorage.setItem("northstar.panelClosed", String(state.panelClosed)); setTimeout(redraw, 30); });
+$("#panelButton").addEventListener("click", () => { state.panelClosed = !state.panelClosed; $(".workspace").classList.toggle("panel-closed", state.panelClosed); writeWorkspaceKey("northstar.panelClosed", String(state.panelClosed)); setTimeout(redraw, 30); });
 $$('[data-panel-tab]').forEach((button) => button.addEventListener("click", () => {
   $$('[data-panel-tab]').forEach((item) => item.classList.toggle("active", item === button));
   $$('[data-panel-view]').forEach((view) => { const active = view.dataset.panelView === button.dataset.panelTab; view.hidden = !active; view.classList.toggle("active", active); });
