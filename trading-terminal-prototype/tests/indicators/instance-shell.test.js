@@ -1,10 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  SHELL_INSTANCE_STORAGE_KEY, addInstanceTemplate, appendDefinitionInstance, applyTemplateToCollection, buildDefinitionCatalog,
-  calculationCacheKey, createInstanceIdFactory, defaultSubPaneKey, duplicateInstance, getInstanceTemplate, loadShellInstanceSlots,
-  removeInstanceTemplate, renameInstanceTemplate, reorderInstances, replaceInstanceTemplateSnapshots, resolveSlotCollection,
-  saveShellInstanceSlots, snapshotsFromCollection,
+  addInstanceTemplate, appendDefinitionInstance, applyTemplateToCollection, buildDefinitionCatalog,
+  calculationCacheKey, createInstanceIdFactory, defaultSubPaneKey, duplicateInstance, getInstanceTemplate,
+  removeInstanceTemplate, renameInstanceTemplate, reorderInstances, replaceInstanceTemplateSnapshots, resolveShellInstanceSlots,
+  resolveSlotCollection, saveShellInstances, snapshotsFromCollection,
 } from "../../src/indicators/instance-shell.js";
 import {
   createIndicatorInstanceCollection, getIndicatorInstance, removeIndicatorInstance, replaceIndicatorInstanceSettings,
@@ -13,6 +13,7 @@ import {
 import { captureInstanceTemplate, createInstanceTemplateLibrary, migrateIndicatorTemplateLibraryV1 } from "../../src/indicators/indicator-template-instances.js";
 import { createIndicatorTemplateLibrary } from "../../src/indicators/indicator-templates.js";
 import { createMemoryStorage } from "../storage/memory-storage.js";
+import { WORKSPACE_KEY, STAGED_KEY, loadWorkspace, saveWorkspace } from "../../src/storage/index.js";
 
 const DEFINITIONS = [
   { id: "MA20", name: "移动平均线", shortName: "MA", overlay: true, defaults: { visible: true, period: 20, color: "#f0b95a", width: 1.4 } },
@@ -39,16 +40,14 @@ test("legacy state migrates once in memory with deterministic ids and unchanged 
   assert.deepEqual(chart.indicators, ["MA20", "VOL", "RSI", "MA20", "GHOST"], "input is not mutated");
 });
 
-test("startup precedence is saved > canonical indicatorInstances > legacy fields, per slot", () => {
-  const canonical = serializeCollection([{ id: "c1", definitionId: "RSI", name: "canon", settings: { visible: true } }]);
-  const saved = serializeCollection([{ id: "s1", definitionId: "VOL", name: "saved", settings: { visible: false } }]);
-  const chart = { indicatorInstances: JSON.parse(canonical), indicators: ["MA20"], indicatorSettings: {} };
-  assert.deepEqual(idsOf(resolveSlotCollection({ chart, catalog }).collection), ["c1"]);
-  assert.equal(resolveSlotCollection({ chart, catalog }).source, "canonical");
-  const both = resolveSlotCollection({ saved: JSON.parse(saved), chart, catalog });
-  assert.deepEqual([both.source, ...idsOf(both.collection)], ["saved", "s1"]);
-  const corrupt = resolveSlotCollection({ saved: { version: 1, instances: "nope" }, chart: { indicators: ["MA20"], indicatorSettings: {} }, catalog });
+test("startup: canonical indicatorInstances win over legacy fields; corrupt canonical falls back to legacy", () => {
+  const canonical = JSON.parse(serializeCollection([{ id: "c1", definitionId: "RSI", name: "canon", settings: { visible: true } }]));
+  const chart = { indicatorInstances: canonical, indicators: ["MA20"], indicatorSettings: {} };
+  const resolved = resolveSlotCollection({ chart, catalog });
+  assert.deepEqual([resolved.source, ...idsOf(resolved.collection)], ["canonical", "c1"]);
+  const corrupt = resolveSlotCollection({ chart: { indicatorInstances: { version: 1, instances: "nope" }, indicators: ["MA20"], indicatorSettings: {} }, catalog });
   assert.equal(corrupt.source, "legacy");
+  assert.deepEqual(idsOf(corrupt.collection), ["legacy:MA20"]);
   assert.ok(corrupt.warnings.some((item) => item.code === "INVALID_INSTANCES"));
 });
 
@@ -59,7 +58,7 @@ test("repeated definitions survive resolution; unavailable stored definitions ar
     { id: "c", definitionId: "MA20", name: "slow", settings: { period: 50 } },
     { id: "d", definitionId: "SCRIPT-GONE", name: "gone", settings: {} },
   ]));
-  const resolved = resolveSlotCollection({ saved: stored, chart: {}, catalog });
+  const resolved = resolveSlotCollection({ chart: { indicatorInstances: stored }, catalog });
   assert.deepEqual(idsOf(resolved.collection), ["a", "b", "c"]);
   assert.deepEqual(resolved.warnings.map((item) => item.definitionId), ["SCRIPT-GONE"]);
 });
@@ -125,34 +124,79 @@ test("id factory prefers randomUUID, checks collisions, and falls back safely", 
   assert.ok(![factory(), fallback(), throwing()].some((id) => id.startsWith("legacy:")));
 });
 
-test("per-slot persistence round-trips ids, order and settings without touching legacy keys", () => {
-  const legacy = { "northstar.indicators": '["MA20"]', "northstar.indicatorSettings": '{"MA20":{"period":9}}' };
-  const storage = createMemoryStorage({ ...legacy });
-  const slots = [0, 1, 2, 3].map((slot) => createIndicatorInstanceCollection(slot === 2 ? [] : [{ id: `s${slot}-a`, definitionId: "MA20", name: `n${slot}`, settings: { period: slot, visible: slot !== 1 } }]));
-  assert.deepEqual(saveShellInstanceSlots(storage, slots), { ok: true, error: null });
-  assert.deepEqual(storage.writes, [SHELL_INSTANCE_STORAGE_KEY]);
-  assert.equal(storage.getItem("northstar.indicators"), legacy["northstar.indicators"]);
-  const loaded = loadShellInstanceSlots(storage, [{}, {}, {}, {}], catalog);
-  assert.deepEqual(loaded.sources, ["saved", "saved", "saved", "saved"]);
-  loaded.collections.forEach((collection, slot) => assert.equal(serializeIndicatorInstanceCollection(collection), serializeIndicatorInstanceCollection(slots[slot])));
-  assert.deepEqual(loaded.warnings, []);
+const LEGACY_KEYS = {
+  "northstar.symbol": "AMD", "northstar.indicators": '["MA20","RSI"]', "northstar.indicatorSettings": '{"MA20":{"period":9}}',
+  "northstar.secondarySymbols": '["QQQ","SPY","TSLA"]', "northstar.secondaryIndicators": '[["VOL"],[],["MA50"]]',
+};
+const slotsFor = (prefix) => [0, 1, 2, 3].map((slot) => createIndicatorInstanceCollection(slot === 2 ? [] : [{ id: `${prefix}${slot}-a`, definitionId: "MA20", name: `n${slot}`, settings: { period: slot + 1, visible: slot !== 1 } }]));
+
+test("first edit on a legacy-only profile creates the canonical workspace and leaves legacy keys untouched", () => {
+  const storage = createMemoryStorage({ ...LEGACY_KEYS });
+  const loaded = loadWorkspace(storage, { persistMigration: false });
+  assert.equal(loaded.source, "legacy");
+  assert.equal(storage.map.has(WORKSPACE_KEY), false);
+  const startup = resolveShellInstanceSlots(loaded.workspace.charts, catalog);
+  assert.deepEqual(startup.sources, ["legacy", "legacy", "legacy", "legacy"]);
+  assert.deepEqual(idsOf(startup.collections[1]), ["legacy:VOL"]);
+  assert.deepEqual(idsOf(startup.collections[2]), []);
+  assert.deepEqual(idsOf(startup.collections[3]), ["legacy:MA50"]);
+  assert.deepEqual(saveShellInstances(storage, startup.collections), { ok: true, error: null });
+  assert.equal(storage.map.has(WORKSPACE_KEY), true);
+  for (const [key, value] of Object.entries(LEGACY_KEYS)) assert.equal(storage.getItem(key), value, `${key} unchanged`);
+  assert.ok(storage.writes.every((key) => [WORKSPACE_KEY, STAGED_KEY].includes(key)), `only workspace keys written: ${storage.writes}`);
+  const reloaded = loadWorkspace(storage, { persistMigration: false });
+  assert.equal(reloaded.source, "canonical");
+  assert.equal(reloaded.workspace.charts[0].symbol, "AMD");
+  reloaded.workspace.charts.forEach((chart) => assert.equal("indicators" in chart || "indicatorSettings" in chart, false, "no competing legacy fields"));
 });
 
-test("a corrupt stored slot falls back for that slot only; storage failures are reported not thrown", () => {
-  const good = createIndicatorInstanceCollection([{ id: "g", definitionId: "RSI", name: "RSI", settings: {} }]);
-  const raw = `{"schema":"northstar.indicatorInstances","version":1,"slots":[${serializeIndicatorInstanceCollection(good)},{"version":1,"instances":[{"id":"x"}]},null,${serializeIndicatorInstanceCollection(good)}]}`;
-  const storage = createMemoryStorage({ [SHELL_INSTANCE_STORAGE_KEY]: raw });
-  const charts = [{}, { indicators: ["VOL"], indicatorSettings: {} }, { indicators: ["MA20"], indicatorSettings: {} }, {}];
-  const loaded = loadShellInstanceSlots(storage, charts, catalog);
-  assert.deepEqual(loaded.sources, ["saved", "legacy", "legacy", "saved"]);
-  assert.deepEqual(idsOf(loaded.collections[1]), ["legacy:VOL"]);
-  assert.ok(loaded.warnings.some((item) => item.slot === 1 && item.code === "INVALID_INSTANCES"));
+test("edits persist through canonical reload; canonical wins over legacy keys; four slots stay isolated", () => {
+  const storage = createMemoryStorage({ ...LEGACY_KEYS });
+  const first = slotsFor("s");
+  assert.equal(saveShellInstances(storage, first).ok, true);
+  const reload = () => resolveShellInstanceSlots(loadWorkspace(storage, { persistMigration: false }).workspace.charts, catalog);
+  let startup = reload();
+  assert.deepEqual(startup.sources, ["canonical", "canonical", "canonical", "canonical"]);
+  startup.collections.forEach((collection, slot) => assert.equal(serializeIndicatorInstanceCollection(collection), serializeIndicatorInstanceCollection(first[slot])));
+  assert.deepEqual(idsOf(startup.collections[2]), [], "an emptied slot stays empty instead of re-migrating legacy ids");
+  const edited = [...startup.collections];
+  edited[3] = replaceIndicatorInstanceSettings(edited[3], "s3-a", { period: 99 });
+  assert.equal(saveShellInstances(storage, edited).ok, true);
+  startup = reload();
+  assert.deepEqual(startup.collections.map((c) => c.instances.map((i) => i.settings.period ?? null)), [[1], [2], [], [99]]);
+  assert.equal(storage.getItem("northstar.indicators"), LEGACY_KEYS["northstar.indicators"]);
+});
 
-  assert.equal(loadShellInstanceSlots(createMemoryStorage({ [SHELL_INSTANCE_STORAGE_KEY]: "{not json" }), charts, catalog).sources.every((source) => source === "legacy"), true);
+test("saving preserves unrelated workspace fields, unknown fields and other chart state", () => {
+  const storage = createMemoryStorage();
+  const drawing = { id: "d1", type: "trend", p1: { time: 1, price: 2 }, p2: { time: 3, price: 4 } };
+  const base = loadWorkspace(createMemoryStorage(), { persistMigration: false }).workspace;
+  base.preferences.theme = "light";
+  base.layout.chartLayout = "grid";
+  base.charts[0].symbol = "AMD"; base.charts[0].drawings = [drawing]; base.charts[0].subPaneWeights = { "pane-RSI": 2 };
+  base.charts[1].timeframe = "1h"; base.charts[1].priceScale = 2;
+  base.customIndicatorScripts = [{ id: "script-1", title: "T", source: "indicator(\"T\")" }];
+  base.nextDrawingId = 7;
+  base.futureField = { keep: true };
+  assert.equal(saveWorkspace(storage, base).ok, true);
+  assert.equal(saveShellInstances(storage, slotsFor("p")).ok, true);
+  const after = loadWorkspace(storage, { persistMigration: false }).workspace;
+  assert.equal(after.preferences.theme, "light");
+  assert.equal(after.layout.chartLayout, "grid");
+  assert.deepEqual([after.charts[0].symbol, after.charts[0].drawings.length, after.charts[0].subPaneWeights], ["AMD", 1, { "pane-RSI": 2 }]);
+  assert.deepEqual([after.charts[1].timeframe, after.charts[1].priceScale], ["1h", 2]);
+  assert.deepEqual(after.customIndicatorScripts.map((s) => s.id), ["script-1"]);
+  assert.equal(after.nextDrawingId, 7);
+  assert.deepEqual(after.futureField, { keep: true });
+  assert.deepEqual(idsOf(createIndicatorInstanceCollection(after.charts[1].indicatorInstances.instances)), ["p1-a"]);
+});
+
+test("save failures and bad input are reported, never thrown", () => {
   const failing = createMemoryStorage({}, { failSet: () => true });
-  assert.equal(saveShellInstanceSlots(failing, loaded.collections).ok, false);
-  assert.equal(saveShellInstanceSlots(failing, []).ok, false);
-  assert.equal(loadShellInstanceSlots(createMemoryStorage({}, { failGet: () => true }), charts, catalog).warnings.some((item) => item.code === "READ_FAILED"), true);
+  assert.equal(saveShellInstances(failing, slotsFor("f")).ok, false);
+  assert.equal(saveShellInstances(createMemoryStorage(), []).ok, false);
+  const unreadable = createMemoryStorage({}, { failGet: () => true });
+  assert.doesNotThrow(() => saveShellInstances(unreadable, slotsFor("u")));
 });
 
 test("slot exchange swaps whole collections; instances never leak between slots", () => {

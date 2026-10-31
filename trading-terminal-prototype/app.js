@@ -35,8 +35,8 @@ import {
 } from "./src/indicators/indicator-instances.js";
 import {
   addInstanceTemplate, appendDefinitionInstance, applyTemplateToCollection, buildDefinitionCatalog, calculationCacheKey,
-  createInstanceIdFactory, defaultSubPaneKey, duplicateInstance, getInstanceTemplate, loadShellInstanceSlots, removeInstanceTemplate,
-  renameInstanceTemplate, reorderInstances, replaceInstanceTemplateSnapshots, saveShellInstanceSlots, snapshotsFromCollection,
+  createInstanceIdFactory, defaultSubPaneKey, duplicateInstance, getInstanceTemplate, removeInstanceTemplate,
+  renameInstanceTemplate, reorderInstances, replaceInstanceTemplateSnapshots, resolveShellInstanceSlots, saveShellInstances, snapshotsFromCollection,
 } from "./src/indicators/instance-shell.js";
 
 function sameScriptAlertState(left, right) {
@@ -167,7 +167,7 @@ customIndicatorScripts.forEach((item) => indicators.push({
 
 // Indicator identity is the instance id; definitionId only selects the calculation. Legacy indicators + indicatorSettings
 // are migrated once in memory (deterministic `legacy:<definitionId>` ids) and the legacy localStorage keys are never rewritten.
-const initialIndicatorInstances = loadShellInstanceSlots(localStorage, initialCharts, buildDefinitionCatalog(indicators));
+const initialIndicatorInstances = resolveShellInstanceSlots(initialCharts, buildDefinitionCatalog(indicators));
 if (initialIndicatorInstances.warnings.length) console.warn("Northstar indicator instance recovery:", initialIndicatorInstances.warnings);
 
 const state = {
@@ -658,9 +658,9 @@ function setIndicatorPane(id, pane, slot = state.activeChartSlot) {
   const patch = { pane }; if (pane === "sub" && !instance.settings.subPane) patch.subPane = defaultSubPaneKey(instance);
   if (!commitIndicatorInstances(slot, patchedInstances(slot, [[id, patch]]))) return; refreshIndicatorViews(slot); toast(`${indicatorLabel(id, slot)} 已移动到${pane === "main" ? "主图" : "独立副图窗格"}`);
 }
-/** Persists every slot's instance collection under one key; the legacy indicator keys are intentionally left untouched for rollback. */
+/** Persists all four slots into the canonical workspace (indicatorInstances only); legacy northstar.* keys are left untouched for rollback. */
 function saveIndicatorState() {
-  const result = saveShellInstanceSlots(localStorage, state.indicatorInstances);
+  const result = saveShellInstances(localStorage, state.indicatorInstances);
   if (!result.ok) { console.warn("Northstar indicator instance save failed:", result.error); toast("指标布局保存失败：本地存储不可用或空间不足，刷新后可能丢失"); }
   return result.ok;
 }
@@ -1191,7 +1191,7 @@ function drawMiniChart(entry) {
   const timeframe = state.chartsLinked ? state.timeframe : (state.secondaryTimeframes[index] || "1D"), data = dataForSymbol(symbol, timeframe), cacheKey = marketCacheKey(symbol, timeframe);
   const rect = fitCanvas(entry.canvas, entry.context), width = rect.width, height = rect.height, ctx = entry.context; ctx.clearRect(0, 0, width, height); drawGrid(ctx, width, height, 4, 5);
   const view = miniView(entry.slot), start = view.start, end = view.end;
-  const visible = data.slice(start, Math.min(data.length, end)); if (!visible.length) { drawDataState(ctx, width, height, marketSeriesStatus.get(cacheKey)); entry.metrics = null; return; } const viewWidth = end - start; const pad = { top: 16, right: 54, bottom: 17, left: 7 }, plotWidth = width - pad.left - pad.right, activeIds = indicatorStateForSlot(entry.slot).active, subPanes = subPaneGroups(entry.slot), subAreaHeight = subPanes.length ? Math.min(height * .42, Math.max(42, subPanes.length * 38)) : 0, plotHeight = height - pad.top - pad.bottom - subAreaHeight;
+  const visible = data.slice(start, Math.min(data.length, end)); if (!visible.length) { drawDataState(ctx, width, height, marketSeriesStatus.get(cacheKey)); entry.metrics = null; return; } const viewWidth = end - start; const pad = { top: 16, right: 54, bottom: 17, left: 7 }, plotWidth = width - pad.left - pad.right, subPanes = subPaneGroups(entry.slot), subAreaHeight = subPanes.length ? Math.min(height * .42, Math.max(42, subPanes.length * 38)) : 0, plotHeight = height - pad.top - pad.bottom - subAreaHeight;
   const low = Math.min(...visible.map((bar) => bar.low)), high = Math.max(...visible.map((bar) => bar.high)), pricePad = (high - low || 1) * .08, autoMin = low - pricePad, autoMax = high + pricePad, autoRange = autoMax - autoMin || 1, priceState = priceStateForSlot(entry.slot), priceRange = autoRange * priceState.scale, priceCenter = (autoMin + autoMax) / 2 + priceState.offset * autoRange, yMin = priceCenter - priceRange / 2, yMax = priceCenter + priceRange / 2; const slot = plotWidth / viewWidth, xFor = (i) => pad.left + i * slot + slot / 2, yFor = (price) => pad.top + (yMax - price) / (yMax - yMin) * plotHeight, candleWidth = Math.max(1, Math.min(5, slot * .62)), chartType = chartTypeForSlot(entry.slot);
   if (["candles", "hollow"].includes(chartType)) visible.forEach((bar, i) => { const rising = bar.close >= bar.open, color = rising ? themeColor("--green") : themeColor("--red"), x = xFor(i); ctx.strokeStyle = color; ctx.fillStyle = color; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(x + .5, yFor(bar.high)); ctx.lineTo(x + .5, yFor(bar.low)); ctx.stroke(); const top = yFor(Math.max(bar.open, bar.close)), bodyHeight = Math.max(1, Math.abs(yFor(bar.open) - yFor(bar.close))); if (chartType === "hollow" && rising) ctx.strokeRect(x - candleWidth / 2, top, candleWidth, bodyHeight); else ctx.fillRect(x - candleWidth / 2, top, candleWidth, bodyHeight); });
   if (["line", "area"].includes(chartType)) { ctx.beginPath(); visible.forEach((bar, i) => i ? ctx.lineTo(xFor(i), yFor(bar.close)) : ctx.moveTo(xFor(i), yFor(bar.close))); if (chartType === "area") { ctx.lineTo(xFor(visible.length - 1), pad.top + plotHeight); ctx.lineTo(xFor(0), pad.top + plotHeight); ctx.closePath(); const gradient = ctx.createLinearGradient(0, pad.top, 0, pad.top + plotHeight); gradient.addColorStop(0, "rgba(109,141,255,.24)"); gradient.addColorStop(1, "rgba(109,141,255,.01)"); ctx.fillStyle = gradient; ctx.fill(); ctx.beginPath(); visible.forEach((bar, i) => i ? ctx.lineTo(xFor(i), yFor(bar.close)) : ctx.moveTo(xFor(i), yFor(bar.close))); } ctx.strokeStyle = themeColor("--accent-strong"); ctx.lineWidth = 1.6; ctx.stroke(); }
@@ -1207,7 +1207,7 @@ function drawMiniChart(entry) {
   if (state.chartsLinked && state.linkedHoverIndex != null) { const localIndex = state.linkedHoverIndex - start; if (localIndex >= 0 && localIndex < viewWidth) { const x = xFor(localIndex); ctx.strokeStyle = themeColor("--muted-2"); ctx.setLineDash([3, 3]); ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, height); ctx.stroke(); ctx.setLineDash([]); } }
   ctx.fillStyle = themeColor("--muted-2"); ctx.font = "9px ui-monospace, monospace"; ctx.textAlign = "right"; ctx.fillText(formatPrice(yMax), width - 5, pad.top + 3); ctx.fillText(formatPrice(yMin), width - 5, pad.top + plotHeight); ctx.textAlign = "left";
   entry.metrics = drawingMetrics;
-  const indicatorSummary = activeIds.filter((id) => indicatorVisible(id, entry.slot)).map((id) => indicatorLabel(id, entry.slot)).join(" · "); $(`[data-mini-symbol="${entry.slot}"]`).textContent = symbol; $(`[data-mini-timeframe="${entry.slot}"]`).textContent = indicatorSummary ? `${timeframe} · ${indicatorSummary}` : timeframe;
+  const indicatorSummary = state.indicatorInstances[entry.slot].instances.filter((instance) => instance.settings.visible !== false).map((instance) => instance.name).join(" · "); $(`[data-mini-symbol="${entry.slot}"]`).textContent = symbol; $(`[data-mini-timeframe="${entry.slot}"]`).textContent = indicatorSummary ? `${timeframe} · ${indicatorSummary}` : timeframe;
 }
 
 function drawMiniCharts() { miniCharts.forEach((entry) => { if (!entry.canvas.closest(".mini-chart-panel").hidden) drawMiniChart(entry); }); }
