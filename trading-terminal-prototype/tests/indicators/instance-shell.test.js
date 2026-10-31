@@ -4,7 +4,7 @@ import {
   addInstanceTemplate, appendDefinitionInstance, applyTemplateToCollection, buildDefinitionCatalog,
   calculationCacheKey, createInstanceIdFactory, defaultSubPaneKey, duplicateInstance, getInstanceTemplate,
   removeInstanceTemplate, renameInstanceTemplate, reorderInstances, replaceInstanceTemplateSnapshots, resolveShellInstanceSlots,
-  resolveScriptAlertInstance, resolveSlotCollection, saveShellInstances, scriptAlertSourceId, snapshotsFromCollection,
+  resolveScriptAlertInstance, resolveSlotCollection, saveScriptsAndInstances, saveShellInstances, scriptAlertSourceId, snapshotsFromCollection,
 } from "../../src/indicators/instance-shell.js";
 import {
   createIndicatorInstanceCollection, getIndicatorInstance, removeIndicatorInstance, replaceIndicatorInstanceSettings,
@@ -318,4 +318,46 @@ test("a newly imported alert on a migrated instance stays bound through duplicat
   // Old pre-cutover ref: resolved only by the definition fallback (first copy of that definition in the slot).
   assert.deepEqual(len(oldRef), ["definition", "ind-copy", 13]);
   assert.equal(resolveScriptAlertInstance([createIndicatorInstanceCollection([]), slot0, slot0, slot0], oldRef), null);
+});
+const scriptRecord = (id, source = "indicator(\"T\")") => ({ id, title: "T", source });
+const workspaceOf = (storage) => loadWorkspace(storage, { persistMigration: false }).workspace;
+const revisionNow = (storage) => JSON.parse(storage.getItem(WORKSPACE_KEY)).revision;
+
+test("script list and four instance collections change in the same canonical revision", () => {
+  const storage = createMemoryStorage({ "northstar.customIndicatorScripts": "[]", "northstar.indicators": '["MA20"]' });
+  assert.equal(saveShellInstances(storage, slotsFor("a")).ok, true);
+  const before = revisionNow(storage);
+  const collections = slotsFor("b");
+  const result = saveScriptsAndInstances(storage, [scriptRecord("script-1")], collections);
+  assert.deepEqual([result.ok, result.changed, result.mirrored], [true, true, true]);
+  assert.equal(revisionNow(storage), before + 1, "exactly one canonical revision for both changes");
+  const workspace = workspaceOf(storage);
+  assert.deepEqual(workspace.customIndicatorScripts.map((s) => s.id), ["script-1"]);
+  workspace.charts.forEach((chart, slot) => assert.equal(serializeIndicatorInstanceCollection(chart.indicatorInstances), serializeIndicatorInstanceCollection(collections[slot])));
+  assert.equal(storage.getItem("northstar.customIndicatorScripts"), JSON.stringify([scriptRecord("script-1")]), "legacy mirror follows");
+  assert.equal(storage.getItem("northstar.indicators"), '["MA20"]', "legacy indicator keys untouched");
+});
+
+test("a failed script + instance save changes nothing: canonical, legacy mirror and revision stay", () => {
+  let failing = false;
+  const storage = createMemoryStorage({ "northstar.customIndicatorScripts": "[]" }, { failSet: () => failing });
+  assert.equal(saveScriptsAndInstances(storage, [scriptRecord("old")], slotsFor("a")).ok, true);
+  const canonicalBefore = storage.getItem(WORKSPACE_KEY), mirrorBefore = storage.getItem("northstar.customIndicatorScripts");
+  failing = true;
+  const result = saveScriptsAndInstances(storage, [scriptRecord("old"), scriptRecord("new")], slotsFor("b"));
+  assert.deepEqual([result.ok, result.mirrored], [false, false]);
+  failing = false;
+  assert.equal(storage.getItem(WORKSPACE_KEY), canonicalBefore);
+  assert.equal(storage.getItem("northstar.customIndicatorScripts"), mirrorBefore, "no mirror after a failed canonical write");
+  assert.equal(storage.map.has(STAGED_KEY), false, "no stray staged copy");
+  assert.equal(saveScriptsAndInstances(storage, "nope", slotsFor("c")).ok, false);
+  assert.equal(saveScriptsAndInstances(storage, [], []).ok, false);
+  assert.equal(storage.getItem(WORKSPACE_KEY), canonicalBefore);
+});
+
+test("legacy mirror failure never fails the canonical script + instance transaction", () => {
+  const storage = createMemoryStorage({}, { failSet: (key) => key === "northstar.customIndicatorScripts" });
+  const result = saveScriptsAndInstances(storage, [scriptRecord("s")], slotsFor("m"));
+  assert.deepEqual([result.ok, result.mirrored], [true, false]);
+  assert.deepEqual(workspaceOf(storage).customIndicatorScripts.map((s) => s.id), ["s"]);
 });

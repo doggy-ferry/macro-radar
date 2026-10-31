@@ -36,7 +36,7 @@ import {
 import {
   addInstanceTemplate, appendDefinitionInstance, applyTemplateToCollection, buildDefinitionCatalog, calculationCacheKey,
   createInstanceIdFactory, defaultSubPaneKey, duplicateInstance, getInstanceTemplate, removeInstanceTemplate,
-  renameInstanceTemplate, reorderInstances, replaceInstanceTemplateSnapshots, resolveScriptAlertInstance, resolveShellInstanceSlots, saveShellInstances, scriptAlertSourceId, snapshotsFromCollection,
+  renameInstanceTemplate, reorderInstances, replaceInstanceTemplateSnapshots, resolveScriptAlertInstance, resolveShellInstanceSlots, saveScriptsAndInstances, saveShellInstances, scriptAlertSourceId, snapshotsFromCollection,
 } from "./src/indicators/instance-shell.js";
 import { writeThroughWorkspace } from "./src/storage/write-through.js";
 
@@ -662,6 +662,13 @@ function commitIndicatorInstances(slot, build) {
     candidate = state.indicatorInstances.map((collection, index) => (index === slot ? next : collection));
   } catch (error) { console.warn("Northstar indicator change rejected:", error); toast(error?.message || "指标更改无效，已忽略"); return false; }
   return commitIndicatorSlots(candidate);
+}
+/** Transaction: the script list and all four instance collections change in one canonical workspace update; memory is committed only after it succeeds. */
+function commitScriptsAndInstances(nextScripts, candidate) {
+  const result = saveScriptsAndInstances(localStorage, nextScripts, candidate);
+  if (!result.ok) { console.warn("Northstar script + instance save failed:", result.error); return false; }
+  if (!result.mirrored) console.warn("Northstar legacy mirror write failed: northstar.customIndicatorScripts");
+  customIndicatorScripts.splice(0, customIndicatorScripts.length, ...nextScripts); state.indicatorInstances = candidate; return true;
 }
 function commitIndicatorOrder(slot, orderedIds) { return commitIndicatorInstances(slot, (collection) => reorderInstances(collection, orderedIds)); }function splitIndicatorSubPane(id, slot = state.activeChartSlot) { const instance = indicatorInstance(id, slot); if (!instance) return; if (!commitIndicatorInstances(slot, patchedInstances(slot, [[id, { subPane: defaultSubPaneKey(instance) }]]))) return; refreshIndicatorViews(slot); toast(`${indicatorLabel(id, slot)} 已拆分为独立窗格`); }
 function mergeIndicatorSubPane(id, slot = state.activeChartSlot) {
@@ -1505,7 +1512,6 @@ function renderIndicatorList(query = "") {
 const DEFAULT_CUSTOM_SCRIPT = `indicator("彩色均线告警", overlay=true)\n\nfastLength = input("快速周期", 9, min=1, max=100)\nslowLength = input("慢速周期", 21, min=2, max=300)\nshowSignals = input.bool("显示买卖信号", true)\nfastColor = input.color("快线颜色", "#2dd4bf")\nslowColor = input.color("慢线颜色", "#f59e0b")\n\nfast = ema(close, fastLength)\nslow = ema(close, slowLength)\nbuy = crossover(fast, slow)\nsell = crossunder(fast, slow)\n\nplot(fast, fastColor, 2, "line")\nplot(slow, slowColor, 2, "dashed")\nsignal(showSignals && buy, "买", "up", fastColor)\nsignal(showSignals && sell, "卖", "down", "#fb7185")\nalertcondition(showSignals && buy, "均线金叉", "快速均线上穿慢速均线")\nalertcondition(showSignals && sell, "均线死叉", "快速均线下穿慢速均线")`;
 const SCRIPT_DRAFT_DELAY_MS = 600;
 const scriptEditorSession = { draftTimer: null, draftTargetId: null, draftSource: "", previewVersionId: null, diffVersionId: null, diffCollapsed: false, errorLine: null, gutterLines: 0, gutterErrorLine: null };
-function persistCustomIndicatorScripts(list = customIndicatorScripts) { return writeWorkspaceKey("northstar.customIndicatorScripts", JSON.stringify(list)); }
 function showScriptDiagnostic(message, type = "") { const node = $("#scriptDiagnostics"); node.textContent = message; node.className = `script-diagnostics ${type}`.trim(); }
 function formatScriptTime(ms) { return ms ? new Date(ms).toLocaleString("zh-CN", { hour12: false }) : "未知时间"; }
 function savedScriptRecord(id = state.scriptTargetId) { return id ? customIndicatorScripts.find((item) => item.id === id) || null : null; }
@@ -1755,43 +1761,37 @@ function saveScriptEditor() {
   const commit = savedIndex >= 0 ? commitScriptSave(customIndicatorScripts[savedIndex], fields, { now, label }) : { record: createScriptRecord({ id, ...fields }, { now, label }), created: true };
   if (savedIndex < 0) commit.version = commit.record.versions[0];
   const nextScripts = customIndicatorScripts.slice(); if (savedIndex >= 0) nextScripts[savedIndex] = commit.record; else nextScripts.push(commit.record);
-  // Persist before touching in-memory state so a storage failure leaves the running indicator and history untouched.
-  if (!persistCustomIndicatorScripts(nextScripts)) { cancelScriptDraft(); persistScriptDraft(draftId, $("#scriptSource").value); updateScriptDraftControls(); showScriptDiagnostic("保存失败：本地存储不可用或空间不足。图表仍运行原版本，编辑器内容未丢失。", "error"); return; }
-  customIndicatorScripts.splice(0, customIndicatorScripts.length, ...nextScripts);
-  cancelScriptDraft(); clearDraft(localStorage, draftId); scriptEditorSession.previewVersionId = null;
-  if (definition) {
-    definition.name = compiled.meta.title; definition.shortName = compiled.meta.title; definition.overlay = compiled.meta.overlay; definition.source = source;
-  } else {
-    const defaults = { visible: true, pane: compiled.meta.overlay ? "main" : "sub", color: compiled.plots[0].color, width: compiled.plots[0].width, ...Object.fromEntries(compiled.meta.inputs.map((input) => [`input_${input.key}`, input.defaultValue])) };
-    definition = { id, name: compiled.meta.title, shortName: compiled.meta.title, overlay: compiled.meta.overlay, custom: true, source, defaults }; indicators.push(definition);
-    state.scriptTargetId = id;
-  }
-  const versionNote = commit.created ? `新版本 ${commit.version.id}${previewId ? `（由 ${previewId} 恢复）` : ""}` : "内容未变化，未新增版本";
-  showScriptDiagnostic(`保存成功：${compiled.meta.title} · ${versionNote}`, "success");
-  definition.defaults = { ...definition.defaults, ...Object.fromEntries(compiled.meta.inputs.map((input) => [`input_${input.key}`, input.defaultValue])) };
-  // Every existing copy of the script (in every slot) gains newly declared inputs; copies keep their own values. One transaction for all slots.
+  // Build everything first; nothing in memory (scripts, definitions, instances) changes until the single canonical update succeeds.
+  const inputDefaults = Object.fromEntries(compiled.meta.inputs.map((input) => [`input_${input.key}`, input.defaultValue]));
+  const nextDefinition = definition
+    ? { ...definition, name: compiled.meta.title, shortName: compiled.meta.title, overlay: compiled.meta.overlay, source, defaults: { ...definition.defaults, ...inputDefaults } }
+    : { id, name: compiled.meta.title, shortName: compiled.meta.title, overlay: compiled.meta.overlay, custom: true, source, defaults: { visible: true, pane: compiled.meta.overlay ? "main" : "sub", color: compiled.plots[0].color, width: compiled.plots[0].width, ...inputDefaults } };
+  // Every existing copy of the script (in every slot) gains newly declared inputs; copies keep their own values.
   let candidate;
   try {
     candidate = state.indicatorInstances.map((collection) => {
-      const missing = collection.instances.filter((instance) => instance.definitionId === definition.id).map((instance) => [instance.id, Object.fromEntries(compiled.meta.inputs.map((input) => [`input_${input.key}`, input.defaultValue]).filter(([key]) => !(key in instance.settings)))]).filter(([, patch]) => Object.keys(patch).length);
+      const missing = collection.instances.filter((instance) => instance.definitionId === id).map((instance) => [instance.id, Object.fromEntries(Object.entries(inputDefaults).filter(([key]) => !(key in instance.settings)))]).filter(([, patch]) => Object.keys(patch).length);
       return missing.length ? patchCollection(collection, missing) : collection;
     });
     const activeSlot = state.activeChartSlot;
-    if (!candidate[activeSlot].instances.some((instance) => instance.definitionId === definition.id)) candidate[activeSlot] = appendDefinitionInstance(candidate[activeSlot], definition, nextIndicatorInstanceId());
-  } catch (error) { showScriptDiagnostic(`脚本已保存，但图表指标未更新：${error?.message || error}`, "error"); return; }
-  if (!commitIndicatorSlots(candidate)) { showScriptDiagnostic("脚本已保存，但图表指标未能保存到本地存储，图表保持不变。", "error"); return; }
+    if (!candidate[activeSlot].instances.some((instance) => instance.definitionId === id)) candidate[activeSlot] = appendDefinitionInstance(candidate[activeSlot], nextDefinition, nextIndicatorInstanceId());
+  } catch (error) { showScriptDiagnostic(`保存失败：${error?.message || error}。图表仍运行原版本，编辑器内容未丢失。`, "error"); return; }
+  if (!commitScriptsAndInstances(nextScripts, candidate)) { cancelScriptDraft(); persistScriptDraft(draftId, $("#scriptSource").value); updateScriptDraftControls(); showScriptDiagnostic("保存失败：本地存储不可用或空间不足。图表仍运行原版本，编辑器内容未丢失。", "error"); return; }
+  cancelScriptDraft(); clearDraft(localStorage, draftId); scriptEditorSession.previewVersionId = null;
+  if (definition) Object.assign(definition, nextDefinition); else { definition = nextDefinition; indicators.push(definition); state.scriptTargetId = id; }
+  const versionNote = commit.created ? `新版本 ${commit.version.id}${previewId ? `（由 ${previewId} 恢复）` : ""}` : "内容未变化，未新增版本";
+  showScriptDiagnostic(`保存成功：${compiled.meta.title} · ${versionNote}`, "success");
   renderIndicatorStack(); renderObjectTree(); redraw(); scheduleAlertEvaluation(); closeModals(); toast(`${compiled.meta.title} 已保存并添加到图表 · ${versionNote}`);
-}function deleteScriptEditor() {
+}
+function deleteScriptEditor() {
   const id = state.scriptTargetId, definition = indicators.find((item) => item.id === id && item.custom); if (!definition || !window.confirm(`删除自定义指标“${definition.name}”？`)) return;
-  const nextScripts = customIndicatorScripts.filter((item) => item.id !== id), previousInstances = state.indicatorInstances;
-  let candidate; try { candidate = previousInstances.map((collection) => createIndicatorInstanceCollection(collection.instances.filter((instance) => instance.definitionId !== id))); } catch (error) { showScriptDiagnostic(`删除失败：${error?.message || error}`, "error"); return; }
-  if (!commitIndicatorSlots(candidate)) { showScriptDiagnostic("删除失败：本地存储不可用或空间不足，脚本和图表均未改变。", "error"); return; }
-  if (!persistCustomIndicatorScripts(nextScripts)) { commitIndicatorSlots(previousInstances); showScriptDiagnostic("删除失败：本地存储不可用或空间不足，脚本和图表均未改变。", "error"); return; }
-  customIndicatorScripts.splice(0, customIndicatorScripts.length, ...nextScripts); const definitionIndex = indicators.findIndex((item) => item.id === id); if (definitionIndex >= 0) indicators.splice(definitionIndex, 1);
+  const nextScripts = customIndicatorScripts.filter((item) => item.id !== id);
+  let candidate; try { candidate = state.indicatorInstances.map((collection) => createIndicatorInstanceCollection(collection.instances.filter((instance) => instance.definitionId !== id))); } catch (error) { showScriptDiagnostic(`删除失败：${error?.message || error}`, "error"); return; }
+  if (!commitScriptsAndInstances(nextScripts, candidate)) { showScriptDiagnostic("删除失败：本地存储不可用或空间不足，脚本和图表均未改变。", "error"); return; }
+  const definitionIndex = indicators.findIndex((item) => item.id === id); if (definitionIndex >= 0) indicators.splice(definitionIndex, 1);
   cancelScriptDraft(); clearDraft(localStorage, id);
   state.scriptTargetId = null; renderIndicatorStack(); renderIndicatorList(); renderObjectTree(); redraw(); scheduleAlertEvaluation(); closeModals(); toast("自定义指标脚本已删除");
 }
-
 function exportCurrentScript() {
   const source = $("#scriptSource").value.trim(); if (!source) { showScriptDiagnostic("没有可导出的脚本。", "error"); return; }
   const compiled = validateScriptEditor(); if (!compiled) return;

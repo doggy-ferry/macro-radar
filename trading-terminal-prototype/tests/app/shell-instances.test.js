@@ -13,6 +13,7 @@ import { reorderInstances } from "../../src/indicators/instance-shell.js";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const store = new Map();
 const recorded = new Map();
+const fieldValues = new Map(); // value of form controls by selector (e.g. the script editor)
 const errors = [];
 const noop = () => {};
 // The app starts refresh timers at import; unref them so the test process can exit. Test sleeps keep the real timer.
@@ -32,7 +33,8 @@ function stub(selector = "") {
       if (key === "getBoundingClientRect") return () => ({ width: 800, height: 400, left: 0, top: 0, right: 800, bottom: 400 });
       if (key === "querySelectorAll") return () => [];
       if (key === "hidden") return false;
-      if (key === "value" || key === "textContent" || key === "innerHTML") return "";
+      if (key === "value") return fieldValues.has(selector) ? fieldValues.get(selector) : "";
+      if (key === "textContent" || key === "innerHTML") return "";
       if (key === "clientHeight" || key === "clientWidth") return 400;
       return stub();
     },
@@ -71,7 +73,7 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "northstar-shell-"));
 let bootCount = 0;
 async function boot() {
   const source = fs.readFileSync(path.join(root, "app.js"), "utf8").replaceAll('from "./src/', `from "${pathToFileURL(root).href}/src/`)
-    + "\nglobalThis.__t = { state, miniCharts, drawMiniChart, indicatorPane, indicatorPlots, indicatorSetting, commitIndicatorInstances, patchedInstances, addIndicatorInstanceToSlot, duplicateIndicatorInstanceInSlot, renameIndicatorInstanceInSlot, removeIndicatorInstanceFromSlot, toggleIndicatorVisibility, setIndicatorPane, applySavedIndicatorTemplate, promoteMiniChart, indicators, commitIndicatorOrder, deleteScriptEditor, selectSymbol, selectTimeframe, setChartLayout, setChartType, persistDrawings, scriptAlertCandidatesForSlot, scriptAlertSource };\n";
+    + "\nglobalThis.__t = { state, miniCharts, drawMiniChart, indicatorPane, indicatorPlots, indicatorSetting, commitIndicatorInstances, patchedInstances, addIndicatorInstanceToSlot, duplicateIndicatorInstanceInSlot, renameIndicatorInstanceInSlot, removeIndicatorInstanceFromSlot, toggleIndicatorVisibility, setIndicatorPane, applySavedIndicatorTemplate, promoteMiniChart, indicators, customIndicatorScripts, saveScriptEditor, commitIndicatorOrder, deleteScriptEditor, selectSymbol, selectTimeframe, setChartLayout, setChartType, persistDrawings, scriptAlertCandidatesForSlot, scriptAlertSource };\n";
   const file = path.join(tmp, `app-${bootCount += 1}.mjs`);
   fs.writeFileSync(file, source);
   await import(pathToFileURL(file).href);
@@ -280,4 +282,74 @@ test("a failed save leaves state and slot collections untouched for every instan
   assert.equal(JSON.parse(store.get(WORKSPACE_KEY)).workspace.charts[0].indicatorInstances.instances.length, 4);
   app.promoteMiniChart(1);
   assert.deepEqual(app.state.indicatorInstances[1].instances.map((i) => i.definitionId), ["MA20", "RSI", "script-1", "MA20"], "exchange commits once storage recovers");
+});
+test("script save and delete are one canonical transaction with the four instance collections", async () => {
+  store.clear(); errors.length = 0; fieldValues.clear();
+  const v1 = 'indicator("T", overlay=true)\nlen = input("周期", 5, min=1, max=100)\nfast = ema(close, len)\nplot(fast, "#ffffff", 1.5, "line")';
+  const v2 = 'indicator("T2", overlay=true)\nlen = input("周期", 5, min=1, max=100)\nmult = input("倍数", 2, min=1, max=10)\nfast = ema(close, len)\nplot(fast, "#ffffff", 1.5, "line")';
+  const brandNew = 'indicator("N", overlay=true)\nlen = input("周期", 7, min=1, max=100)\nfast = ema(close, len)\nplot(fast, "#00ff00", 1.5, "line")';
+  store.set("northstar.customIndicatorScripts", JSON.stringify([{ id: "script-1", title: "T", source: v1 }]));
+  store.set("northstar.indicators", JSON.stringify(["script-1"])); store.set("northstar.indicatorSettings", "{}");
+  const app = await boot();
+  app.addIndicatorInstanceToSlot("RSI", 0); // creates the canonical workspace
+  const canonicalWs = () => JSON.parse(store.get(WORKSPACE_KEY)).workspace, revision = () => JSON.parse(store.get(WORKSPACE_KEY)).revision;
+  const world = () => JSON.stringify({
+    canonical: store.get(WORKSPACE_KEY), mirror: store.get("northstar.customIndicatorScripts"), scripts: app.customIndicatorScripts,
+    definitions: app.indicators.filter((d) => d.custom).map((d) => [d.id, d.name, d.source, d.defaults]), instances: app.state.indicatorInstances, target: app.state.scriptTargetId,
+  });
+  const instancesRef = () => app.state.indicatorInstances;
+
+  // --- edit an existing script: failure changes nothing --------------------------------------------------------
+  fieldValues.set("#scriptSource", v2); app.state.scriptTargetId = "script-1";
+  let before = world(), ref = instancesRef();
+  failWrites = true; errors.length = 0;
+  app.saveScriptEditor();
+  failWrites = false;
+  assert.equal(world(), before, "failed edit: canonical, mirror, scripts, definitions, instances unchanged");
+  assert.equal(instancesRef(), ref);
+  assert.ok(errors.some((e) => e.includes("script + instance save failed")));
+  // --- success: script and instances land in the same revision -------------------------------------------------
+  const revBefore = revision();
+  app.saveScriptEditor();
+  assert.equal(revision(), revBefore + 1, "one canonical revision for script + instances");
+  assert.match(canonicalWs().customIndicatorScripts[0].source, /mult/);
+  const migrated = canonicalWs().charts[0].indicatorInstances.instances.find((i) => i.id === "legacy:script-1");
+  assert.equal(migrated.settings.input_mult, 2, "existing copy gained the new input in the same revision");
+  assert.match(app.indicators.find((d) => d.id === "script-1").source, /mult/);
+  assert.equal(JSON.parse(store.get("northstar.customIndicatorScripts"))[0].source, v2.trim(), "legacy mirror follows canonical");
+
+  // --- create a new script: failure leaves no definition, script or instance ----------------------------------------
+  fieldValues.set("#scriptSource", brandNew); app.state.scriptTargetId = null;
+  before = world(); ref = instancesRef();
+  failWrites = true; errors.length = 0;
+  app.saveScriptEditor();
+  failWrites = false;
+  assert.equal(world(), before, "failed create: nothing changed");
+  assert.equal(instancesRef(), ref);
+  assert.equal(app.state.scriptTargetId, null);
+  const rev2 = revision();
+  app.saveScriptEditor();
+  assert.equal(revision(), rev2 + 1);
+  const created = canonicalWs().customIndicatorScripts.find((s) => s.id !== "script-1");
+  assert.ok(created, "new script persisted");
+  assert.ok(canonicalWs().charts[0].indicatorInstances.instances.some((i) => i.definitionId === created.id), "its instance persisted in the same revision");
+  assert.ok(app.indicators.some((d) => d.id === created.id) && app.customIndicatorScripts.some((s) => s.id === created.id));
+  assert.equal(app.state.scriptTargetId, created.id);
+
+  // --- delete: failure changes nothing; success removes script and every instance in one revision ------------
+  app.state.scriptTargetId = "script-1";
+  before = world(); ref = instancesRef();
+  failWrites = true; errors.length = 0;
+  app.deleteScriptEditor();
+  failWrites = false;
+  assert.equal(world(), before, "failed delete: nothing changed");
+  assert.equal(instancesRef(), ref);
+  const rev3 = revision();
+  app.deleteScriptEditor();
+  assert.equal(revision(), rev3 + 1);
+  assert.deepEqual(canonicalWs().customIndicatorScripts.map((s) => s.id), [created.id]);
+  assert.equal(canonicalWs().charts.some((chart) => chart.indicatorInstances.instances.some((i) => i.definitionId === "script-1")), false);
+  assert.equal(app.indicators.some((d) => d.id === "script-1"), false);
+  assert.deepEqual(JSON.parse(store.get("northstar.customIndicatorScripts")).map((s) => s.id), [created.id]);
+  assert.equal(errors.some((e) => e.startsWith("uncaught") || e.startsWith("unhandledRejection")), false);
 });

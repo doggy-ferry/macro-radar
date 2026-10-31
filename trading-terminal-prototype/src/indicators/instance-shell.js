@@ -24,6 +24,7 @@ import {
 import { updateCanonicalWorkspace } from "../storage/write-through.js";
 
 export const SHELL_SLOT_COUNT = 4;
+const LEGACY_SCRIPTS_KEY = "northstar.customIndicatorScripts";
 
 const NAME_LIMIT = 80;
 const DUPLICATE_SUFFIX = " 副本";
@@ -157,6 +158,26 @@ export function saveShellInstances(storage, collections) {
   }
 }
 
+/**
+ * 自定义脚本列表与 4 个槽位的实例集合在同一次规范工作区更新中成功或失败。
+ * 规范写入成功后，旧的 northstar.customIndicatorScripts 镜像仅尽力而为（失败不影响结果）。
+ * 失败时不写任何内容：规范工作区、脚本列表与实例全部保持原样，也不写镜像。
+ * @returns {{ ok: boolean, changed: boolean, error: string|null, mirrored: boolean }}
+ */
+export function saveScriptsAndInstances(storage, scripts, collections) {
+  if (!Array.isArray(scripts)) return { ok: false, changed: false, error: "scripts 必须是数组", mirrored: false };
+  if (!Array.isArray(collections) || collections.length !== SHELL_SLOT_COUNT) return { ok: false, changed: false, error: "需要 4 个图表槽的实例集合", mirrored: false };
+  let text;
+  try { text = JSON.stringify(scripts); } catch (error) { return { ok: false, changed: false, error: String(error?.message ?? error), mirrored: false }; }
+  const result = updateCanonicalWorkspace(storage, (workspace) => {
+    workspace.customIndicatorScripts = JSON.parse(text);
+    Object.assign(workspace, patchWorkspaceInstances(workspace, collections));
+  });
+  if (!result.ok) return { ok: false, changed: false, error: result.error, mirrored: false };
+  let mirrored = true;
+  try { storage.setItem(LEGACY_SCRIPTS_KEY, text); } catch { mirrored = false; }
+  return { ok: true, changed: result.changed, error: null, mirrored };
+}
 /**
  * 脚本告警来源：新导入规则的 sourceRef.scriptId 始终是所选指标实例的 id，包括迁移实例
  * （`legacy:<definitionId>`）。规则因此绑定到具体实例，复制或重排后不会改指向。
