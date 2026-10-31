@@ -23,6 +23,8 @@
  *   settings 的字符串值是 JSON 安全的用户内容，允许换行等控制字符。
  * - 每个操作都会完整校验参数，从不修改参数，返回深冻结、与调用方无共享引用的新值。
  *   错误使用 IndicatorInstanceError 显式抛出。
+ * - 旧状态迁移只读取三个参数，结果是 { collection, warnings }。不可用的定义跳过并
+ *   写入 warnings，绝不伪造实例。
  */
 
 export const INDICATOR_INSTANCE_VERSION = 1;
@@ -95,6 +97,9 @@ const DUPLICATE_FIELDS = ["id", "name", "index"];
 const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const CONTROL_CHARS = /[\p{Cc}\p{Zl}\p{Zp}]/u;
 const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+// 模块加载时捕获，之后对 Map.prototype 或其迭代器的污染无法介入目录读取。
+const mapSize = Object.getOwnPropertyDescriptor(Map.prototype, "size").get;
+const mapForEach = Map.prototype.forEach;
 
 const fail = (code, message, details) => { throw new IndicatorInstanceError(code, message, details); };
 
@@ -468,6 +473,113 @@ export function listIndicatorInstances(collection) {
   return normalizeIndicatorInstanceCollection(collection).instances;
 }
 
+/** activeIds 只含字符串，因此可以安全地交给 Proxy 探测。 */
+function readActiveIds(value, context) {
+  const ids = readArray(value, "activeIds", E.INVALID_ARGUMENT, L.instances, E.CAPACITY_EXCEEDED, context);
+  const seen = new Set();
+  ids.forEach((id, index) => {
+    checkId(id, "activeIds", E.INVALID_ARGUMENT, L.definitionIdLength);
+    if (seen.has(id)) fail(E.DUPLICATE_ID, `definitionId“${id}”重复`, { field: "activeIds", index, id });
+    seen.add(id);
+  });
+  return ids;
+}
+
+/**
+ * 未激活的条目同样完整校验：Proxy 探测会克隆整个容器，任何未走过的值都可能触发 getter。
+ * 这些条目不进入结果。
+ */
+function readLegacySettings(value, context) {
+  const entries = readFields(value, E.INVALID_ARGUMENT, "settingsByDefinitionId", context);
+  const settings = Object.create(null);
+  for (const key of Object.keys(entries)) {
+    checkId(key, "settingsByDefinitionId", E.INVALID_ARGUMENT, L.definitionIdLength);
+    spend(context, key.length + 1, "settingsByDefinitionId");
+    settings[key] = copySettings(entries[key], context);
+  }
+  return settings;
+}
+
+/**
+ * 只有 defaults 与标签字段进入结果，其余字段只校验是否为普通数据。字符串不计入预算，
+ * 因为自定义指标的 source 是脚本正文，不受 settings 字符串上限约束，也不会被保留。
+ */
+function readDefinition(value, key, context) {
+  const raw = readFields(value, E.INVALID_ARGUMENT, "definition", context);
+  if (raw.id !== key) fail(E.INVALID_ARGUMENT, `定义 id 必须与键“${key}”一致`, { field: "id", id: key });
+  for (const field of Object.keys(raw)) {
+    checkJsonKey(field, "definition", context);
+    if (field !== "defaults" && typeof raw[field] !== "string") copyJson(raw[field], `definition.${field}`, 0, context);
+  }
+  for (const field of ["shortName", "name"]) {
+    if (raw[field] !== undefined && raw[field] !== null && typeof raw[field] !== "string") fail(E.INVALID_ARGUMENT, `定义的 ${field} 必须是字符串`, { field, id: key });
+  }
+  return { shortName: raw.shortName, name: raw.name, defaults: copySettings(raw.defaults, context) };
+}
+
+/** 读取普通对象或原生 Map 目录。Map 的品牌检查会拒绝伪装成 Map 的 Proxy，不访问其内容。 */
+function readCatalogEntries(value, context) {
+  if (value === null || typeof value !== "object" || Object.getPrototypeOf(value) !== Map.prototype) {
+    return Object.entries(readFields(value, E.INVALID_ARGUMENT, "definitionsById", context));
+  }
+  const size = mapSize.call(value);
+  if (size > context.remaining) fail(E.PAYLOAD_TOO_LARGE, "定义目录过大", { field: "definitionsById" });
+  if (Reflect.ownKeys(value).length) fail(E.INVALID_ARGUMENT, "定义目录不能包含额外属性", { field: "definitionsById" });
+  const entries = [];
+  mapForEach.call(value, (definition, key) => { entries.push([key, definition]); });
+  return entries;
+}
+
+function readDefinitionCatalog(value, context) {
+  const catalog = Object.create(null);
+  for (const [key, definition] of readCatalogEntries(value, context)) {
+    checkId(key, "definitionsById", E.INVALID_ARGUMENT, L.definitionIdLength);
+    spend(context, key.length + 1, "definitionsById");
+    catalog[key] = readDefinition(definition, key, context);
+  }
+  return catalog;
+}
+
+/** 空白标签视为缺失；非空但违反命名规则的标签由 buildInstance 显式拒绝，不静默换名。 */
+function legacyName(definition, definitionId) {
+  return [definition.shortName, definition.name].find((label) => label?.trim()) ?? definitionId;
+}
+
+/**
+ * 把 schema 0 的 activeIds + settingsByDefinitionId 迁移为 v1 集合。
+ * 与 app.js 现有恢复逻辑一致，settings 是顶层浅合并，旧值整体覆盖同名默认值。
+ * 没有旧设置条目的定义直接使用默认值。
+ * @param {readonly string[]} activeIds
+ * @param {Record<string, object>} settingsByDefinitionId
+ * @param {Record<string, object> | Map<string, object>} definitionsById
+ * @returns {Readonly<{ collection: object, warnings: readonly Readonly<{ code: "UNAVAILABLE_DEFINITION", definitionId: string, message: string }>[] }>}
+ */
+export function migrateLegacyIndicatorState(activeIds, settingsByDefinitionId, definitionsById) {
+  return guarded(() => {
+    const context = createContext();
+    const ids = readActiveIds(activeIds, context);
+    const legacySettings = readLegacySettings(settingsByDefinitionId, context);
+    const catalog = readDefinitionCatalog(definitionsById, context);
+    rejectProxies(context, E.INVALID_ARGUMENT);
+    const instances = [];
+    const warnings = [];
+    for (const definitionId of ids) {
+      const definition = catalog[definitionId];
+      if (!definition) {
+        warnings.push(Object.freeze({ code: "UNAVAILABLE_DEFINITION", definitionId, message: `指标定义“${definitionId}”不可用，已跳过` }));
+        continue;
+      }
+      instances.push(buildInstance({
+        id: `${LEGACY_ID_PREFIX}${definitionId}`,
+        definitionId,
+        name: legacyName(definition, definitionId),
+        settings: { ...definition.defaults, ...legacySettings[definitionId] },
+      }, createContext(), `instances[${instances.length}]`));
+    }
+    return Object.freeze({ collection: buildCollection(instances), warnings: Object.freeze(warnings) });
+  }, E.INVALID_ARGUMENT, "旧指标状态无法读取");
+}
+
 /** 规范序列化：相同逻辑内容总是产生相同字节，与输入的键顺序无关。 */
 export function serializeIndicatorInstanceCollection(collection) {
   return serializeCollection(normalizeIndicatorInstanceCollection(collection));
@@ -477,5 +589,5 @@ for (const fn of [
   normalizeIndicatorInstance, createIndicatorInstance, normalizeIndicatorInstanceCollection, createIndicatorInstanceCollection,
   addIndicatorInstance, duplicateIndicatorInstance, renameIndicatorInstance, replaceIndicatorInstanceSettings,
   removeIndicatorInstance, moveIndicatorInstance, getIndicatorInstance, listIndicatorInstances,
-  serializeIndicatorInstanceCollection,
+  migrateLegacyIndicatorState, serializeIndicatorInstanceCollection,
 ]) Object.freeze(fn);

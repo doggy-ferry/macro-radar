@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {
   INDICATOR_INSTANCE_ERRORS, INDICATOR_INSTANCE_LIMITS, INDICATOR_INSTANCE_VERSION, IndicatorInstanceError,
   addIndicatorInstance, createIndicatorInstance, createIndicatorInstanceCollection, duplicateIndicatorInstance,
-  getIndicatorInstance, listIndicatorInstances, moveIndicatorInstance, normalizeIndicatorInstance,
+  getIndicatorInstance, listIndicatorInstances, migrateLegacyIndicatorState, moveIndicatorInstance, normalizeIndicatorInstance,
   normalizeIndicatorInstanceCollection, removeIndicatorInstance, renameIndicatorInstance,
   replaceIndicatorInstanceSettings, serializeIndicatorInstanceCollection,
 } from "../../src/indicators/indicator-instances.js";
@@ -512,5 +512,336 @@ test("inputs are not mutated and outputs stay detached from later input changes"
 });
 
 test("exported functions are frozen", () => {
-  for (const fn of [createIndicatorInstance, normalizeIndicatorInstanceCollection, moveIndicatorInstance, serializeIndicatorInstanceCollection]) assert.ok(Object.isFrozen(fn));
+  for (const fn of [createIndicatorInstance, normalizeIndicatorInstanceCollection, moveIndicatorInstance, migrateLegacyIndicatorState, serializeIndicatorInstanceCollection]) assert.ok(Object.isFrozen(fn));
+});
+
+const definition = (id, extra = {}) => ({ id, name: `${id} long`, shortName: id, overlay: true, defaults: { visible: true, period: 20, color: "#f0b95a" }, ...extra });
+const catalogOf = (...ids) => Object.fromEntries(ids.map((id) => [id, definition(id)]));
+const migrate = (activeIds, legacy = {}, catalog = catalogOf(...activeIds)) => migrateLegacyIndicatorState(activeIds, legacy, catalog);
+const fromJson = (text) => JSON.parse(text);
+
+test("migration preserves activeIds order exactly and emits reserved ids", () => {
+  const { collection, warnings } = migrate(["RSI", "MA50", "VOL", "MA20"]);
+  assert.deepEqual(idsOf(collection), ["legacy:RSI", "legacy:MA50", "legacy:VOL", "legacy:MA20"]);
+  assert.deepEqual(collection.instances.map((item) => item.definitionId), ["RSI", "MA50", "VOL", "MA20"]);
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(migrate([], {}, {}), { collection: { version: 1, instances: [] }, warnings: [] });
+  const nested = "legacy:x";
+  assert.equal(migrate([nested]).collection.instances[0].id, `legacy:${nested}`);
+  const longest = "d".repeat(L.definitionIdLength);
+  assert.equal(migrate([longest], {}, { [longest]: definition(longest, { shortName: "MA" }) }).collection.instances[0].id.length, L.idLength);
+});
+
+test("migration merges defaults with legacy overrides at the top level", () => {
+  const catalog = { MA: definition("MA", { defaults: { period: 20, color: "#111111", style: { dash: true, width: 2 }, futureDefault: [1] } }) };
+  const legacy = { MA: { period: 50, style: { width: 3 }, pane: "sub", futureLegacy: { nested: [null, "x"] }, color: null, zero: -0 } };
+  assert.deepEqual(migrate(["MA"], legacy, catalog).collection.instances[0], {
+    id: "legacy:MA",
+    definitionId: "MA",
+    name: "MA",
+    settings: { period: 50, color: null, style: { width: 3 }, futureDefault: [1], pane: "sub", futureLegacy: { nested: [null, "x"] }, zero: 0 },
+  });
+  assert.deepEqual(migrate(["MA"], {}, catalog).collection.instances[0].settings, catalog.MA.defaults);
+  assert.deepEqual(migrate(["MA"], { MA: {} }, { MA: definition("MA", { defaults: {} }) }).collection.instances[0].settings, {});
+  throwsCode(() => migrate(["MA"], legacy, { MA: { id: "MA" } }), E.INVALID_SETTINGS);
+});
+
+test("migration names come from shortName, then name, then definitionId", () => {
+  const nameOf = (extra) => {
+    const item = definition("MA", extra);
+    for (const key of Object.keys(extra)) if (extra[key] === undefined) delete item[key];
+    return migrate(["MA"], {}, { MA: item }).collection.instances[0].name;
+  };
+  assert.equal(nameOf({ shortName: "  MA 快线  ", name: "移动平均线" }), "MA 快线");
+  assert.equal(nameOf({ shortName: undefined, name: " 移动平均线 " }), "移动平均线");
+  assert.equal(nameOf({ shortName: "   ", name: "移动平均线" }), "移动平均线");
+  assert.equal(nameOf({ shortName: null, name: "移动平均线" }), "移动平均线");
+  assert.equal(nameOf({ shortName: undefined, name: undefined }), "MA");
+  assert.equal(nameOf({ shortName: "", name: " " }), "MA");
+  assert.equal(nameOf({ shortName: "N".repeat(L.nameLength) }).length, L.nameLength);
+  for (const shortName of ["N".repeat(L.nameLength + 1), "a\nb", "\ud800"]) throwsCode(() => nameOf({ shortName, name: "fallback" }), E.INVALID_INSTANCE);
+  for (const shortName of [1, true, {}, []]) throwsCode(() => nameOf({ shortName }), E.INVALID_ARGUMENT);
+  const longId = "d".repeat(L.nameLength + 1);
+  throwsCode(() => migrate([longId], {}, { [longId]: { id: longId, defaults: {} } }), E.INVALID_INSTANCE);
+});
+
+test("unavailable definitions are skipped with stable frozen warnings", () => {
+  const legacy = { RSI: { period: 14 }, Gone: { period: 9 } };
+  const result = migrate(["Gone", "RSI", "toString", "MA"], legacy, catalogOf("RSI", "MA"));
+  assert.deepEqual(idsOf(result.collection), ["legacy:RSI", "legacy:MA"]);
+  assert.deepEqual(result.warnings, [
+    { code: "UNAVAILABLE_DEFINITION", definitionId: "Gone", message: "指标定义“Gone”不可用，已跳过" },
+    { code: "UNAVAILABLE_DEFINITION", definitionId: "toString", message: "指标定义“toString”不可用，已跳过" },
+  ]);
+  assert.deepEqual(Object.keys(result), ["collection", "warnings"]);
+  assert.deepEqual(Object.keys(result.warnings[0]), ["code", "definitionId", "message"]);
+  assertDeepFrozen(result);
+  const none = migrate(["Gone"], {}, {});
+  assert.deepEqual(none.collection, { version: 1, instances: [] });
+  assert.equal(none.warnings.length, 1);
+});
+
+test("inactive settings and definitions stay out of the result but are still validated", () => {
+  const result = migrate(["MA"], { MA: { period: 1 }, RSI: { period: 2 } }, catalogOf("MA", "RSI"));
+  assert.deepEqual(idsOf(result.collection), ["legacy:MA"]);
+  assert.deepEqual(result.warnings, []);
+  throwsCode(() => migrate(["MA"], { RSI: { n: Number.NaN } }), E.INVALID_SETTINGS);
+  throwsCode(() => migrate(["MA"], { RSI: null }), E.INVALID_SETTINGS);
+  throwsCode(() => migrate(["MA"], {}, { ...catalogOf("MA"), RSI: definition("Other") }), E.INVALID_ARGUMENT);
+});
+
+test("migration does not mutate or share references with its inputs", () => {
+  const activeIds = ["MA", "RSI"];
+  const shared = { levels: [{ value: 70 }] };
+  const legacy = { MA: { inputs: { n: 1 }, list: [1] }, RSI: { inputs: { n: 2 } } };
+  const catalog = {
+    MA: definition("MA", { defaults: { style: { width: 1 }, shared } }),
+    RSI: definition("RSI", { defaults: { style: { width: 2 }, shared } }),
+  };
+  const before = JSON.stringify([activeIds, legacy, catalog]);
+  const result = migrateLegacyIndicatorState(activeIds, legacy, catalog);
+  assert.equal(JSON.stringify([activeIds, legacy, catalog]), before);
+  for (const input of [activeIds, legacy, legacy.MA, legacy.MA.inputs, catalog, catalog.MA, catalog.MA.defaults, shared]) assert.equal(Object.isFrozen(input), false);
+  assertDeepFrozen(result);
+  assertNoSharedReferences(result, legacy);
+  assertNoSharedReferences(result, catalog);
+  assertNoSharedReferences(result.collection.instances[0], result.collection.instances[1]);
+  legacy.MA.inputs.n = 9;
+  catalog.MA.defaults.style.width = 9;
+  shared.levels.push(1);
+  activeIds.reverse();
+  assert.equal(result.collection.instances[0].settings.inputs.n, 1);
+  assert.equal(result.collection.instances[0].settings.style.width, 1);
+  assert.deepEqual(result.collection.instances[1].settings.shared.levels, [{ value: 70 }]);
+});
+
+test("frozen inputs migrate normally", () => {
+  const frozen = Object.freeze({ MA: Object.freeze({ period: 5 }) });
+  const catalog = Object.freeze({ MA: Object.freeze(definition("MA", { defaults: Object.freeze({ period: 1 }) })) });
+  assert.equal(migrateLegacyIndicatorState(Object.freeze(["MA"]), frozen, catalog).collection.instances[0].settings.period, 5);
+});
+
+test("duplicate active ids are rejected, including unavailable ones", () => {
+  throwsCode(() => migrate(["MA", "RSI", "MA"]), E.DUPLICATE_ID);
+  throwsCode(() => migrate(["Gone", "Gone"], {}, {}), E.DUPLICATE_ID);
+  assert.throws(() => migrate(["MA", "RSI", "MA"]), (error) => error.details.index === 2 && error.details.id === "MA");
+});
+
+test("malformed legacy inputs are rejected", () => {
+  for (const bad of [null, undefined, 1, "MA", {}, new Set(["MA"]), new (class Items extends Array {})()]) throwsCode(() => migrateLegacyIndicatorState(bad, {}, {}), E.INVALID_ARGUMENT);
+  for (const id of ["", " MA", "MA ", 1, null, undefined, {}, "a\u0000", "\ud800", "__proto__", "constructor", "prototype", "d".repeat(L.definitionIdLength + 1)]) {
+    throwsCode(() => migrate([id], {}, {}), E.INVALID_ARGUMENT);
+  }
+  for (const bad of [null, undefined, 1, "x", [], new Map(), new (class Custom {})()]) {
+    throwsCode(() => migrateLegacyIndicatorState(["MA"], bad, catalogOf("MA")), E.INVALID_ARGUMENT);
+    if (!(bad instanceof Map)) throwsCode(() => migrateLegacyIndicatorState(["MA"], {}, bad), E.INVALID_ARGUMENT);
+  }
+  throwsCode(() => migrate(["MA"], { MA: [] }), E.INVALID_SETTINGS);
+  throwsCode(() => migrate(["MA"], { MA: 1 }), E.INVALID_SETTINGS);
+  throwsCode(() => migrate(["MA"], { " MA": {} }), E.INVALID_ARGUMENT);
+  throwsCode(() => migrate(["MA"], { [Symbol.for("x")]: {} }), E.INVALID_ARGUMENT);
+  throwsCode(() => migrate(["MA"], {}, { MA: null }), E.INVALID_ARGUMENT);
+  throwsCode(() => migrate(["MA"], {}, { MA: new (class Definition { id = "MA"; defaults = {}; })() }), E.INVALID_ARGUMENT);
+  throwsCode(() => migrate(["MA"], {}, { MA: definition("RSI") }), E.INVALID_ARGUMENT);
+  throwsCode(() => migrate(["MA"], {}, { MA: definition("MA", { compute: () => 1 }) }), E.INVALID_SETTINGS);
+  throwsCode(() => migrate(["MA"], {}, { MA: definition("MA", { extra: undefined }) }), E.INVALID_SETTINGS);
+  throwsCode(() => migrate(["MA"], {}, { MA: definition("MA", { extra: { n: Number.NaN } }) }), E.INVALID_SETTINGS);
+  throwsCode(() => migrate(["MA"], {}, { MA: definition("MA", { defaults: [] }) }), E.INVALID_SETTINGS);
+  throwsCode(() => migrate(["MA"], {}, { MA: definition("MA", { defaults: { value: () => 1 } }) }), E.INVALID_SETTINGS);
+  const cycle = {}; cycle.self = cycle;
+  throwsCode(() => migrate(["MA"], { MA: cycle }), E.INVALID_SETTINGS);
+  throwsCode(() => migrate(["MA"], {}, { MA: definition("MA", { defaults: cycle }) }), E.INVALID_SETTINGS);
+  throwsCode(() => migrate(["MA"], {}, { MA: definition("MA", { extra: cycle }) }), E.INVALID_SETTINGS);
+});
+
+test("definition metadata may carry script source beyond the settings string limit", () => {
+  const source = `// ${"x".repeat(L.serializedChars)}`;
+  const catalog = { custom: definition("custom", { custom: true, source, shortName: "脚本", meta: { inputs: [1] } }) };
+  const { collection } = migrate(["custom"], {}, catalog);
+  assert.deepEqual(Object.keys(collection.instances[0]), ["id", "definitionId", "name", "settings"]);
+  assert.equal(collection.instances[0].name, "脚本");
+  assert.equal(serializeIndicatorInstanceCollection(collection).includes("xxx"), false);
+});
+
+test("hostile legacy getters are rejected without being invoked", () => {
+  const catalog = catalogOf("MA");
+  throwsCode(() => migrate(hostile(["MA"], "0"), {}, catalog), E.INVALID_ARGUMENT);
+  throwsCode(() => migrate(["MA"], hostile({}, "MA"), catalog), E.INVALID_ARGUMENT);
+  throwsCode(() => migrate(["MA"], hostile({}, "RSI"), catalog), E.INVALID_ARGUMENT);
+  throwsCode(() => migrate(["MA"], { MA: hostile({}, "period") }, catalog), E.INVALID_SETTINGS);
+  throwsCode(() => migrate(["MA"], { MA: { deep: [hostile({}, "x")] } }, catalog), E.INVALID_SETTINGS);
+  throwsCode(() => migrate(["MA"], { RSI: hostile({}, "period") }, catalog), E.INVALID_SETTINGS);
+  throwsCode(() => migrate(["MA"], {}, hostile({}, "MA")), E.INVALID_ARGUMENT);
+  throwsCode(() => migrate(["MA"], {}, hostile(catalogOf("MA"), "RSI")), E.INVALID_ARGUMENT);
+  for (const key of ["id", "name", "shortName", "defaults", "overlay"]) throwsCode(() => migrate(["MA"], {}, { MA: hostile(definition("MA"), key) }), E.INVALID_ARGUMENT);
+  throwsCode(() => migrate(["MA"], {}, { MA: definition("MA", { defaults: hostile({}, "period") }) }), E.INVALID_SETTINGS);
+  throwsCode(() => migrate(["MA"], {}, { MA: definition("MA", { extra: hostile({}, "x") }) }), E.INVALID_SETTINGS);
+  throwsCode(() => migrate(["MA"], {}, { MA: definition("MA", { shortName: hostile({}, "x") }) }), E.INVALID_SETTINGS);
+  throwsCode(() => migrate(["MA"], {}, { RSI: hostile(definition("RSI"), "defaults") }), E.INVALID_ARGUMENT);
+  throwsCode(() => migrate(["MA"], {}, new Map([["MA", hostile(definition("MA"), "defaults")]])), E.INVALID_ARGUMENT);
+  throwsCode(() => migrate(["MA"], {}, hostile(new Map([["MA", definition("MA")]]), "extra")), E.INVALID_ARGUMENT);
+});
+
+test("proxies are rejected in every legacy position", () => {
+  const blocked = { get: trap, set: trap, has: trap };
+  const catalog = catalogOf("MA");
+  const cases = [
+    [new Proxy(["MA"], blocked), {}, catalog],
+    [["MA"], new Proxy({}, blocked), catalog],
+    [["MA"], { MA: new Proxy({}, blocked) }, catalog],
+    [["MA"], { MA: { deep: [new Proxy({}, blocked)] } }, catalog],
+    [["MA"], { RSI: new Proxy({}, blocked) }, catalog],
+    [["MA"], {}, new Proxy(catalog, blocked)],
+    [["MA"], {}, { MA: new Proxy(definition("MA"), blocked) }],
+    [["MA"], {}, { RSI: new Proxy(definition("RSI"), blocked) }],
+    [["MA"], {}, { MA: definition("MA", { defaults: new Proxy({}, blocked) }) }],
+    [["MA"], {}, { MA: definition("MA", { extra: new Proxy({}, blocked) }) }],
+    [["MA"], {}, new Proxy(new Map([["MA", definition("MA")]]), blocked)],
+    [["MA"], {}, new Map([["MA", new Proxy(definition("MA"), blocked)]])],
+  ];
+  for (const args of cases) throwsCode(() => migrateLegacyIndicatorState(...args), E.INVALID_ARGUMENT);
+  const { proxy, revoke } = Proxy.revocable({}, {}); revoke();
+  throwsCode(() => migrateLegacyIndicatorState(proxy, {}, {}), E.INVALID_ARGUMENT);
+  throwsCode(() => migrateLegacyIndicatorState([], proxy, {}), E.INVALID_ARGUMENT);
+  throwsCode(() => migrateLegacyIndicatorState([], {}, proxy), E.INVALID_ARGUMENT);
+  throwsCode(() => migrateLegacyIndicatorState([], {}, new Proxy({}, { ownKeys: throwingTrap, getPrototypeOf: () => Object.prototype })), E.INVALID_ARGUMENT);
+  throwsCode(() => migrateLegacyIndicatorState([], {}, new Proxy(new Map(), { getPrototypeOf: throwingTrap })), E.INVALID_ARGUMENT);
+});
+
+test("prototype keys are rejected in every legacy position", () => {
+  for (const key of ["__proto__", "constructor", "prototype"]) {
+    throwsCode(() => migrate(["MA"], fromJson(`{"${key}":{}}`)), E.INVALID_ARGUMENT);
+    throwsCode(() => migrate(["MA"], fromJson(`{"MA":{"${key}":1}}`)), E.INVALID_SETTINGS);
+    throwsCode(() => migrate(["MA"], fromJson(`{"MA":{"inputs":[{"${key}":{"polluted":true}}]}}`)), E.INVALID_SETTINGS);
+    throwsCode(() => migrate(["MA"], {}, fromJson(`{"${key}":{"id":"${key}","defaults":{}}}`)), E.INVALID_ARGUMENT);
+    throwsCode(() => migrate(["MA"], {}, new Map([[key, definition(key)]])), E.INVALID_ARGUMENT);
+    throwsCode(() => migrate(["MA"], {}, fromJson(`{"MA":{"id":"MA","${key}":1,"defaults":{}}}`)), E.INVALID_SETTINGS);
+    throwsCode(() => migrate(["MA"], {}, fromJson(`{"MA":{"id":"MA","defaults":{"${key}":{"polluted":true}}}}`)), E.INVALID_SETTINGS);
+  }
+  assert.equal({}.polluted, undefined);
+  // Inherited values must not read as catalog entries, and an inherited setter must not intercept merged keys.
+  assert.equal(migrate(["valueOf"], {}, {}).warnings.length, 1);
+  Object.defineProperty(Object.prototype, "hijack", { set: trap, configurable: true });
+  try {
+    const { settings: merged } = migrate(["MA"], { MA: { hijack: 1 } }, { MA: definition("MA", { defaults: { hijack: 0 } }) }).collection.instances[0];
+    assert.equal(Object.hasOwn(merged, "hijack"), true);
+    assert.equal(merged.hijack, 1);
+  } finally {
+    delete Object.prototype.hijack;
+  }
+});
+
+test("sparse and decorated legacy arrays are rejected", () => {
+  // eslint-disable-next-line no-sparse-arrays
+  throwsCode(() => migrate(["MA", , "RSI"], {}, catalogOf("MA", "RSI")), E.INVALID_ARGUMENT);
+  throwsCode(() => migrate(new Array(3), {}, {}), E.INVALID_ARGUMENT);
+  const extra = ["MA"]; extra.foo = 1;
+  throwsCode(() => migrate(extra, {}, catalogOf("MA")), E.INVALID_ARGUMENT);
+  // eslint-disable-next-line no-sparse-arrays
+  throwsCode(() => migrate(["MA"], { MA: { list: [1, , 2] } }), E.INVALID_SETTINGS);
+});
+
+test("oversized legacy inputs fail before traversal and at every budget", () => {
+  const ids = Array.from({ length: L.instances }, (_, index) => `d${index}`);
+  assert.equal(migrate(ids).collection.instances.length, L.instances);
+  throwsCode(() => migrate([...ids, "extra"]), E.CAPACITY_EXCEEDED);
+  const oversized = new Array(L.instances + 1);
+  for (let index = 0; index <= L.instances; index += 1) hostile(oversized, index);
+  throwsCode(() => migrate(oversized, {}, {}), E.CAPACITY_EXCEEDED);
+  throwsCode(() => migrate(new Array(2 ** 32 - 1), {}, {}), E.CAPACITY_EXCEEDED);
+  const touched = [];
+  const proxied = new Proxy(new Array(L.instances + 1).fill(trap), {
+    get: trap, ownKeys: trap, has: trap,
+    getOwnPropertyDescriptor: (target, key) => { touched.push(String(key)); return Reflect.getOwnPropertyDescriptor(target, key); },
+  });
+  throwsCode(() => migrate(proxied, {}, {}), E.CAPACITY_EXCEEDED);
+  assert.deepEqual(touched, ["length"]);
+
+  const text = (length) => "x".repeat(length);
+  throwsCode(() => migrate(["MA"], { MA: { value: text(L.stringLength + 1) } }), E.PAYLOAD_TOO_LARGE);
+  throwsCode(() => migrate(["MA"], {}, { MA: definition("MA", { defaults: { value: text(L.stringLength + 1) } }) }), E.PAYLOAD_TOO_LARGE);
+  let nested = {};
+  for (let depth = 0; depth < L.depth; depth += 1) nested = { nested };
+  throwsCode(() => migrate(["MA"], { MA: nested }), E.PAYLOAD_TOO_LARGE);
+  throwsCode(() => migrate(["MA"], {}, { MA: definition("MA", { defaults: nested }) }), E.PAYLOAD_TOO_LARGE);
+  throwsCode(() => migrate(["MA"], {}, { MA: definition("MA", { extra: nested }) }), E.PAYLOAD_TOO_LARGE);
+  let bomb = [0];
+  for (let depth = 0; depth < 14; depth += 1) bomb = [bomb, bomb, bomb, bomb];
+  throwsCode(() => migrate(["MA"], { MA: { bomb } }), E.PAYLOAD_TOO_LARGE);
+
+  // Legacy settings and defaults share one budget, so inactive bulk cannot hide a merged overflow.
+  const half = Object.fromEntries(Array.from({ length: 150 }, (_, index) => [`k${index}`, text(L.stringLength)]));
+  const other = Object.fromEntries(Array.from({ length: 150 }, (_, index) => [`m${index}`, text(L.stringLength)]));
+  throwsCode(() => migrate(["MA"], { MA: half }, { MA: definition("MA", { defaults: other }) }), E.PAYLOAD_TOO_LARGE);
+  const quotes = '"'.repeat(4000);
+  const heavy = Object.fromEntries(Array.from({ length: 130 }, (_, index) => [`k${index}`, quotes]));
+  throwsCode(() => migrate(["MA"], { MA: heavy }), E.PAYLOAD_TOO_LARGE);
+  throwsCode(() => migrate(["MA"], Object.fromEntries(Array.from({ length: L.serializedChars / 8 }, (_, index) => [`k${index}`, {}]))), E.PAYLOAD_TOO_LARGE);
+});
+
+test("object, null-prototype and Map catalogs migrate to identical bytes", () => {
+  const items = [definition("MA", { defaults: { b: 1, a: 2 } }), definition("RSI", { defaults: { period: 14 } })];
+  const legacy = { RSI: { period: 7 } };
+  const expected = serializeIndicatorInstanceCollection(migrateLegacyIndicatorState(["RSI", "MA"], legacy, { MA: items[0], RSI: items[1] }).collection);
+  const bare = Object.assign(Object.create(null), { RSI: items[1], MA: items[0] });
+  const legacyBare = Object.assign(Object.create(null), legacy);
+  const catalogs = [bare, new Map([["MA", items[0]], ["RSI", items[1]]]), new Map([["RSI", items[1]], ["MA", items[0]]])];
+  for (const catalog of catalogs) assert.equal(serializeIndicatorInstanceCollection(migrateLegacyIndicatorState(["RSI", "MA"], legacyBare, catalog).collection), expected);
+  const bareDefinition = Object.assign(Object.create(null), definition("MA"));
+  assert.deepEqual(idsOf(migrate(["MA"], {}, new Map([["MA", bareDefinition]])).collection), ["legacy:MA"]);
+  assert.equal(migrate(["Gone"], {}, new Map()).warnings[0].definitionId, "Gone");
+  assert.equal(migrate(["get"], {}, new Map()).warnings[0].definitionId, "get");
+
+  throwsCode(() => migrate(["MA"], {}, new Map([[1, definition("MA")]])), E.INVALID_ARGUMENT);
+  throwsCode(() => migrate(["MA"], {}, new Map([["MA", definition("RSI")]])), E.INVALID_ARGUMENT);
+  throwsCode(() => migrate(["MA"], {}, new (class Catalog extends Map {})()), E.INVALID_ARGUMENT);
+  throwsCode(() => migrate(["MA"], {}, new WeakMap()), E.INVALID_ARGUMENT);
+  throwsCode(() => migrate(["MA"], new Map(), {}), E.INVALID_ARGUMENT);
+});
+
+test("Map catalogs ignore later Map prototype pollution", () => {
+  const { forEach } = Map.prototype;
+  const iterator = Map.prototype[Symbol.iterator];
+  Map.prototype.forEach = trap;
+  Map.prototype[Symbol.iterator] = trap;
+  try {
+    assert.deepEqual(idsOf(migrate(["MA"], {}, new Map([["MA", definition("MA")]])).collection), ["legacy:MA"]);
+  } finally {
+    Map.prototype.forEach = forEach;
+    Map.prototype[Symbol.iterator] = iterator;
+  }
+});
+
+test("migration reads no ambient state and replays to identical bytes", () => {
+  const input = () => [["Gone", "RSI", "MA"], { MA: { z: 1, a: [true, null], nested: { y: 1, x: -0 } } }, catalogOf("RSI", "MA")];
+  const { now } = Date;
+  const { random } = Math;
+  Date.now = trap;
+  Math.random = trap;
+  try {
+    const first = migrateLegacyIndicatorState(...input());
+    const second = migrateLegacyIndicatorState(...input());
+    assert.deepEqual(second, first);
+    const text = serializeIndicatorInstanceCollection(first.collection);
+    assert.equal(serializeIndicatorInstanceCollection(second.collection), text);
+    assert.equal(JSON.stringify(second.warnings), JSON.stringify(first.warnings));
+    const restored = normalizeIndicatorInstanceCollection(JSON.parse(text));
+    assert.deepEqual(restored, first.collection);
+    assert.equal(serializeIndicatorInstanceCollection(restored), text);
+    const reordered = migrateLegacyIndicatorState(["Gone", "RSI", "MA"], { MA: { nested: { x: 0, y: 1 }, a: [true, null], z: 1 } }, catalogOf("MA", "RSI"));
+    assert.equal(serializeIndicatorInstanceCollection(reordered.collection), text);
+  } finally {
+    Date.now = now;
+    Math.random = random;
+  }
+});
+
+test("migrated collections work with every instance operation", () => {
+  const { collection } = migrate(["MA", "RSI"]);
+  assert.deepEqual(normalizeIndicatorInstanceCollection(collection), collection);
+  const copied = duplicateIndicatorInstance(collection, "legacy:MA", { id: "copy" });
+  assert.deepEqual(idsOf(copied), ["legacy:MA", "copy", "legacy:RSI"]);
+  assert.equal(copied.instances[1].definitionId, "MA");
+  throwsCode(() => duplicateIndicatorInstance(collection, "legacy:MA", { id: "legacy:Other" }), E.INVALID_ARGUMENT);
+  assert.deepEqual(idsOf(moveIndicatorInstance(removeIndicatorInstance(copied, "legacy:MA"), "legacy:RSI", 0)), ["legacy:RSI", "copy"]);
 });
