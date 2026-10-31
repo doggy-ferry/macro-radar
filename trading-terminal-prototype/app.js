@@ -28,11 +28,16 @@ import {
 import { addWatchlistEntry, moveWatchlistEntry, removeWatchlistEntry } from "./src/watchlist/watchlist.js";
 import { loadWatchlist, saveWatchlist } from "./src/watchlist/watchlist-storage.js";
 import { escapeWatchlistHtml, selectWatchlistQuotes, watchlistEntryFromSymbol, watchlistQuoteRequest, watchlistRowHtml } from "./src/watchlist/watchlist-view.js";
+import { captureInstanceTemplate } from "./src/indicators/indicator-template-instances.js";
+import { loadInstanceTemplates, saveInstanceTemplates } from "./src/indicators/indicator-template-instance-storage.js";
 import {
-  addIndicatorTemplate, applyIndicatorTemplate, captureIndicatorSnapshot, captureIndicatorTemplate, getIndicatorTemplate,
-  listIndicatorTemplates, removeIndicatorTemplate, renameIndicatorTemplate, replaceIndicatorTemplateSnapshot,
-} from "./src/indicators/indicator-templates.js";
-import { loadIndicatorTemplates, saveIndicatorTemplates } from "./src/indicators/indicator-template-storage.js";
+  createIndicatorInstanceCollection, removeIndicatorInstance, renameIndicatorInstance, replaceIndicatorInstanceSettings,
+} from "./src/indicators/indicator-instances.js";
+import {
+  addInstanceTemplate, appendDefinitionInstance, applyTemplateToCollection, buildDefinitionCatalog, calculationCacheKey,
+  createInstanceIdFactory, defaultSubPaneKey, duplicateInstance, getInstanceTemplate, loadShellInstanceSlots, removeInstanceTemplate,
+  renameInstanceTemplate, reorderInstances, replaceInstanceTemplateSnapshots, saveShellInstanceSlots, snapshotsFromCollection,
+} from "./src/indicators/instance-shell.js";
 
 function sameScriptAlertState(left, right) {
   return Boolean(left && right) && left.version === right.version && left.previousCondition === right.previousCondition
@@ -141,13 +146,13 @@ const initialCharts = initialWorkspace.charts;
 const initialScriptAlertRuntime = loadAlertRuntime(localStorage);
 const initialAlertRegistry = loadAlertRegistry(localStorage);
 const initialWatchlist = loadWatchlist(localStorage);
-const initialIndicatorTemplates = loadIndicatorTemplates(localStorage);
+const initialIndicatorTemplates = loadInstanceTemplates(localStorage);
 if (initialWatchlist.warnings.length) console.warn("Northstar watchlist recovery:", initialWatchlist.warnings);
 if (initialIndicatorTemplates.warnings.length) console.warn("Northstar indicator template recovery:", initialIndicatorTemplates.warnings);
 if (initialWorkspaceResult.warnings.length) console.warn("Northstar workspace recovery:", initialWorkspaceResult.warnings);
 if (initialScriptAlertRuntime.warnings.length) console.warn("Northstar script alert state recovery:", initialScriptAlertRuntime.warnings);
 if (initialAlertRegistry.warnings.length) console.warn("Northstar alert registry recovery:", initialAlertRegistry.warnings);
-if (DEBUG_MODE) document.title = `Northstar Debug · ${initialWorkspaceResult.source} · ${initialCharts[0].indicators.length} indicators`;
+if (DEBUG_MODE) document.title = `Northstar Debug · ${initialWorkspaceResult.source} · ${initialCharts[0].indicators?.length ?? initialCharts[0].indicatorInstances?.instances.length ?? 0} indicators`;
 
 const customIndicatorScripts = initialWorkspace.customIndicatorScripts.filter((item) => item?.id && item?.source);
 customIndicatorScripts.forEach((item) => indicators.push({
@@ -160,18 +165,16 @@ customIndicatorScripts.forEach((item) => indicators.push({
   defaults: { visible: true, pane: item.overlay === false ? "sub" : "main", color: item.color || "#6d8dff", width: 1.5 },
 }));
 
-const savedSettings = initialCharts[0].indicatorSettings;
-const initialSettings = Object.fromEntries(indicators.map((item) => [item.id, { ...item.defaults, ...(savedSettings[item.id] || {}) }]));
-const savedSecondarySettings = initialCharts.slice(1).map((chartState) => chartState.indicatorSettings);
-const initialSecondarySettings = [0, 1, 2].map((slot) => Object.fromEntries(indicators.map((item) => [item.id, { ...item.defaults, ...(savedSecondarySettings[slot]?.[item.id] || {}) }])));
+// Indicator identity is the instance id; definitionId only selects the calculation. Legacy indicators + indicatorSettings
+// are migrated once in memory (deterministic `legacy:<definitionId>` ids) and the legacy localStorage keys are never rewritten.
+const initialIndicatorInstances = loadShellInstanceSlots(localStorage, initialCharts, buildDefinitionCatalog(indicators));
+if (initialIndicatorInstances.warnings.length) console.warn("Northstar indicator instance recovery:", initialIndicatorInstances.warnings);
 
 const state = {
   symbol: initialCharts[0].symbol,
   timeframe: initialCharts[0].timeframe,
-  activeIndicators: initialCharts[0].indicators,
-  indicatorSettings: initialSettings,
-  secondaryIndicators: initialCharts.slice(1).map((chartState) => chartState.indicators),
-  secondaryIndicatorSettings: initialSecondarySettings,
+  // One frozen indicator-instance collection per chart slot (index 0 = main chart); replaced, never mutated.
+  indicatorInstances: initialIndicatorInstances.collections,
   indicatorPointerDrag: null,
   settingsTarget: null,
   settingsTargetSlot: 0,
@@ -609,14 +612,20 @@ function themeColor(variable) { return getComputedStyle(document.documentElement
 function formatPrice(value) { return value >= 10000 ? value.toLocaleString("en-US", { maximumFractionDigits: 1 }) : value.toFixed(value < 10 ? 4 : 2); }
 /** Decimal places formatPrice shows for `value`; used to snap chart-derived prices to the displayed precision. */
 function priceDisplayDecimals(value) { return value >= 10000 ? 1 : value < 10 ? 4 : 2; }
-function indicatorStateForSlot(slot = state.activeChartSlot) { return slot === 0 ? { active: state.activeIndicators, settings: state.indicatorSettings } : { active: state.secondaryIndicators[slot - 1], settings: state.secondaryIndicatorSettings[slot - 1] }; }
-function indicatorSetting(id, slot = state.activeChartSlot) { return indicatorStateForSlot(slot).settings[id] || indicators.find((item) => item.id === id)?.defaults || {}; }
-function indicatorVisible(id, slot = state.activeChartSlot) { return indicatorStateForSlot(slot).active.includes(id) && indicatorSetting(id, slot).visible !== false; }
-function indicatorPane(id, slot = state.activeChartSlot) { return indicatorSetting(id, slot).pane || (indicators.find((item) => item.id === id)?.overlay ? "main" : "sub"); }
-function indicatorSubPane(id, slot = state.activeChartSlot) { return indicatorSetting(id, slot).subPane || `pane-${id}`; }
+function definitionById(definitionId) { return indicators.find((item) => item.id === definitionId) || null; }
+function indicatorInstance(id, slot = state.activeChartSlot) { return state.indicatorInstances[slot].instances.find((item) => item.id === id) || null; }
+function indicatorDefinitionId(id, slot = state.activeChartSlot) { return indicatorInstance(id, slot)?.definitionId ?? null; }
+function indicatorLabel(id, slot = state.activeChartSlot) { const instance = indicatorInstance(id, slot); return instance?.name || definitionById(instance?.definitionId)?.shortName || String(id); }
+function indicatorStateForSlot(slot = state.activeChartSlot) { const instances = state.indicatorInstances[slot].instances; return { instances }; }
+function indicatorSetting(id, slot = state.activeChartSlot) { return indicatorInstance(id, slot)?.settings || {}; }
+function indicatorVisible(id, slot = state.activeChartSlot) { const instance = indicatorInstance(id, slot); return Boolean(instance) && instance.settings.visible !== false; }
+function indicatorPane(id, slot = state.activeChartSlot) { const instance = indicatorInstance(id, slot); return instance?.settings.pane || (definitionById(instance?.definitionId)?.overlay ? "main" : "sub"); }
+function indicatorSubPane(id, slot = state.activeChartSlot) { const instance = indicatorInstance(id, slot); return instance?.settings.subPane || (instance ? defaultSubPaneKey(instance) : `pane-${id}`); }
+/** Visible instance ids of one chart slot on one pane whose definition passes `matches`, in chart order. */
+function visibleIndicatorIds(slot, pane, matches = () => true) { return state.indicatorInstances[slot].instances.filter((item) => item.settings.visible !== false && indicatorPane(item.id, slot) === pane && matches(item.definitionId)).map((item) => item.id); }
 function subPaneGroups(slot = state.activeChartSlot) {
-  const store = indicatorStateForSlot(slot), groups = [];
-  store.active.filter((id) => indicatorVisible(id, slot) && indicatorPane(id, slot) === "sub").forEach((id) => { const key = indicatorSubPane(id, slot); let group = groups.find((item) => item.key === key); if (!group) { group = { key, ids: [] }; groups.push(group); } group.ids.push(id); });
+  const groups = [];
+  visibleIndicatorIds(slot, "sub").forEach((id) => { const key = indicatorSubPane(id, slot); let group = groups.find((item) => item.key === key); if (!group) { group = { key, ids: [] }; groups.push(group); } group.ids.push(id); });
   return groups;
 }
 function subPaneLayout(slot, height, top = 0) {
@@ -624,35 +633,75 @@ function subPaneLayout(slot, height, top = 0) {
   return groups.map((group, index) => { const laneHeight = index === groups.length - 1 ? top + height - cursor : height * Math.max(.25, Number(weights[group.key]) || 1) / totalWeight; const lane = { ...group, top: cursor, height: laneHeight, bottom: cursor + laneHeight }; cursor += laneHeight; return lane; });
 }
 function persistSubPaneWeights() { localStorage.setItem("northstar.subPaneWeights", JSON.stringify(state.subPaneWeights)); }
-function splitIndicatorSubPane(id, slot = state.activeChartSlot) { const store = indicatorStateForSlot(slot); if (!store.settings[id]) return; store.settings[id].subPane = `pane-${id}`; saveIndicatorState(slot); renderIndicatorStack(); renderObjectTree(); redraw(); toast(`${indicators.find((item) => item.id === id)?.shortName || id} 已拆分为独立窗格`); }
-function mergeIndicatorSubPane(id, slot = state.activeChartSlot) {
-  const groups = subPaneGroups(slot), currentIndex = groups.findIndex((group) => group.ids.includes(id)); if (currentIndex <= 0) return; const current = groups[currentIndex], target = groups[currentIndex - 1], store = indicatorStateForSlot(slot); current.ids.forEach((itemId) => { store.settings[itemId].subPane = target.key; }); saveIndicatorState(slot); renderIndicatorStack(); renderObjectTree(); redraw(); toast(`已与上方窗格合并`);
+function refreshIndicatorViews(slot) { renderIndicatorStack(); renderObjectTree(); redraw(); if (slot === 0) scheduleAlertEvaluation(); }
+/** Applies `[instanceId, settingsPatch]` pairs to one slot's collection and returns the new collection (nothing is stored). */
+function patchedInstances(slot, patches) {
+  let collection = state.indicatorInstances[slot];
+  for (const [id, patch] of patches) { const instance = collection.instances.find((item) => item.id === id); if (instance) collection = replaceIndicatorInstanceSettings(collection, id, { ...instance.settings, ...patch }); }
+  return collection;
 }
-function closeIndicatorSubPane(id, slot = state.activeChartSlot) { const group = subPaneGroups(slot).find((item) => item.ids.includes(id)); if (!group) return; const store = indicatorStateForSlot(slot); group.ids.forEach((itemId) => { store.settings[itemId].visible = false; }); saveIndicatorState(slot); renderIndicatorStack(); renderObjectTree(); redraw(); toast("指标窗格已关闭，可在对象树中重新显示"); }
+/** Replaces one slot's collection and persists all slots; a rejected change leaves the chart untouched. */
+function commitIndicatorInstances(slot, build) {
+  try { state.indicatorInstances[slot] = typeof build === "function" ? build(state.indicatorInstances[slot]) : build; }
+  catch (error) { console.warn("Northstar indicator change rejected:", error); toast(error?.message || "指标更改无效，已忽略"); return false; }
+  saveIndicatorState(); return true;
+}
+function splitIndicatorSubPane(id, slot = state.activeChartSlot) { const instance = indicatorInstance(id, slot); if (!instance) return; if (!commitIndicatorInstances(slot, patchedInstances(slot, [[id, { subPane: defaultSubPaneKey(instance) }]]))) return; refreshIndicatorViews(slot); toast(`${indicatorLabel(id, slot)} 已拆分为独立窗格`); }
+function mergeIndicatorSubPane(id, slot = state.activeChartSlot) {
+  const groups = subPaneGroups(slot), currentIndex = groups.findIndex((group) => group.ids.includes(id)); if (currentIndex <= 0) return; const current = groups[currentIndex], target = groups[currentIndex - 1];
+  if (!commitIndicatorInstances(slot, patchedInstances(slot, current.ids.map((itemId) => [itemId, { subPane: target.key }])))) return; refreshIndicatorViews(slot); toast(`已与上方窗格合并`);
+}
+function closeIndicatorSubPane(id, slot = state.activeChartSlot) { const group = subPaneGroups(slot).find((item) => item.ids.includes(id)); if (!group) return; if (!commitIndicatorInstances(slot, patchedInstances(slot, group.ids.map((itemId) => [itemId, { visible: false }])))) return; refreshIndicatorViews(slot); toast("指标窗格已关闭，可在对象树中重新显示"); }
 function indicatorPaneLabel(id, slot = state.activeChartSlot) { if (indicatorPane(id, slot) === "main") return "主图"; const paneIndex = subPaneGroups(slot).findIndex((group) => group.ids.includes(id)); return `副图 ${Math.max(1, paneIndex + 1)}`; }
 function setIndicatorPane(id, pane, slot = state.activeChartSlot) {
-  const store = indicatorStateForSlot(slot); if (!store.settings[id] || !["main", "sub"].includes(pane)) return;
-  store.settings[id].pane = pane; if (pane === "sub" && !store.settings[id].subPane) store.settings[id].subPane = `pane-${id}`; saveIndicatorState(slot); renderIndicatorStack(); renderObjectTree(); redraw(); toast(`${indicators.find((item) => item.id === id)?.shortName || id} 已移动到${pane === "main" ? "主图" : "独立副图窗格"}`);
+  const instance = indicatorInstance(id, slot); if (!instance || !["main", "sub"].includes(pane)) return;
+  const patch = { pane }; if (pane === "sub" && !instance.settings.subPane) patch.subPane = defaultSubPaneKey(instance);
+  if (!commitIndicatorInstances(slot, patchedInstances(slot, [[id, patch]]))) return; refreshIndicatorViews(slot); toast(`${indicatorLabel(id, slot)} 已移动到${pane === "main" ? "主图" : "独立副图窗格"}`);
 }
-function saveIndicatorState(slot = state.activeChartSlot) {
-  if (slot === 0) { localStorage.setItem("northstar.indicators", JSON.stringify(state.activeIndicators)); localStorage.setItem("northstar.indicatorSettings", JSON.stringify(state.indicatorSettings)); return; }
-  localStorage.setItem("northstar.secondaryIndicators", JSON.stringify(state.secondaryIndicators)); localStorage.setItem("northstar.secondaryIndicatorSettings", JSON.stringify(state.secondaryIndicatorSettings));
+/** Persists every slot's instance collection under one key; the legacy indicator keys are intentionally left untouched for rollback. */
+function saveIndicatorState() {
+  const result = saveShellInstanceSlots(localStorage, state.indicatorInstances);
+  if (!result.ok) { console.warn("Northstar indicator instance save failed:", result.error); toast("指标布局保存失败：本地存储不可用或空间不足，刷新后可能丢失"); }
+  return result.ok;
 }
-function indicatorParams(id, slot = state.activeChartSlot) {
-  const value = indicatorSetting(id, slot);
-  const definition = indicators.find((item) => item.id === id);
+const nextIndicatorInstanceId = createInstanceIdFactory({
+  randomUUID: () => globalThis.crypto?.randomUUID?.(),
+  isTaken: (id) => state.indicatorInstances.some((collection) => collection.instances.some((item) => item.id === id)),
+});
+function addIndicatorInstanceToSlot(definitionId, slot = state.activeChartSlot) {
+  const definition = definitionById(definitionId); if (!definition) return;
+  if (!commitIndicatorInstances(slot, (collection) => appendDefinitionInstance(collection, definition, nextIndicatorInstanceId()))) return;
+  refreshIndicatorViews(slot);
+}
+function removeIndicatorInstanceFromSlot(id, slot = state.activeChartSlot) {
+  if (!indicatorInstance(id, slot) || !commitIndicatorInstances(slot, (collection) => removeIndicatorInstance(collection, id))) return;
+  refreshIndicatorViews(slot);
+}
+function duplicateIndicatorInstanceInSlot(id, slot = state.activeChartSlot) {
+  if (!indicatorInstance(id, slot) || !commitIndicatorInstances(slot, (collection) => duplicateInstance(collection, id, nextIndicatorInstanceId()))) return;
+  refreshIndicatorViews(slot); toast("已复制指标，副本拥有独立参数");
+}
+function renameIndicatorInstanceInSlot(id, slot = state.activeChartSlot) {
+  const instance = indicatorInstance(id, slot); if (!instance) return;
+  const name = window.prompt("指标名称", instance.name); if (name === null || name.trim() === instance.name) return;
+  if (!commitIndicatorInstances(slot, (collection) => renameIndicatorInstance(collection, id, name))) return;
+  refreshIndicatorViews(slot);
+}
+function indicatorParams(id, slot = state.activeChartSlot) { return describeIndicatorParams(indicatorDefinitionId(id, slot), indicatorSetting(id, slot)); }
+function describeIndicatorParams(definitionId, value) {
+  const definition = definitionById(definitionId);
   if (definition?.custom) { try { const compiled = cachedCompileCustomScript(definition.source, dataForSymbol(activeChartSymbol(), activeChartTimeframe()), value), inputSummary = compiled.meta.inputs.filter((item) => item.type === "number").map((item) => item.value).join("/"); return `脚本${inputSummary ? ` ${inputSummary}` : ""} · ${compiled.plots.length} plots${compiled.signals.length ? ` · ${compiled.signals.length} signals` : ""}${compiled.alerts.length ? ` · ${compiled.alerts.length} alerts` : ""}`; } catch { return "脚本错误"; } }
-  if (["MA20", "MA50", "EMA12"].includes(id)) return `${value.period} close`;
-  if (id === "BB") return `${value.period} ${value.multiplier}`;
-  if (id === "VWAP") return `${value.anchor === "cumulative" ? "累计" : "会话"} ${String(value.source || "hlc3").toUpperCase()}`;
-  if (id === "RSI") return `${value.period} ${value.upper} ${value.lower}`;
-  if (id === "MACD") return `${value.fast} ${value.slow} ${value.signal}`;
-  if (id === "VOL") return `${value.maPeriod}`;
+  if (["MA20", "MA50", "EMA12"].includes(definitionId)) return `${value.period} close`;
+  if (definitionId === "BB") return `${value.period} ${value.multiplier}`;
+  if (definitionId === "VWAP") return `${value.anchor === "cumulative" ? "累计" : "会话"} ${String(value.source || "hlc3").toUpperCase()}`;
+  if (definitionId === "RSI") return `${value.period} ${value.upper} ${value.lower}`;
+  if (definitionId === "MACD") return `${value.fast} ${value.slow} ${value.signal}`;
+  if (definitionId === "VOL") return `${value.maPeriod}`;
   return "";
 }
 function indicatorSeries(id, data, slot = state.activeChartSlot) {
   const s = indicatorSetting(id, slot);
-  const definition = indicators.find((item) => item.id === id);
+  const definition = definitionById(indicatorDefinitionId(id, slot));
   if (definition?.custom) { try { return cachedCompileCustomScript(definition.source, data, s).plots[0].values; } catch { return data.map(() => null); } }
   try { return builtInIndicatorResult(id, data, slot).plots.find((plot) => plot.key !== "direction")?.values || data.map(() => null); }
   catch { return data.map(() => null); }
@@ -663,14 +712,14 @@ function numericIndicatorBars(data) {
   return indicatorBarCache.get(data);
 }
 function builtInIndicatorRequest(id, slot) {
-  const setting = indicatorSetting(id, slot);
-  if (["MA20", "MA50"].includes(id)) return { type: "SMA", params: { length: setting.period, source: "close" } };
-  if (id === "EMA12") return { type: "EMA", params: { length: setting.period, source: "close" } };
-  if (id === "BB") return { type: "BB", params: { length: setting.period, multiplier: setting.multiplier, source: "close" } };
-  if (id === "RSI") return { type: "RSI", params: { length: setting.period, source: "close" } };
-  if (id === "MACD") return { type: "MACD", params: { fast: setting.fast, slow: setting.slow, signal: setting.signal, source: "close" } };
-  if (id === "VOL") return { type: "VOL", params: { maLength: setting.maPeriod } };
-  if (id === "VWAP") {
+  const setting = indicatorSetting(id, slot), definitionId = indicatorDefinitionId(id, slot);
+  if (["MA20", "MA50"].includes(definitionId)) return { type: "SMA", params: { length: setting.period, source: "close" } };
+  if (definitionId === "EMA12") return { type: "EMA", params: { length: setting.period, source: "close" } };
+  if (definitionId === "BB") return { type: "BB", params: { length: setting.period, multiplier: setting.multiplier, source: "close" } };
+  if (definitionId === "RSI") return { type: "RSI", params: { length: setting.period, source: "close" } };
+  if (definitionId === "MACD") return { type: "MACD", params: { fast: setting.fast, slow: setting.slow, signal: setting.signal, source: "close" } };
+  if (definitionId === "VOL") return { type: "VOL", params: { maLength: setting.maPeriod } };
+  if (definitionId === "VWAP") {
     const symbol = slot === 0 ? state.symbol : state.secondarySymbols[slot - 1], timeframe = slot === 0 ? state.timeframe : (state.chartsLinked ? state.timeframe : state.secondaryTimeframes[slot - 1]);
     const timezone = marketMetaForSymbol(symbol, timeframe)?.timezone || "UTC";
     return { type: "VWAP", params: { anchor: setting.anchor === "cumulative" ? "cumulative" : "session", source: ["open", "high", "low", "close", "hl2", "hlc3", "ohlc4"].includes(setting.source) ? setting.source : "hlc3", timeZone: timezone, sessionStartMinute: 0 } };
@@ -679,38 +728,39 @@ function builtInIndicatorRequest(id, slot) {
 }
 function builtInIndicatorResult(id, data, slot = state.activeChartSlot) {
   const request = builtInIndicatorRequest(id, slot); if (!request) return { plots: [] };
+  // Calculations are keyed by definition + normalized params per series array; never by instance id or display name.
   let cache = builtInIndicatorCache.get(data); if (!cache) { cache = new Map(); builtInIndicatorCache.set(data, cache); }
-  const key = `${slot}|${id}|${JSON.stringify(request.params)}`;
+  const key = calculationCacheKey(indicatorDefinitionId(id, slot), request.params);
   if (!cache.has(key)) cache.set(key, computeIndicator(request.type, request.params, numericIndicatorBars(data)));
   return cache.get(key);
 }
-function builtInPlotStyle(id, key, setting) {
-  if (id === "BB") return { color: setting.color, width: setting.width, dash: key === "basis" ? [] : [3, 3] };
-  if (id === "MACD") {
+function builtInPlotStyle(definitionId, key, setting) {
+  if (definitionId === "BB") return { color: setting.color, width: setting.width, dash: key === "basis" ? [] : [3, 3] };
+  if (definitionId === "MACD") {
     if (key === "histogram") return { color: "#7d8797", width: setting.width, style: "histogram" };
     return { color: key === "signal" ? "#f0b95a" : setting.color, width: setting.width, dash: key === "signal" ? [3, 2] : [] };
   }
-  if (id === "VOL") return { color: key === "ma" ? "#f0b95a" : setting.color, width: setting.width };
-  return { color: setting.color, width: setting.width, dash: id === "VWAP" ? [3, 2] : [] };
+  if (definitionId === "VOL") return { color: key === "ma" ? "#f0b95a" : setting.color, width: setting.width };
+  return { color: setting.color, width: setting.width, dash: definitionId === "VWAP" ? [3, 2] : [] };
 }
 function builtInIndicatorPlots(id, data, slot) {
-  const setting = indicatorSetting(id, slot);
-  return builtInIndicatorResult(id, data, slot).plots.filter((plot) => plot.key !== "direction").map((plot) => ({ label: `${indicators.find((item) => item.id === id)?.shortName || id} ${plot.key}`, values: plot.values, ...builtInPlotStyle(id, plot.key, setting) }));
+  const setting = indicatorSetting(id, slot), definitionId = indicatorDefinitionId(id, slot);
+  return builtInIndicatorResult(id, data, slot).plots.filter((plot) => plot.key !== "direction").map((plot) => ({ label: `${indicatorLabel(id, slot)} ${plot.key}`, values: plot.values, ...builtInPlotStyle(definitionId, plot.key, setting) }));
 }
 function emptyIndicatorSeries(data) {
   return data.map(() => null);
 }
 function indicatorPlots(id, data, slot = state.activeChartSlot) {
-  const definition = indicators.find((item) => item.id === id), setting = indicatorSetting(id, slot);
+  const definition = definitionById(indicatorDefinitionId(id, slot)), setting = indicatorSetting(id, slot);
   if (definition?.custom) { try { return cachedCompileCustomScript(definition.source, data, setting).plots; } catch { return []; } }
   try { return builtInIndicatorPlots(id, data, slot); }
-  catch { return [{ label: definition?.shortName || id, values: emptyIndicatorSeries(data), color: setting.color, width: setting.width }]; }
+  catch { return [{ label: indicatorLabel(id, slot), values: emptyIndicatorSeries(data), color: setting.color, width: setting.width }]; }
 }
 function drawCustomSignalMarkers(ctx, data, start, end, xFor, yFor, slot, plotTop, plotBottom) {
-  const store = indicatorStateForSlot(slot); ctx.save();
-  store.active.filter((id) => indicatorVisible(id, slot) && indicators.find((item) => item.id === id)?.custom).forEach((id) => {
-    const definition = indicators.find((item) => item.id === id); let signals = [];
-    try { signals = cachedCompileCustomScript(definition.source, data, indicatorSetting(id, slot)).signals; } catch { return; }
+  ctx.save();
+  state.indicatorInstances[slot].instances.filter((instance) => indicatorVisible(instance.id, slot) && definitionById(instance.definitionId)?.custom).forEach((instance) => {
+    const definition = definitionById(instance.definitionId); let signals = [];
+    try { signals = cachedCompileCustomScript(definition.source, data, instance.settings).signals; } catch { return; }
     signals.forEach((signal) => { const first = Math.max(0, Math.floor(start)), last = Math.min(data.length, Math.ceil(end));
       for (let absoluteIndex = first; absoluteIndex < last; absoluteIndex++) { if (!signal.values[absoluteIndex]) continue; const bar = data[absoluteIndex], x = xFor(absoluteIndex - start), anchor = signal.direction === "up" ? yFor(bar.low) + 9 : yFor(bar.high) - 9, y = Math.max(plotTop + 8, Math.min(plotBottom - 8, anchor)); ctx.fillStyle = signal.color; ctx.beginPath(); if (signal.direction === "up") { ctx.moveTo(x, y - 6); ctx.lineTo(x - 5, y + 3); ctx.lineTo(x + 5, y + 3); } else { ctx.moveTo(x, y + 6); ctx.lineTo(x - 5, y - 3); ctx.lineTo(x + 5, y - 3); } ctx.closePath(); ctx.fill(); ctx.font = "bold 8px ui-monospace, monospace"; ctx.textAlign = "center"; ctx.fillText(signal.label, x, signal.direction === "up" ? y + 13 : y - 8); }
     });
@@ -1018,7 +1068,8 @@ function drawChart() {
   chartCtx.clearRect(0, 0, width, height); drawGrid(chartCtx, width, height);
   const data = visibleData(); if (!data.length) { drawDataState(chartCtx, width, height, marketSeriesStatus.get(marketCacheKey(state.symbol, state.timeframe))); return; } const viewWidth = state.viewEnd - state.viewStart;
   const pad = { top: 13, right: 61, bottom: 20, left: 8 };
-  const volumeHeight = indicatorVisible("VOL", 0) && indicatorPane("VOL", 0) === "main" ? Math.min(62, height * .2) : 0;
+  const hasMainVolume = visibleIndicatorIds(0, "main", (definitionId) => definitionId === "VOL").length > 0;
+  const volumeHeight = hasMainVolume ? Math.min(62, height * .2) : 0;
   const plotHeight = height - pad.top - pad.bottom - volumeHeight;
   const min = Math.min(...data.map((d) => d.low)); const max = Math.max(...data.map((d) => d.high)); const pricePad = (max - min) * .08;
   const autoMin = min - pricePad, autoMax = max + pricePad, autoRange = autoMax - autoMin || 1; const priceRange = autoRange * state.priceScale; const priceCenter = (autoMin + autoMax) / 2 + state.priceOffset * autoRange;
@@ -1033,7 +1084,7 @@ function drawChart() {
   for (let i = 0; i <= 5; i++) { const localIndex = Math.round((viewWidth - 1) * i / 5), absoluteIndex = state.viewStart + localIndex; chartCtx.fillText(formatAxisTime(timeAtDataIndex(absoluteIndex)), xFor(localIndex), height - 5); }
   chartCtx.textAlign = "left";
 
-  if (indicatorVisible("VOL", 0) && indicatorPane("VOL", 0) === "main") {
+  if (hasMainVolume) {
     const maxVolume = Math.max(...data.map((d) => d.volume));
     data.forEach((bar, i) => { const h = bar.volume / maxVolume * (volumeHeight - 7); chartCtx.fillStyle = bar.close >= bar.open ? "rgba(31,199,160,.28)" : "rgba(239,91,114,.28)"; chartCtx.fillRect(xFor(i) - candleWidth / 2, height - pad.bottom - h, candleWidth, h); });
   }
@@ -1051,19 +1102,20 @@ function drawChart() {
     chartCtx.strokeStyle = lineColor; chartCtx.lineWidth = 1.7; chartCtx.stroke();
   }
 
-  indicatorStateForSlot(0).active.filter((id) => indicatorVisible(id, 0) && indicatorPane(id, 0) === "main" && !["VOL", "BB", "RSI", "MACD"].includes(id)).forEach((id) => {
+  visibleIndicatorIds(0, "main", (definitionId) => !["VOL", "BB", "RSI", "MACD"].includes(definitionId)).forEach((id) => {
     indicatorPlots(id, state.data, 0).forEach((plot) => drawPlotSeries(chartCtx, { ...plot, values: sliceIndicatorValues(plot.values, state.viewStart, state.viewEnd, state.data.length) }, xFor, yFor, { plotBottom: pad.top + plotHeight }));
   });
-  if (indicatorVisible("BB", 0) && indicatorPane("BB", 0) === "main") {
-    indicatorPlots("BB", state.data, 0).forEach((plot) => drawPlotSeries(chartCtx, { ...plot, values: sliceIndicatorValues(plot.values, state.viewStart, state.viewEnd, state.data.length) }, xFor, yFor, { plotBottom: pad.top + plotHeight }));
-  }
+  visibleIndicatorIds(0, "main", (definitionId) => definitionId === "BB").forEach((id) => {
+    indicatorPlots(id, state.data, 0).forEach((plot) => drawPlotSeries(chartCtx, { ...plot, values: sliceIndicatorValues(plot.values, state.viewStart, state.viewEnd, state.data.length) }, xFor, yFor, { plotBottom: pad.top + plotHeight }));
+  });
 
-  ["RSI", "MACD"].filter((id) => indicatorVisible(id, 0) && indicatorPane(id, 0) === "main").forEach((id, index) => {
+  visibleIndicatorIds(0, "main", (definitionId) => definitionId === "RSI" || definitionId === "MACD").forEach((id, index) => {
+    const definitionId = indicatorDefinitionId(id, 0);
     const values = sliceIndicatorValues(indicatorSeries(id, state.data, 0), state.viewStart, state.viewEnd, state.data.length); const finite = values.filter(Number.isFinite); if (!finite.length) return;
-    const minValue = id === "RSI" ? 0 : Math.min(...finite), maxValue = id === "RSI" ? 100 : Math.max(...finite); const range = maxValue - minValue || 1;
+    const minValue = definitionId === "RSI" ? 0 : Math.min(...finite), maxValue = definitionId === "RSI" ? 100 : Math.max(...finite); const range = maxValue - minValue || 1;
     const bandTop = pad.top + plotHeight * (.70 + index * .04), bandHeight = Math.max(32, plotHeight * .22);
     const oscillatorY = (value) => bandTop + (maxValue - value) / range * bandHeight; const s = indicatorSetting(id, 0);
-    drawLineSeries(chartCtx, values, xFor, oscillatorY, s.color, s.width, id === "MACD" ? [3, 2] : []);
+    drawLineSeries(chartCtx, values, xFor, oscillatorY, s.color, s.width, definitionId === "MACD" ? [3, 2] : []);
   });
   drawCustomSignalMarkers(chartCtx, state.data, state.viewStart, state.viewEnd, xFor, yFor, 0, pad.top, pad.top + plotHeight);
 
@@ -1091,7 +1143,7 @@ function drawChart() {
 
 function renderSubchartPaneControls(layout) {
   const controls = $("#subchartPaneControls"); controls.hidden = layout.length === 0;
-  controls.innerHTML = layout.map((pane, paneIndex) => { const names = escapeHtml(pane.ids.map((id) => indicators.find((item) => item.id === id)?.shortName || id).join(" + ")), color = indicatorSetting(pane.ids[0], 0).color || "#8aa3ff", split = pane.ids.length > 1 ? `<button data-subpane-split="${pane.ids.at(-1)}" title="拆分最后一个指标">拆</button>` : "", merge = paneIndex > 0 ? `<button data-subpane-merge="${pane.ids[0]}" title="与上方窗格合并">合</button>` : ""; return `<div class="subpane-toolbar" style="top:${Math.round(pane.top + 3)}px;--pane-color:${color}"><i></i><strong>${names}</strong><span class="subpane-actions">${split}${merge}<button data-subpane-close="${pane.ids[0]}" title="关闭窗格">×</button></span></div>${paneIndex ? `<div class="subpane-divider" data-subpane-divider="${paneIndex}" style="top:${Math.round(pane.top)}px" title="拖动调整上下窗格高度"></div>` : ""}`; }).join("");
+  controls.innerHTML = layout.map((pane, paneIndex) => { const names = escapeHtml(pane.ids.map((id) => indicatorLabel(id, 0)).join(" + ")), color = indicatorSetting(pane.ids[0], 0).color || "#8aa3ff", split = pane.ids.length > 1 ? `<button data-subpane-split="${pane.ids.at(-1)}" title="拆分最后一个指标">拆</button>` : "", merge = paneIndex > 0 ? `<button data-subpane-merge="${pane.ids[0]}" title="与上方窗格合并">合</button>` : ""; return `<div class="subpane-toolbar" style="top:${Math.round(pane.top + 3)}px;--pane-color:${color}"><i></i><strong>${names}</strong><span class="subpane-actions">${split}${merge}<button data-subpane-close="${pane.ids[0]}" title="关闭窗格">×</button></span></div>${paneIndex ? `<div class="subpane-divider" data-subpane-divider="${paneIndex}" style="top:${Math.round(pane.top)}px" title="拖动调整上下窗格高度"></div>` : ""}`; }).join("");
 }
 function drawSubchart() {
   const rect = fitCanvas(subchart, subCtx), width = rect.width, height = rect.height; subCtx.clearRect(0, 0, width, height);
@@ -1103,16 +1155,16 @@ function drawSubchart() {
     if (paneIndex > 0) { subCtx.beginPath(); subCtx.moveTo(0, Math.round(laneTop) + .5); subCtx.lineTo(width, Math.round(laneTop) + .5); subCtx.stroke(); }
     for (let column = 1; column < 7; column++) { const x = Math.round(column * width / 7) + .5; subCtx.beginPath(); subCtx.moveTo(x, laneTop); subCtx.lineTo(x, laneBottom); subCtx.stroke(); }
     pane.ids.forEach((id) => {
-      const s = indicatorSetting(id, 0), plots = indicatorPlots(id, state.data, 0).map((plot) => ({ ...plot, values: sliceIndicatorValues(plot.values, state.viewStart, state.viewEnd, state.data.length) })), finite = plots.flatMap((plot) => plot.values.filter(Number.isFinite)); if (!finite.length) return; let minValue = Math.min(...finite), maxValue = Math.max(...finite);
-      if (id === "RSI") { minValue = 0; maxValue = 100; const yUpper = plotTop + (100 - s.upper) / 100 * plotHeight, yLower = plotTop + (100 - s.lower) / 100 * plotHeight; subCtx.fillStyle = "rgba(168,139,255,.05)"; subCtx.fillRect(0, yUpper, width, yLower - yUpper); }
-      if (id === "MACD") { const symmetric = Math.max(Math.abs(minValue), Math.abs(maxValue)) || 1; minValue = -symmetric; maxValue = symmetric; }
+      const definitionId = indicatorDefinitionId(id, 0), s = indicatorSetting(id, 0), plots = indicatorPlots(id, state.data, 0).map((plot) => ({ ...plot, values: sliceIndicatorValues(plot.values, state.viewStart, state.viewEnd, state.data.length) })), finite = plots.flatMap((plot) => plot.values.filter(Number.isFinite)); if (!finite.length) return; let minValue = Math.min(...finite), maxValue = Math.max(...finite);
+      if (definitionId === "RSI") { minValue = 0; maxValue = 100; const yUpper = plotTop + (100 - s.upper) / 100 * plotHeight, yLower = plotTop + (100 - s.lower) / 100 * plotHeight; subCtx.fillStyle = "rgba(168,139,255,.05)"; subCtx.fillRect(0, yUpper, width, yLower - yUpper); }
+      if (definitionId === "MACD") { const symmetric = Math.max(Math.abs(minValue), Math.abs(maxValue)) || 1; minValue = -symmetric; maxValue = symmetric; }
       const range = maxValue - minValue || 1, yFor = (value) => plotTop + (maxValue - value) / range * plotHeight;
       const primaryValues = plots[0]?.values || [];
-      if (id === "MACD" || id === "VOL") primaryValues.forEach((value, index) => { if (!Number.isFinite(value)) return; const base = yFor(id === "MACD" ? 0 : minValue), y = yFor(value); subCtx.fillStyle = value >= (id === "MACD" ? 0 : minValue) ? "rgba(31,199,160,.3)" : "rgba(239,91,114,.3)"; subCtx.fillRect(xFor(index) - Math.max(1, slot * .18), Math.min(base, y), Math.max(2, slot * .36), Math.max(1, Math.abs(y - base))); });
+      if (definitionId === "MACD" || definitionId === "VOL") primaryValues.forEach((value, index) => { if (!Number.isFinite(value)) return; const base = yFor(definitionId === "MACD" ? 0 : minValue), y = yFor(value); subCtx.fillStyle = value >= (definitionId === "MACD" ? 0 : minValue) ? "rgba(31,199,160,.3)" : "rgba(239,91,114,.3)"; subCtx.fillRect(xFor(index) - Math.max(1, slot * .18), Math.min(base, y), Math.max(2, slot * .36), Math.max(1, Math.abs(y - base))); });
       plots.forEach((plot) => drawPlotSeries(subCtx, plot, xFor, yFor, { plotBottom, baselineY: minValue <= 0 && maxValue >= 0 ? yFor(0) : plotBottom }));
     });
   });
-  const activeSub = groups.flatMap((group) => group.ids); subchart.setAttribute("aria-label", `副图指标：${activeSub.map((id) => indicators.find((item) => item.id === id)?.shortName || id).join("、")}；${groups.length} 个窗格`);
+  const activeSub = groups.flatMap((group) => group.ids); subchart.setAttribute("aria-label", `副图指标：${activeSub.map((id) => indicatorLabel(id, 0)).join("、")}；${groups.length} 个窗格`);
 }
 
 function activeChartSymbol() { return state.activeChartSlot === 0 ? state.symbol : state.secondarySymbols[state.activeChartSlot - 1]; }
@@ -1143,10 +1195,10 @@ function drawMiniChart(entry) {
   const low = Math.min(...visible.map((bar) => bar.low)), high = Math.max(...visible.map((bar) => bar.high)), pricePad = (high - low || 1) * .08, autoMin = low - pricePad, autoMax = high + pricePad, autoRange = autoMax - autoMin || 1, priceState = priceStateForSlot(entry.slot), priceRange = autoRange * priceState.scale, priceCenter = (autoMin + autoMax) / 2 + priceState.offset * autoRange, yMin = priceCenter - priceRange / 2, yMax = priceCenter + priceRange / 2; const slot = plotWidth / viewWidth, xFor = (i) => pad.left + i * slot + slot / 2, yFor = (price) => pad.top + (yMax - price) / (yMax - yMin) * plotHeight, candleWidth = Math.max(1, Math.min(5, slot * .62)), chartType = chartTypeForSlot(entry.slot);
   if (["candles", "hollow"].includes(chartType)) visible.forEach((bar, i) => { const rising = bar.close >= bar.open, color = rising ? themeColor("--green") : themeColor("--red"), x = xFor(i); ctx.strokeStyle = color; ctx.fillStyle = color; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(x + .5, yFor(bar.high)); ctx.lineTo(x + .5, yFor(bar.low)); ctx.stroke(); const top = yFor(Math.max(bar.open, bar.close)), bodyHeight = Math.max(1, Math.abs(yFor(bar.open) - yFor(bar.close))); if (chartType === "hollow" && rising) ctx.strokeRect(x - candleWidth / 2, top, candleWidth, bodyHeight); else ctx.fillRect(x - candleWidth / 2, top, candleWidth, bodyHeight); });
   if (["line", "area"].includes(chartType)) { ctx.beginPath(); visible.forEach((bar, i) => i ? ctx.lineTo(xFor(i), yFor(bar.close)) : ctx.moveTo(xFor(i), yFor(bar.close))); if (chartType === "area") { ctx.lineTo(xFor(visible.length - 1), pad.top + plotHeight); ctx.lineTo(xFor(0), pad.top + plotHeight); ctx.closePath(); const gradient = ctx.createLinearGradient(0, pad.top, 0, pad.top + plotHeight); gradient.addColorStop(0, "rgba(109,141,255,.24)"); gradient.addColorStop(1, "rgba(109,141,255,.01)"); ctx.fillStyle = gradient; ctx.fill(); ctx.beginPath(); visible.forEach((bar, i) => i ? ctx.lineTo(xFor(i), yFor(bar.close)) : ctx.moveTo(xFor(i), yFor(bar.close))); } ctx.strokeStyle = themeColor("--accent-strong"); ctx.lineWidth = 1.6; ctx.stroke(); }
-  if (indicatorVisible("VOL", entry.slot) && indicatorPane("VOL", entry.slot) === "main") { const maxVolume = Math.max(...visible.map((bar) => bar.volume)); visible.forEach((bar, i) => { const barHeight = bar.volume / maxVolume * Math.min(48, plotHeight * .22); ctx.fillStyle = bar.close >= bar.open ? "rgba(31,199,160,.25)" : "rgba(239,91,114,.25)"; ctx.fillRect(xFor(i) - candleWidth / 2, pad.top + plotHeight - barHeight, candleWidth, barHeight); }); }
-  activeIds.filter((id) => indicatorVisible(id, entry.slot) && indicatorPane(id, entry.slot) === "main" && !["VOL", "BB", "RSI", "MACD"].includes(id)).forEach((id) => indicatorPlots(id, data, entry.slot).forEach((plot) => drawPlotSeries(ctx, { ...plot, values: sliceIndicatorValues(plot.values, start, end, data.length) }, xFor, yFor, { plotBottom: pad.top + plotHeight })));
-  if (indicatorVisible("BB", entry.slot) && indicatorPane("BB", entry.slot) === "main") indicatorPlots("BB", data, entry.slot).forEach((plot) => drawPlotSeries(ctx, { ...plot, values: sliceIndicatorValues(plot.values, start, end, data.length) }, xFor, yFor, { plotBottom: pad.top + plotHeight }));
-  subPaneLayout(entry.slot, subAreaHeight, pad.top + plotHeight).forEach((pane) => { const laneTop = pane.top, laneHeight = pane.height; ctx.strokeStyle = themeColor("--line-soft"); ctx.beginPath(); ctx.moveTo(0, laneTop + .5); ctx.lineTo(width, laneTop + .5); ctx.stroke(); pane.ids.forEach((id, itemIndex) => { const setting = indicatorSetting(id, entry.slot), plots = indicatorPlots(id, data, entry.slot).map((plot) => ({ ...plot, values: sliceIndicatorValues(plot.values, start, end, data.length) })), finite = plots.flatMap((plot) => plot.values.filter(Number.isFinite)); if (!finite.length) return; let minValue = Math.min(...finite), maxValue = Math.max(...finite); if (id === "RSI") { minValue = 0; maxValue = 100; } if (id === "MACD") { const symmetric = Math.max(Math.abs(minValue), Math.abs(maxValue)) || 1; minValue = -symmetric; maxValue = symmetric; } const range = maxValue - minValue || 1, laneY = (value) => laneTop + 10 + (maxValue - value) / range * Math.max(12, laneHeight - 16), primaryValues = plots[0]?.values || [], laneBottom = laneTop + laneHeight - 6; if (id === "VOL" || id === "MACD") primaryValues.forEach((value, i) => { if (!Number.isFinite(value)) return; const base = laneY(id === "MACD" ? 0 : minValue), valueY = laneY(value); ctx.fillStyle = value >= (id === "MACD" ? 0 : minValue) ? "rgba(31,199,160,.3)" : "rgba(239,91,114,.3)"; ctx.fillRect(xFor(i) - Math.max(1, candleWidth * .35), Math.min(base, valueY), Math.max(1, candleWidth * .7), Math.max(1, Math.abs(valueY - base))); }); plots.forEach((plot) => drawPlotSeries(ctx, plot, xFor, laneY, { plotBottom: laneBottom, baselineY: minValue <= 0 && maxValue >= 0 ? laneY(0) : laneBottom })); ctx.fillStyle = plots[0]?.color || setting.color; ctx.font = "8px ui-monospace, monospace"; ctx.textAlign = "left"; ctx.fillText(`${indicators.find((item) => item.id === id)?.shortName || id} ${Number(finite.at(-1)).toFixed(1)}`, pad.left + 3 + itemIndex * 72, laneTop + 9); }); });
+  if (visibleIndicatorIds(entry.slot, "main", (definitionId) => definitionId === "VOL").length) { const maxVolume = Math.max(...visible.map((bar) => bar.volume)); visible.forEach((bar, i) => { const barHeight = bar.volume / maxVolume * Math.min(48, plotHeight * .22); ctx.fillStyle = bar.close >= bar.open ? "rgba(31,199,160,.25)" : "rgba(239,91,114,.25)"; ctx.fillRect(xFor(i) - candleWidth / 2, pad.top + plotHeight - barHeight, candleWidth, barHeight); }); }
+  visibleIndicatorIds(entry.slot, "main", (definitionId) => !["VOL", "BB", "RSI", "MACD"].includes(definitionId)).forEach((id) => indicatorPlots(id, data, entry.slot).forEach((plot) => drawPlotSeries(ctx, { ...plot, values: sliceIndicatorValues(plot.values, start, end, data.length) }, xFor, yFor, { plotBottom: pad.top + plotHeight })));
+  visibleIndicatorIds(entry.slot, "main", (definitionId) => definitionId === "BB").forEach((id) => indicatorPlots(id, data, entry.slot).forEach((plot) => drawPlotSeries(ctx, { ...plot, values: sliceIndicatorValues(plot.values, start, end, data.length) }, xFor, yFor, { plotBottom: pad.top + plotHeight })));
+  subPaneLayout(entry.slot, subAreaHeight, pad.top + plotHeight).forEach((pane) => { const laneTop = pane.top, laneHeight = pane.height; ctx.strokeStyle = themeColor("--line-soft"); ctx.beginPath(); ctx.moveTo(0, laneTop + .5); ctx.lineTo(width, laneTop + .5); ctx.stroke(); pane.ids.forEach((id, itemIndex) => { const definitionId = indicatorDefinitionId(id, entry.slot), setting = indicatorSetting(id, entry.slot), plots = indicatorPlots(id, data, entry.slot).map((plot) => ({ ...plot, values: sliceIndicatorValues(plot.values, start, end, data.length) })), finite = plots.flatMap((plot) => plot.values.filter(Number.isFinite)); if (!finite.length) return; let minValue = Math.min(...finite), maxValue = Math.max(...finite); if (definitionId === "RSI") { minValue = 0; maxValue = 100; } if (definitionId === "MACD") { const symmetric = Math.max(Math.abs(minValue), Math.abs(maxValue)) || 1; minValue = -symmetric; maxValue = symmetric; } const range = maxValue - minValue || 1, laneY = (value) => laneTop + 10 + (maxValue - value) / range * Math.max(12, laneHeight - 16), primaryValues = plots[0]?.values || [], laneBottom = laneTop + laneHeight - 6; if (definitionId === "VOL" || definitionId === "MACD") primaryValues.forEach((value, i) => { if (!Number.isFinite(value)) return; const base = laneY(definitionId === "MACD" ? 0 : minValue), valueY = laneY(value); ctx.fillStyle = value >= (definitionId === "MACD" ? 0 : minValue) ? "rgba(31,199,160,.3)" : "rgba(239,91,114,.3)"; ctx.fillRect(xFor(i) - Math.max(1, candleWidth * .35), Math.min(base, valueY), Math.max(1, candleWidth * .7), Math.max(1, Math.abs(valueY - base))); }); plots.forEach((plot) => drawPlotSeries(ctx, plot, xFor, laneY, { plotBottom: laneBottom, baselineY: minValue <= 0 && maxValue >= 0 ? laneY(0) : laneBottom })); ctx.fillStyle = plots[0]?.color || setting.color; ctx.font = "8px ui-monospace, monospace"; ctx.textAlign = "left"; ctx.fillText(`${indicatorLabel(id, entry.slot)} ${Number(finite.at(-1)).toFixed(1)}`, pad.left + 3 + itemIndex * 72, laneTop + 9); }); });
   drawCustomSignalMarkers(ctx, data, start, end, xFor, yFor, entry.slot, pad.top, pad.top + plotHeight);
   const drawingMetrics = { pad, slot, xFor, yFor, plotWidth, plotHeight, yMin, yMax, autoMin, autoMax, autoRange, width, height, data, fullData: data, timeframe, viewWidth, visibleStart: start, visibleEnd: end };
   if (!state.drawingsHidden) state.secondaryDrawings[index].filter((drawing) => (!drawing.symbol || drawing.symbol === symbol) && (!drawing.timeframe || drawing.timeframe === timeframe)).forEach((drawing) => drawDrawingObject(ctx, drawing, drawingMetrics));
@@ -1155,7 +1207,7 @@ function drawMiniChart(entry) {
   if (state.chartsLinked && state.linkedHoverIndex != null) { const localIndex = state.linkedHoverIndex - start; if (localIndex >= 0 && localIndex < viewWidth) { const x = xFor(localIndex); ctx.strokeStyle = themeColor("--muted-2"); ctx.setLineDash([3, 3]); ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, height); ctx.stroke(); ctx.setLineDash([]); } }
   ctx.fillStyle = themeColor("--muted-2"); ctx.font = "9px ui-monospace, monospace"; ctx.textAlign = "right"; ctx.fillText(formatPrice(yMax), width - 5, pad.top + 3); ctx.fillText(formatPrice(yMin), width - 5, pad.top + plotHeight); ctx.textAlign = "left";
   entry.metrics = drawingMetrics;
-  const indicatorSummary = activeIds.filter((id) => indicatorVisible(id, entry.slot)).map((id) => indicators.find((item) => item.id === id)?.shortName || id).join(" · "); $(`[data-mini-symbol="${entry.slot}"]`).textContent = symbol; $(`[data-mini-timeframe="${entry.slot}"]`).textContent = indicatorSummary ? `${timeframe} · ${indicatorSummary}` : timeframe;
+  const indicatorSummary = activeIds.filter((id) => indicatorVisible(id, entry.slot)).map((id) => indicatorLabel(id, entry.slot)).join(" · "); $(`[data-mini-symbol="${entry.slot}"]`).textContent = symbol; $(`[data-mini-timeframe="${entry.slot}"]`).textContent = indicatorSummary ? `${timeframe} · ${indicatorSummary}` : timeframe;
 }
 
 function drawMiniCharts() { miniCharts.forEach((entry) => { if (!entry.canvas.closest(".mini-chart-panel").hidden) drawMiniChart(entry); }); }
@@ -1169,10 +1221,10 @@ function updateLayoutUI() {
 function setChartLayout(layout) { if (!["single", "split-v", "split-h", "grid"].includes(layout)) return; state.chartLayout = layout; localStorage.setItem("northstar.chartLayout", layout); $("#layoutMenu").hidden = true; updateLayoutUI(); setTimeout(redraw, 40); toast(`图表布局：${$(`#layoutMenu [data-layout="${layout}"] b`)?.textContent || layout}`); }
 function cycleMiniSymbol(slot) { const index = slot - 1, current = state.secondarySymbols[index], currentIndex = Math.max(0, symbols.findIndex((item) => item.code === current)), occupied = new Set([state.symbol, ...state.secondarySymbols.filter((_, itemIndex) => itemIndex !== index)]); let next = current; for (let offset = 1; offset <= symbols.length; offset++) { const candidate = symbols[(currentIndex + offset) % symbols.length].code; if (!occupied.has(candidate)) { next = candidate; break; } } state.secondarySymbols[index] = next; setPriceStateForSlot(slot, 1, 0, true); localStorage.setItem("northstar.secondarySymbols", JSON.stringify(state.secondarySymbols)); drawMiniCharts(); loadMarketDataForSlot(slot, true); toast(`图表 ${slot + 1}：${next}`); }
 function promoteMiniChart(slot) {
-  const index = slot - 1, targetSymbol = state.secondarySymbols[index]; if (!targetSymbol) return; const previousSymbol = state.symbol, previousTimeframe = state.timeframe, previousView = { start: state.viewStart, end: state.viewEnd }, previousChartType = state.chartType, previousPriceState = priceStateForSlot(0), previousIndicators = state.activeIndicators, previousIndicatorSettings = state.indicatorSettings, previousDrawings = state.drawings, targetTimeframe = state.chartsLinked ? state.timeframe : (state.secondaryTimeframes[index] || "1D"), targetView = { ...miniView(slot) }, targetChartType = chartTypeForSlot(slot), targetPriceState = priceStateForSlot(slot), targetIndicators = state.secondaryIndicators[index], targetIndicatorSettings = state.secondaryIndicatorSettings[index], targetDrawings = state.secondaryDrawings[index];
+  const index = slot - 1, targetSymbol = state.secondarySymbols[index]; if (!targetSymbol) return; const previousSymbol = state.symbol, previousTimeframe = state.timeframe, previousView = { start: state.viewStart, end: state.viewEnd }, previousChartType = state.chartType, previousPriceState = priceStateForSlot(0), previousDrawings = state.drawings, targetTimeframe = state.chartsLinked ? state.timeframe : (state.secondaryTimeframes[index] || "1D"), targetView = { ...miniView(slot) }, targetChartType = chartTypeForSlot(slot), targetPriceState = priceStateForSlot(slot), targetDrawings = state.secondaryDrawings[index];
   state.secondarySymbols[index] = previousSymbol; state.secondaryTimeframes[index] = previousTimeframe; state.symbol = targetSymbol; state.timeframe = targetTimeframe; state.data = dataForSymbol(state.symbol, state.timeframe); state.selectedDrawingId = null;
   state.chartType = targetChartType; state.secondaryChartTypes[index] = previousChartType; setPriceStateForSlot(0, targetPriceState.scale, targetPriceState.offset); setPriceStateForSlot(slot, previousPriceState.scale, previousPriceState.offset, true);
-  state.activeIndicators = targetIndicators; state.indicatorSettings = targetIndicatorSettings; state.secondaryIndicators[index] = previousIndicators; state.secondaryIndicatorSettings[index] = previousIndicatorSettings; [state.subPaneWeights[0], state.subPaneWeights[slot]] = [state.subPaneWeights[slot], state.subPaneWeights[0]]; saveIndicatorState(0); saveIndicatorState(slot); persistSubPaneWeights();
+  [state.indicatorInstances[0], state.indicatorInstances[slot]] = [state.indicatorInstances[slot], state.indicatorInstances[0]]; [state.subPaneWeights[0], state.subPaneWeights[slot]] = [state.subPaneWeights[slot], state.subPaneWeights[0]]; saveIndicatorState(); persistSubPaneWeights();
   state.drawings = targetDrawings; state.secondaryDrawings[index] = previousDrawings; [state.drawingHistories[0], state.drawingHistories[slot]] = [state.drawingHistories[slot], state.drawingHistories[0]]; persistDrawings(0); persistDrawings(slot);
   if (state.chartsLinked) { const sharedScale = targetPriceState.scale, sharedOffset = targetPriceState.offset; resetViewState(); setPriceStateForSlot(0, sharedScale, sharedOffset); } else { const mainView = clampView(targetView.start, targetView.end); state.viewStart = mainView.start; state.viewEnd = mainView.end; state.secondaryViews[index] = clampMiniView(previousView.start, previousView.end); persistSecondaryViews(); updateViewportStatus(); }
   localStorage.setItem("northstar.symbol", state.symbol); localStorage.setItem("northstar.timeframe", state.timeframe); localStorage.setItem("northstar.chartType", state.chartType); localStorage.setItem("northstar.secondaryChartTypes", JSON.stringify(state.secondaryChartTypes)); localStorage.setItem("northstar.secondarySymbols", JSON.stringify(state.secondarySymbols)); localStorage.setItem("northstar.secondaryTimeframes", JSON.stringify(state.secondaryTimeframes));
@@ -1283,14 +1335,16 @@ function cloneSelectedDrawingObject() {
 }
 
 function renderObjectTree() {
-  const container = $("#objectTree"); if (!container) return; const currentDrawings = state.activeChartSlot === 0 ? state.drawings.filter(drawingBelongsToCurrentChart) : drawingStoreForSlot().filter((drawing) => (!drawing.symbol || drawing.symbol === activeChartSymbol()) && (!drawing.timeframe || drawing.timeframe === activeChartTimeframe())); const active = indicatorStateForSlot().active.map((id) => indicators.find((item) => item.id === id)).filter(Boolean);
-  const indicatorRows = active.map((item) => { const visible = indicatorVisible(item.id), pane = indicatorPane(item.id); return `<div class="object-row" data-object-indicator="${item.id}"><span class="object-symbol">⌁</span><span class="object-meta"><strong>${escapeHtml(item.shortName)}</strong><small>${indicatorParams(item.id)} · ${indicatorPaneLabel(item.id)}</small></span><span class="object-actions"><button data-object-indicator-pane="${item.id}" title="移动到${pane === "main" ? "副图" : "主图"}">${pane === "main" ? "↓" : "↑"}</button><button data-object-indicator-visible="${item.id}" title="${visible ? "隐藏" : "显示"}">${visible ? "◉" : "○"}</button><button data-object-indicator-settings="${item.id}" title="设置">⚙</button><button data-object-indicator-delete="${item.id}" title="删除">×</button></span></div>`; }).join("");
+  const container = $("#objectTree"); if (!container) return; const currentDrawings = state.activeChartSlot === 0 ? state.drawings.filter(drawingBelongsToCurrentChart) : drawingStoreForSlot().filter((drawing) => (!drawing.symbol || drawing.symbol === activeChartSymbol()) && (!drawing.timeframe || drawing.timeframe === activeChartTimeframe())); const active = indicatorStateForSlot().instances;
+  const indicatorRows = active.map((item) => { const visible = indicatorVisible(item.id), pane = indicatorPane(item.id), itemId = escapeHtml(item.id); return `<div class="object-row" data-object-indicator="${itemId}"><span class="object-symbol">⌁</span><span class="object-meta"><strong>${escapeHtml(item.name)}</strong><small>${indicatorParams(item.id)} · ${indicatorPaneLabel(item.id)}</small></span><span class="object-actions"><button data-object-indicator-pane="${itemId}" title="移动到${pane === "main" ? "副图" : "主图"}">${pane === "main" ? "↓" : "↑"}</button><button data-object-indicator-visible="${itemId}" title="${visible ? "隐藏" : "显示"}">${visible ? "◉" : "○"}</button><button data-object-indicator-duplicate="${itemId}" title="复制">⧉</button><button data-object-indicator-rename="${itemId}" title="重命名">✎</button><button data-object-indicator-settings="${itemId}" title="设置">⚙</button><button data-object-indicator-delete="${itemId}" title="删除">×</button></span></div>`; }).join("");
   const drawingRows = currentDrawings.slice().reverse().map((drawing) => { const definition = findDrawingTool(drawing.type); return `<div class="object-row ${drawing.id === state.selectedDrawingId ? "selected" : ""}" data-object-drawing="${drawing.id}"><span class="object-symbol">${definition?.glyph || "◇"}</span><span class="object-meta"><strong>${definition?.name || "绘图对象"}</strong><small>${drawing.locked ? "已锁定" : "可编辑"}${drawing.hidden ? " · 已隐藏" : ""}</small></span><span class="object-actions"><button data-object-drawing-backward="${drawing.id}" title="下移一层">↓</button><button data-object-drawing-forward="${drawing.id}" title="上移一层">↑</button><button data-object-drawing-visible="${drawing.id}" title="${drawing.hidden ? "显示" : "隐藏"}">${drawing.hidden ? "○" : "◉"}</button><button data-object-drawing-lock="${drawing.id}" title="${drawing.locked ? "解锁" : "锁定"}">${drawing.locked ? "▣" : "▢"}</button><button data-object-drawing-delete="${drawing.id}" title="删除">×</button></span></div>`; }).join("");
   container.innerHTML = `<div class="object-group-title">指标 <b>${active.length}</b></div>${indicatorRows || '<div class="object-empty">没有活动指标</div>'}<div class="object-group-title">绘图 <b>${currentDrawings.length}</b></div>${drawingRows || '<div class="object-empty">当前图表还没有绘图</div>'}`;
   $$('[data-object-indicator-visible]').forEach((button) => button.addEventListener("click", () => toggleIndicatorVisibility(button.dataset.objectIndicatorVisible)));
   $$('[data-object-indicator-pane]').forEach((button) => button.addEventListener("click", () => { const id = button.dataset.objectIndicatorPane; setIndicatorPane(id, indicatorPane(id) === "main" ? "sub" : "main"); }));
   $$('[data-object-indicator-settings]').forEach((button) => button.addEventListener("click", () => openIndicatorSettings(button.dataset.objectIndicatorSettings)));
-  $$('[data-object-indicator-delete]').forEach((button) => button.addEventListener("click", () => toggleIndicator(button.dataset.objectIndicatorDelete)));
+  $$('[data-object-indicator-delete]').forEach((button) => button.addEventListener("click", () => removeIndicatorInstanceFromSlot(button.dataset.objectIndicatorDelete)));
+  $$('[data-object-indicator-duplicate]').forEach((button) => button.addEventListener("click", () => duplicateIndicatorInstanceInSlot(button.dataset.objectIndicatorDuplicate)));
+  $$('[data-object-indicator-rename]').forEach((button) => button.addEventListener("click", () => renameIndicatorInstanceInSlot(button.dataset.objectIndicatorRename)));
   $$('[data-object-drawing]').forEach((row) => row.addEventListener("click", (event) => { if (!event.target.closest("button")) setSelectedDrawing(row.dataset.objectDrawing); }));
   $$('[data-object-drawing-visible]').forEach((button) => button.addEventListener("click", () => { const slot = state.activeChartSlot, drawing = drawingStoreForSlot(slot).find((item) => item.id === button.dataset.objectDrawingVisible); if (!drawing) return; const before = drawingSnapshot(slot); drawing.hidden = !drawing.hidden; commitDrawingChange(before, slot); redraw(); }));
   $$('[data-object-drawing-backward]').forEach((button) => button.addEventListener("click", () => moveDrawingLayer(button.dataset.objectDrawingBackward, "backward")));
@@ -1300,30 +1354,39 @@ function renderObjectTree() {
 }
 
 function renderIndicatorStack() {
-  const active = state.activeIndicators.map((id) => indicators.find((item) => item.id === id)).filter(Boolean);
+  const active = state.indicatorInstances[0].instances;
   $("#indicatorCount").textContent = active.length;
   $("#indicatorStack").innerHTML = active.length ? active.map((item) => {
-    const settings = indicatorSetting(item.id, 0); const visible = settings.visible !== false; const pane = indicatorPane(item.id, 0);
-    return `<div class="indicator-row ${visible ? "" : "hidden-indicator"}" style="--indicator-color:${settings.color}" data-indicator-row="${item.id}">
-      <span class="indicator-drag" title="拖动排序">⠿</span><i class="indicator-swatch"></i><span class="indicator-name">${escapeHtml(item.shortName)}</span><span class="indicator-params">${indicatorParams(item.id, 0)} · ${indicatorPaneLabel(item.id, 0)}</span>
+    const settings = indicatorSetting(item.id, 0); const visible = settings.visible !== false; const pane = indicatorPane(item.id, 0), itemId = escapeHtml(item.id);
+    return `<div class="indicator-row ${visible ? "" : "hidden-indicator"}" style="--indicator-color:${escapeHtml(String(settings.color))}" data-indicator-row="${itemId}">
+      <span class="indicator-drag" title="拖动排序">⠿</span><i class="indicator-swatch"></i><span class="indicator-name">${escapeHtml(item.name)}</span><span class="indicator-params">${indicatorParams(item.id, 0)} · ${indicatorPaneLabel(item.id, 0)}</span>
       <span class="indicator-actions">
-        <button data-pane-toggle="${item.id}" title="移动到${pane === "main" ? "副图" : "主图"}">${pane === "main" ? "↓" : "↑"}</button>
-        <button data-visibility="${item.id}" title="${visible ? "隐藏" : "显示"}">${visible ? "◉" : "⊘"}</button>
-        ${item.custom ? `<button class="edit-script" data-edit-active-script="${item.id}" title="编辑指标脚本">&lt;/&gt;</button>` : ""}
-        <button data-settings="${item.id}" title="参数设置">⚙</button>
-        <button class="remove-indicator" data-remove="${item.id}" title="删除指标">×</button>
+        <button data-pane-toggle="${itemId}" title="移动到${pane === "main" ? "副图" : "主图"}">${pane === "main" ? "↓" : "↑"}</button>
+        <button data-visibility="${itemId}" title="${visible ? "隐藏" : "显示"}">${visible ? "◉" : "⊘"}</button>
+        <button data-duplicate="${itemId}" title="复制指标">⧉</button>
+        <button data-rename="${itemId}" title="重命名">✎</button>
+        ${definitionById(item.definitionId)?.custom ? `<button class="edit-script" data-edit-active-script="${escapeHtml(item.definitionId)}" title="编辑指标脚本">&lt;/&gt;</button>` : ""}
+        <button data-settings="${itemId}" title="参数设置">⚙</button>
+        <button class="remove-indicator" data-remove="${itemId}" title="删除指标">×</button>
       </span></div>`;
   }).join("") : `<div class="indicator-row muted">尚未添加指标</div>`;
   $$('[data-pane-toggle]').forEach((button) => button.addEventListener("click", () => { const id = button.dataset.paneToggle; setIndicatorPane(id, indicatorPane(id, 0) === "main" ? "sub" : "main", 0); }));
   $$('[data-visibility]').forEach((button) => button.addEventListener("click", () => toggleIndicatorVisibility(button.dataset.visibility, 0)));
+  $$('[data-duplicate]').forEach((button) => button.addEventListener("click", () => duplicateIndicatorInstanceInSlot(button.dataset.duplicate, 0)));
+  $$('[data-rename]').forEach((button) => button.addEventListener("click", () => renameIndicatorInstanceInSlot(button.dataset.rename, 0)));
   $$('[data-edit-active-script]').forEach((button) => button.addEventListener("click", () => openScriptEditor(button.dataset.editActiveScript)));
   $$('[data-settings]').forEach((button) => button.addEventListener("click", () => openIndicatorSettings(button.dataset.settings, 0)));
-  $$('[data-remove]').forEach((button) => button.addEventListener("click", () => toggleIndicator(button.dataset.remove, 0)));
+  $$('[data-remove]').forEach((button) => button.addEventListener("click", () => removeIndicatorInstanceFromSlot(button.dataset.remove, 0)));
   $$('[data-indicator-row]').forEach((row) => {
     const handle = row.querySelector(".indicator-drag");
     handle.addEventListener("pointerdown", (event) => { if (event.button !== 0) return; state.indicatorPointerDrag = { id: row.dataset.indicatorRow, changed: false }; row.classList.add("dragging"); row.setPointerCapture?.(event.pointerId); event.preventDefault(); });
-    row.addEventListener("pointermove", (event) => { const drag = state.indicatorPointerDrag; if (!drag) return; const target = document.elementFromPoint(event.clientX, event.clientY)?.closest("[data-indicator-row]"); $$(".indicator-row").forEach((item) => item.classList.toggle("drag-target", item === target && item.dataset.indicatorRow !== drag.id)); if (!target || target.dataset.indicatorRow === drag.id) return; const next = state.activeIndicators.filter((id) => id !== drag.id), targetIndex = next.indexOf(target.dataset.indicatorRow); next.splice(targetIndex < 0 ? next.length : targetIndex, 0, drag.id); state.activeIndicators = next; drag.changed = true; });
-    const finishIndicatorPointerDrag = (event) => { const drag = state.indicatorPointerDrag; if (!drag) return; state.indicatorPointerDrag = null; row.releasePointerCapture?.(event.pointerId); if (drag.changed) { saveIndicatorState(0); renderIndicatorStack(); redraw(); toast("指标顺序已更新"); } else $$(".indicator-row").forEach((item) => item.classList.remove("dragging", "drag-target")); };
+    row.addEventListener("pointermove", (event) => {
+      const drag = state.indicatorPointerDrag; if (!drag) return; const target = document.elementFromPoint(event.clientX, event.clientY)?.closest("[data-indicator-row]"); $$(".indicator-row").forEach((item) => item.classList.toggle("drag-target", item === target && item.dataset.indicatorRow !== drag.id)); if (!target || target.dataset.indicatorRow === drag.id) return;
+      const current = state.indicatorInstances[0].instances.map((item) => item.id), next = current.filter((id) => id !== drag.id), targetIndex = next.indexOf(target.dataset.indicatorRow); next.splice(targetIndex < 0 ? next.length : targetIndex, 0, drag.id);
+      if (next.every((id, index) => id === current[index])) return;
+      try { state.indicatorInstances[0] = reorderInstances(state.indicatorInstances[0], next); drag.changed = true; } catch (error) { console.warn("Northstar indicator reorder rejected:", error); }
+    });
+    const finishIndicatorPointerDrag = (event) => { const drag = state.indicatorPointerDrag; if (!drag) return; state.indicatorPointerDrag = null; row.releasePointerCapture?.(event.pointerId); if (drag.changed) { saveIndicatorState(); renderIndicatorStack(); redraw(); toast("指标顺序已更新"); } else $$(".indicator-row").forEach((item) => item.classList.remove("dragging", "drag-target")); };
     row.addEventListener("pointerup", finishIndicatorPointerDrag); row.addEventListener("pointercancel", finishIndicatorPointerDrag);
   });
   renderObjectTree();
@@ -1333,7 +1396,7 @@ function indicatorTemplateId() {
   return `tpl-${globalThis.crypto?.randomUUID?.() || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`}`;
 }
 function persistIndicatorTemplates(nextLibrary) {
-  const result = saveIndicatorTemplates(localStorage, nextLibrary);
+  const result = saveInstanceTemplates(localStorage, nextLibrary);
   if (!result.ok) { toast(result.error?.message || "指标模板保存失败"); return false; }
   state.indicatorTemplates = result.library;
   state.indicatorTemplateStorage = { revision: result.revision, source: "canonical", warnings: result.warnings };
@@ -1342,15 +1405,14 @@ function persistIndicatorTemplates(nextLibrary) {
   return true;
 }
 function currentIndicatorSnapshot(slot = state.activeChartSlot) {
-  const store = indicatorStateForSlot(slot);
-  return captureIndicatorSnapshot(store.active, store.settings);
+  return snapshotsFromCollection(state.indicatorInstances[slot]);
 }
 function renderIndicatorTemplates() {
-  const templates = listIndicatorTemplates(state.indicatorTemplates), container = $("#indicatorTemplateList");
+  const templates = state.indicatorTemplates.templates, container = $("#indicatorTemplateList");
   $("#indicatorTemplateCount").textContent = `${templates.length} / 50`;
   if (!templates.length) { container.innerHTML = `<div class="template-empty">还没有模板。先在图表上配置指标和参数，再保存当前组合。</div>`; return; }
   container.innerHTML = templates.map((template) => {
-    const names = template.indicators.map(({ definitionId }) => indicators.find((item) => item.id === definitionId)?.shortName || definitionId).join(" · ");
+    const names = template.indicators.map(({ name }) => name).join(" · ");
     return `<article class="template-row" data-template-row="${escapeHtml(template.id)}"><div class="template-summary"><strong>${escapeHtml(template.name)}</strong><small>${template.indicators.length} 个指标 · ${escapeHtml(names)}</small></div><div class="template-actions"><button type="button" class="template-apply" data-template-action="apply" data-template-id="${escapeHtml(template.id)}">应用</button><button type="button" data-template-action="replace" data-template-id="${escapeHtml(template.id)}">覆盖</button><button type="button" data-template-action="rename" data-template-id="${escapeHtml(template.id)}">重命名</button><button type="button" class="template-delete" data-template-action="delete" data-template-id="${escapeHtml(template.id)}">删除</button></div></article>`;
   }).join("");
 }
@@ -1370,42 +1432,39 @@ function beginIndicatorTemplateRename(template) {
 }
 function createIndicatorTemplateFromChart(event) {
   event.preventDefault();
-  const name = $("#indicatorTemplateName").value.trim(), store = indicatorStateForSlot();
+  const name = $("#indicatorTemplateName").value.trim();
   try {
     if (state.indicatorTemplateEditingId) {
-      const current = getIndicatorTemplate(state.indicatorTemplates, state.indicatorTemplateEditingId); if (!current) { cancelIndicatorTemplateRename(); return; }
-      const next = renameIndicatorTemplate(state.indicatorTemplates, current.id, name, Date.now());
+      const current = getInstanceTemplate(state.indicatorTemplates, state.indicatorTemplateEditingId); if (!current) { cancelIndicatorTemplateRename(); return; }
+      const next = renameInstanceTemplate(state.indicatorTemplates, current.id, name, Date.now());
       if (persistIndicatorTemplates(next)) { cancelIndicatorTemplateRename(); toast(`模板已重命名为：${name}`); }
       return;
     }
-    const template = captureIndicatorTemplate({ id: indicatorTemplateId(), name, now: Date.now(), activeIds: store.active, settingsById: store.settings });
-    if (!persistIndicatorTemplates(addIndicatorTemplate(state.indicatorTemplates, template))) return;
+    const template = captureInstanceTemplate({ id: indicatorTemplateId(), name, now: Date.now(), snapshots: currentIndicatorSnapshot() });
+    if (!persistIndicatorTemplates(addInstanceTemplate(state.indicatorTemplates, template))) return;
     $("#indicatorTemplateName").value = ""; toast(`已保存指标模板：${template.name}`);
   } catch (error) { toast(error?.message || "当前指标无法保存为模板"); }
 }
-function replaceIndicatorState(slot, activeIds, settingsById) {
-  const active = [...activeIds], settings = Object.fromEntries(active.map((id) => [id, structuredClone(settingsById[id])]));
-  if (slot === 0) { state.activeIndicators = active; state.indicatorSettings = settings; }
-  else { state.secondaryIndicators[slot - 1] = active; state.secondaryIndicatorSettings[slot - 1] = settings; }
-}
+/** Applies a v1 (migrated) or v2 template to the active chart slot as fresh, detached instances; unavailable definitions are skipped with warnings. */
 function applySavedIndicatorTemplate(id) {
-  const template = getIndicatorTemplate(state.indicatorTemplates, id); if (!template) return;
+  const template = getInstanceTemplate(state.indicatorTemplates, id); if (!template) return;
   try {
-    const applied = applyIndicatorTemplate(template, indicators.map((item) => item.id));
-    if (!applied.activeIds.length) { toast("模板中的指标当前都不可用，图表未被修改"); return; }
-    const slot = state.activeChartSlot; replaceIndicatorState(slot, applied.activeIds, applied.settingsById); saveIndicatorState(slot);
+    const applied = applyTemplateToCollection(template, buildDefinitionCatalog(indicators), nextIndicatorInstanceId);
+    if (applied.warnings.length) console.warn("Northstar indicator template skipped definitions:", applied.warnings);
+    if (!applied.collection.instances.length) { toast("模板中的指标当前都不可用，图表未被修改"); return; }
+    const slot = state.activeChartSlot; if (!commitIndicatorInstances(slot, applied.collection)) return;
     renderIndicatorStack(); renderIndicatorList(); renderObjectTree(); redraw(); if (slot === 0) scheduleAlertEvaluation(); closeModals();
-    toast(applied.warnings.length ? `模板已应用，跳过 ${applied.warnings.length} 个当前不可用指标` : `已应用指标模板：${template.name}`);
+    toast(applied.warnings.length ? `模板已应用，跳过 ${applied.warnings.length} 个当前不可用指标：${[...new Set(applied.warnings.map((item) => item.definitionId))].join("、")}` : `已应用指标模板：${template.name}`);
   } catch (error) { toast(error?.message || "指标模板应用失败"); }
 }
 function handleIndicatorTemplateAction(event) {
   const button = event.target.closest("[data-template-action]"); if (!button) return;
-  const { templateAction: action, templateId: id } = button.dataset, template = getIndicatorTemplate(state.indicatorTemplates, id); if (!template) return;
+  const { templateAction: action, templateId: id } = button.dataset, template = getInstanceTemplate(state.indicatorTemplates, id); if (!template) return;
   try {
     if (action === "apply") { applySavedIndicatorTemplate(id); return; }
     if (action === "replace") {
       if (!confirm(`用当前图表的指标覆盖“${template.name}”？`)) return;
-      const next = replaceIndicatorTemplateSnapshot(state.indicatorTemplates, id, currentIndicatorSnapshot(), Date.now());
+      const next = replaceInstanceTemplateSnapshots(state.indicatorTemplates, id, currentIndicatorSnapshot(), Date.now());
       if (persistIndicatorTemplates(next)) toast(`已覆盖指标模板：${template.name}`);
       return;
     }
@@ -1414,15 +1473,15 @@ function handleIndicatorTemplateAction(event) {
       return;
     }
     if (action === "delete" && confirm(`删除指标模板“${template.name}”？`)) {
-      if (persistIndicatorTemplates(removeIndicatorTemplate(state.indicatorTemplates, id))) toast(`已删除指标模板：${template.name}`);
+      if (persistIndicatorTemplates(removeInstanceTemplate(state.indicatorTemplates, id))) toast(`已删除指标模板：${template.name}`);
     }
   } catch (error) { toast(error?.message || "指标模板操作失败"); }
 }
 
 function renderIndicatorList(query = "") {
   const filtered = indicators.filter((item) => `${item.name}${item.shortName}${item.id}`.toLowerCase().includes(query.toLowerCase()));
-  const store = indicatorStateForSlot(); $("#indicatorList").innerHTML = filtered.map((item) => { const active = store.active.includes(item.id); return `<button class="indicator-item ${active ? "added" : ""}" data-indicator="${item.id}"><span class="indicator-icon">${item.custom ? "&lt;/&gt;" : item.id}</span><span><strong>${escapeHtml(item.name)}</strong><small>${escapeHtml(item.shortName)} ${indicatorParams(item.id)} · ${indicatorPane(item.id) === "main" ? "主图" : "副图"}</small></span>${item.custom ? `<span class="edit-script" data-edit-script="${item.id}">编辑</span>` : ""}<span>${active ? "✓ 已添加" : "＋"}</span></button>`; }).join("");
-  $$("[data-indicator]").forEach((button) => button.addEventListener("click", () => { toggleIndicator(button.dataset.indicator); renderIndicatorList($("#indicatorSearch").value); }));
+  const store = indicatorStateForSlot(); $("#indicatorList").innerHTML = filtered.map((item) => { const count = store.instances.filter((instance) => instance.definitionId === item.id).length, defaultPane = item.defaults.pane || (item.overlay ? "main" : "sub"); return `<button class="indicator-item ${count ? "added" : ""}" data-indicator="${escapeHtml(item.id)}"><span class="indicator-icon">${item.custom ? "&lt;/&gt;" : escapeHtml(item.id)}</span><span><strong>${escapeHtml(item.name)}</strong><small>${escapeHtml(item.shortName)} ${describeIndicatorParams(item.id, item.defaults)} · ${defaultPane === "main" ? "主图" : "副图"}</small></span>${item.custom ? `<span class="edit-script" data-edit-script="${escapeHtml(item.id)}">编辑</span>` : ""}<span>${count ? `已添加 ${count} · ＋` : "＋"}</span></button>`; }).join("");
+  $$("[data-indicator]").forEach((button) => button.addEventListener("click", () => { addIndicatorInstanceToSlot(button.dataset.indicator); renderIndicatorList($("#indicatorSearch").value); }));
   $$('[data-edit-script]').forEach((button) => button.addEventListener("click", (event) => { event.stopPropagation(); openScriptEditor(button.dataset.editScript); }));
 }
 
@@ -1693,15 +1752,21 @@ function saveScriptEditor() {
   const versionNote = commit.created ? `新版本 ${commit.version.id}${previewId ? `（由 ${previewId} 恢复）` : ""}` : "内容未变化，未新增版本";
   showScriptDiagnostic(`保存成功：${compiled.meta.title} · ${versionNote}`, "success");
   definition.defaults = { ...definition.defaults, ...Object.fromEntries(compiled.meta.inputs.map((input) => [`input_${input.key}`, input.defaultValue])) };
-  for (let slot = 0; slot < 4; slot++) { const slotStore = indicatorStateForSlot(slot); if (!slotStore.settings[definition.id]) slotStore.settings[definition.id] = { ...definition.defaults }; else compiled.meta.inputs.forEach((input) => { const key = `input_${input.key}`; if (!(key in slotStore.settings[definition.id])) slotStore.settings[definition.id][key] = input.defaultValue; }); }
-  const activeStore = indicatorStateForSlot(); if (!activeStore.active.includes(definition.id)) activeStore.active.push(definition.id); saveIndicatorState(); renderIndicatorStack(); renderObjectTree(); redraw(); scheduleAlertEvaluation(); closeModals(); toast(`${compiled.meta.title} 已保存并添加到图表 · ${versionNote}`);
+  // Every existing copy of the script (in every slot) gains newly declared inputs; copies keep their own values.
+  for (let slot = 0; slot < 4; slot++) {
+    const missing = state.indicatorInstances[slot].instances.filter((instance) => instance.definitionId === definition.id).map((instance) => [instance.id, Object.fromEntries(compiled.meta.inputs.map((input) => [`input_${input.key}`, input.defaultValue]).filter(([key]) => !(key in instance.settings)))]).filter(([, patch]) => Object.keys(patch).length);
+    if (missing.length) commitIndicatorInstances(slot, patchedInstances(slot, missing));
+  }
+  if (!state.indicatorInstances[state.activeChartSlot].instances.some((instance) => instance.definitionId === definition.id)) commitIndicatorInstances(state.activeChartSlot, (collection) => appendDefinitionInstance(collection, definition, nextIndicatorInstanceId()));
+  saveIndicatorState(); renderIndicatorStack(); renderObjectTree(); redraw(); scheduleAlertEvaluation(); closeModals(); toast(`${compiled.meta.title} 已保存并添加到图表 · ${versionNote}`);
 }
 function deleteScriptEditor() {
   const id = state.scriptTargetId, definition = indicators.find((item) => item.id === id && item.custom); if (!definition || !window.confirm(`删除自定义指标“${definition.name}”？`)) return;
   const nextScripts = customIndicatorScripts.filter((item) => item.id !== id);
   if (!persistCustomIndicatorScripts(nextScripts)) { showScriptDiagnostic("删除失败：本地存储不可用或空间不足，脚本和图表均未改变。", "error"); return; }
   customIndicatorScripts.splice(0, customIndicatorScripts.length, ...nextScripts); const definitionIndex = indicators.findIndex((item) => item.id === id); if (definitionIndex >= 0) indicators.splice(definitionIndex, 1);
-  for (let slot = 0; slot < 4; slot++) { const store = indicatorStateForSlot(slot), activeIndex = store.active.indexOf(id); if (activeIndex >= 0) store.active.splice(activeIndex, 1); delete store.settings[id]; saveIndicatorState(slot); }
+  for (let slot = 0; slot < 4; slot++) state.indicatorInstances[slot] = createIndicatorInstanceCollection(state.indicatorInstances[slot].instances.filter((instance) => instance.definitionId !== id));
+  saveIndicatorState();
   cancelScriptDraft(); clearDraft(localStorage, id);
   state.scriptTargetId = null; renderIndicatorStack(); renderIndicatorList(); renderObjectTree(); redraw(); scheduleAlertEvaluation(); closeModals(); toast("自定义指标脚本已删除");
 }
@@ -1759,18 +1824,21 @@ function alertRuleById(id) { return state.alertRegistry.alerts.find((item) => it
 function scriptAlertSource(alert) {
   const ref = parseScriptAlertSourceRef(alert.sourceRef), definition = ref && indicators.find((item) => item.id === ref.scriptId && item.custom);
   if (!definition) return { ref, definition: null, settings: null };
-  return { ref, definition, settings: indicatorStateForSlot(ref.slot).settings[ref.scriptId] || definition.defaults };
+  // sourceRef addresses a script definition (scriptId) + slot, not an instance, so the slot's first copy supplies the settings.
+  return { ref, definition, settings: state.indicatorInstances[ref.slot].instances.find((instance) => instance.definitionId === ref.scriptId)?.settings || definition.defaults };
 }
 /** Collects alertcondition declarations of every custom script assigned to `slot` (hidden ones too unless excluded), compiled on that slot's own bars and settings. */
 function scriptAlertCandidatesForSlot(slot, { includeHidden = true } = {}) {
   const store = indicatorStateForSlot(slot), { symbol, timeframe } = chartSeriesForSlot(slot), data = slot === 0 ? state.data : dataForSymbol(symbol, timeframe);
-  const candidates = []; let scripts = 0, failed = 0;
-  store.active.forEach((id) => {
-    const definition = indicators.find((item) => item.id === id && item.custom); if (!definition || (!includeHidden && !indicatorVisible(id, slot))) return;
+  const candidates = []; let scripts = 0, failed = 0; const seenDefinitions = new Set();
+  store.instances.forEach((instance) => {
+    // Alert rules reference a script definition, not an instance, so only the first eligible copy of each script contributes declarations.
+    const definition = definitionById(instance.definitionId); if (!definition?.custom || seenDefinitions.has(definition.id) || (!includeHidden && !indicatorVisible(instance.id, slot))) return;
+    seenDefinitions.add(definition.id);
     scripts++;
     try {
-      cachedCompileCustomScript(definition.source, data, store.settings[id]).alerts.forEach((declaration, declarationIndex) => candidates.push({
-        scriptId: id, slot, declarationIndex, symbol, timeframe,
+      cachedCompileCustomScript(definition.source, data, instance.settings).alerts.forEach((declaration, declarationIndex) => candidates.push({
+        scriptId: definition.id, slot, declarationIndex, symbol, timeframe,
         declaration: { title: declaration.title, message: declaration.message, frequency: declaration.frequency, confirmation: declaration.confirmation },
       }));
     } catch { failed++; }
@@ -2076,22 +2144,22 @@ function numberField(label, name, value, min = 1, max = 500, step = 1) {
 
 function settingsFieldsFor(id, settings, slot = state.activeChartSlot) {
   let fields = `<label class="setting-field"><span>显示窗格</span><select name="pane"><option value="main" ${indicatorPane(id, slot) === "main" ? "selected" : ""}>主图</option><option value="sub" ${indicatorPane(id, slot) === "sub" ? "selected" : ""}>副图</option></select></label>`;
-  const definition = indicators.find((item) => item.id === id);
+  const definitionId = indicatorDefinitionId(id, slot), definition = definitionById(definitionId);
   if (definition?.custom) { try { const symbol = slot === 0 ? state.symbol : state.secondarySymbols[slot - 1], timeframe = slot === 0 ? state.timeframe : (state.chartsLinked ? state.timeframe : state.secondaryTimeframes[slot - 1]), compiled = cachedCompileCustomScript(definition.source, dataForSymbol(symbol, timeframe), settings); compiled.meta.inputs.forEach((input) => { if (input.type === "bool") fields += `<label class="setting-field boolean-field"><span>${escapeHtml(input.label)}</span><input type="checkbox" name="input_${input.key}" data-script-bool ${input.value ? "checked" : ""}></label>`; else if (input.type === "color") fields += `<label class="setting-field"><span>${escapeHtml(input.label)}</span><input type="color" name="input_${input.key}" value="${input.value}"></label>`; else fields += numberField(escapeHtml(input.label), `input_${input.key}`, input.value, input.min, input.max, input.step); }); } catch {} return fields + `<div class="setting-note">输入参数可在这里调整；绘图样式、条件、信号和告警由脚本控制。点击指标行的 &lt;/&gt; 可继续编辑源码。</div>`; }
-  if (["MA20", "MA50", "EMA12"].includes(id)) fields += numberField("周期长度", "period", settings.period, 1, 500);
-  if (id === "VWAP") fields += `<label class="setting-field"><span>锚定方式</span><select name="anchor"><option value="session" ${settings.anchor !== "cumulative" ? "selected" : ""}>交易会话</option><option value="cumulative" ${settings.anchor === "cumulative" ? "selected" : ""}>全部历史累计</option></select></label><label class="setting-field"><span>价格源</span><select name="source"><option value="hlc3" ${settings.source === "hlc3" || !settings.source ? "selected" : ""}>HLC3</option><option value="close" ${settings.source === "close" ? "selected" : ""}>收盘价</option><option value="ohlc4" ${settings.source === "ohlc4" ? "selected" : ""}>OHLC4</option><option value="hl2" ${settings.source === "hl2" ? "selected" : ""}>HL2</option></select></label><div class="setting-note">会话 VWAP 按行情源提供的交易所时区自动重置，不再使用伪装成 VWAP 的滚动均线。</div>`;
-  if (id === "BB") fields += numberField("周期长度", "period", settings.period, 2, 500) + numberField("标准差倍数", "multiplier", settings.multiplier, .1, 10, .1);
-  if (id === "RSI") fields += numberField("RSI 周期", "period", settings.period, 2, 100) + numberField("超买线", "upper", settings.upper, 1, 99) + numberField("超卖线", "lower", settings.lower, 1, 99);
-  if (id === "MACD") fields += numberField("快速周期", "fast", settings.fast, 1, 200) + numberField("慢速周期", "slow", settings.slow, 2, 500) + numberField("信号周期", "signal", settings.signal, 1, 200);
-  if (id === "VOL") fields += numberField("成交量均线周期", "maPeriod", settings.maPeriod, 1, 500);
+  if (["MA20", "MA50", "EMA12"].includes(definitionId)) fields += numberField("周期长度", "period", settings.period, 1, 500);
+  if (definitionId === "VWAP") fields += `<label class="setting-field"><span>锚定方式</span><select name="anchor"><option value="session" ${settings.anchor !== "cumulative" ? "selected" : ""}>交易会话</option><option value="cumulative" ${settings.anchor === "cumulative" ? "selected" : ""}>全部历史累计</option></select></label><label class="setting-field"><span>价格源</span><select name="source"><option value="hlc3" ${settings.source === "hlc3" || !settings.source ? "selected" : ""}>HLC3</option><option value="close" ${settings.source === "close" ? "selected" : ""}>收盘价</option><option value="ohlc4" ${settings.source === "ohlc4" ? "selected" : ""}>OHLC4</option><option value="hl2" ${settings.source === "hl2" ? "selected" : ""}>HL2</option></select></label><div class="setting-note">会话 VWAP 按行情源提供的交易所时区自动重置，不再使用伪装成 VWAP 的滚动均线。</div>`;
+  if (definitionId === "BB") fields += numberField("周期长度", "period", settings.period, 2, 500) + numberField("标准差倍数", "multiplier", settings.multiplier, .1, 10, .1);
+  if (definitionId === "RSI") fields += numberField("RSI 周期", "period", settings.period, 2, 100) + numberField("超买线", "upper", settings.upper, 1, 99) + numberField("超卖线", "lower", settings.lower, 1, 99);
+  if (definitionId === "MACD") fields += numberField("快速周期", "fast", settings.fast, 1, 200) + numberField("慢速周期", "slow", settings.slow, 2, 500) + numberField("信号周期", "signal", settings.signal, 1, 200);
+  if (definitionId === "VOL") fields += numberField("成交量均线周期", "maPeriod", settings.maPeriod, 1, 500);
   fields += `<label class="setting-field"><span>线条颜色</span><input type="color" name="color" value="${settings.color}"></label>`;
   fields += numberField("线条粗细", "width", settings.width, .5, 5, .1);
   return fields;
 }
 
 function openIndicatorSettings(id, slot = state.activeChartSlot) {
-  const item = indicators.find((entry) => entry.id === id); if (!item) return;
-  state.settingsTarget = id; state.settingsTargetSlot = slot; $("#settingsTitle").textContent = `${item.name} · ${item.shortName} · 图表 ${slot + 1}`;
+  const instance = indicatorInstance(id, slot), item = definitionById(instance?.definitionId); if (!item) return;
+  state.settingsTarget = id; state.settingsTargetSlot = slot; $("#settingsTitle").textContent = `${instance.name} · ${item.name} · 图表 ${slot + 1}`;
   $("#settingsFields").innerHTML = settingsFieldsFor(id, indicatorSetting(id, slot), slot); openModal($("#settingsModal"));
 }
 
@@ -2158,13 +2226,9 @@ function toggleSessionMode() {
   miniCharts.forEach((entry) => loadMarketDataForSlot(entry.slot, true));
   toast(state.sessionMode === "extended" ? "正在重取扩展时段 K 线（ETH）" : "正在重取常规时段 K 线（RTH）");
 }
-function toggleIndicator(id, slot = state.activeChartSlot) {
-  const store = indicatorStateForSlot(slot), index = store.active.indexOf(id); index >= 0 ? store.active.splice(index, 1) : store.active.push(id);
-  if (!store.settings[id]) store.settings[id] = { ...indicators.find((item) => item.id === id).defaults };
-  saveIndicatorState(slot); renderIndicatorStack(); renderObjectTree(); redraw(); if (slot === 0) scheduleAlertEvaluation();
-}
 function toggleIndicatorVisibility(id, slot = state.activeChartSlot) {
-  const store = indicatorStateForSlot(slot); store.settings[id].visible = !indicatorVisible(id, slot); saveIndicatorState(slot); renderIndicatorStack(); renderObjectTree(); redraw(); if (slot === 0) scheduleAlertEvaluation();
+  if (!indicatorInstance(id, slot) || !commitIndicatorInstances(slot, patchedInstances(slot, [[id, { visible: !indicatorVisible(id, slot) }]]))) return;
+  refreshIndicatorViews(slot);
 }
 const renderDiagnostics = {
   requestedFrames: 0,
@@ -2463,18 +2527,20 @@ $("#watchlist").addEventListener("click", handleWatchlistClick);
 $("#indicatorSearch").addEventListener("input", (event) => renderIndicatorList(event.target.value));
 $("#symbolInput").addEventListener("input", (event) => renderSymbolResults(event.target.value));
 $("#settingsForm").addEventListener("submit", (event) => {
-  event.preventDefault(); const id = state.settingsTarget, slot = state.settingsTargetSlot; if (!id) return; const store = indicatorStateForSlot(slot);
-  const next = { ...store.settings[id] };
+  event.preventDefault(); const id = state.settingsTarget, slot = state.settingsTargetSlot; if (!id) return; const instance = indicatorInstance(id, slot); if (!instance) return;
+  const definitionId = instance.definitionId, next = { ...instance.settings };
   for (const [key, value] of new FormData(event.currentTarget).entries()) { const field = event.currentTarget.elements.namedItem(key); if (field?.matches?.("[data-script-bool]")) continue; next[key] = ["color", "pane", "anchor", "source"].includes(key) || field?.type === "color" ? value : Number(value); }
   event.currentTarget.querySelectorAll("[data-script-bool]").forEach((input) => { next[input.name] = input.checked; });
-  if (id === "RSI" && next.lower >= next.upper) { toast("超卖线必须低于超买线"); return; }
-  if (id === "MACD" && next.fast >= next.slow) { toast("快速周期必须小于慢速周期"); return; }
-  store.settings[id] = next; saveIndicatorState(slot); renderIndicatorStack(); renderObjectTree(); redraw(); if (slot === 0) scheduleAlertEvaluation(); closeModals(); toast(`图表 ${slot + 1} 指标参数已更新`);
+  if (definitionId === "RSI" && next.lower >= next.upper) { toast("超卖线必须低于超买线"); return; }
+  if (definitionId === "MACD" && next.fast >= next.slow) { toast("快速周期必须小于慢速周期"); return; }
+  if (!commitIndicatorInstances(slot, (collection) => replaceIndicatorInstanceSettings(collection, id, next))) return;
+  refreshIndicatorViews(slot); closeModals(); toast(`图表 ${slot + 1} 指标参数已更新`);
 });
 $("#resetSettings").addEventListener("click", () => {
-  const item = indicators.find((entry) => entry.id === state.settingsTarget), slot = state.settingsTargetSlot; if (!item) return; const store = indicatorStateForSlot(slot);
-  const visible = store.settings[item.id].visible, pane = indicatorPane(item.id, slot), subPane = indicatorSubPane(item.id, slot); store.settings[item.id] = { ...item.defaults, visible, pane, subPane };
-  $("#settingsFields").innerHTML = settingsFieldsFor(item.id, store.settings[item.id], slot);
+  const id = state.settingsTarget, slot = state.settingsTargetSlot, instance = id && indicatorInstance(id, slot), item = definitionById(instance?.definitionId); if (!item) return;
+  const visible = instance.settings.visible, pane = indicatorPane(id, slot), subPane = indicatorSubPane(id, slot);
+  // The reset values are shown in the form only; they are stored when the user saves.
+  $("#settingsFields").innerHTML = settingsFieldsFor(id, { ...structuredClone(item.defaults), visible, pane, subPane }, slot);
 });
 $$('[data-close-modal]').forEach((button) => button.addEventListener("click", closeModals));
 $$('.modal-backdrop').forEach((modal) => modal.addEventListener("click", (event) => { if (event.target === modal) closeModals(); }));
@@ -2583,9 +2649,6 @@ state.secondaryChartTypes = [0, 1, 2].map((index) => ["candles", "hollow", "line
 state.secondaryPriceScales = [0, 1, 2].map((index) => Number.isFinite(state.secondaryPriceScales[index]) ? Math.max(.18, Math.min(8, state.secondaryPriceScales[index])) : 1);
 state.secondaryPriceOffsets = [0, 1, 2].map((index) => Number.isFinite(state.secondaryPriceOffsets[index]) ? state.secondaryPriceOffsets[index] : 0);
 state.subPaneWeights = [0, 1, 2, 3].map((index) => state.subPaneWeights[index] && typeof state.subPaneWeights[index] === "object" ? state.subPaneWeights[index] : {});
-state.activeIndicators = [...new Set(state.activeIndicators)].filter((id) => indicators.some((item) => item.id === id));
-state.secondaryIndicators = [0, 1, 2].map((index) => [...new Set(Array.isArray(state.secondaryIndicators[index]) ? state.secondaryIndicators[index] : [])].filter((id) => indicators.some((item) => item.id === id)));
-state.secondaryIndicatorSettings = [0, 1, 2].map((index) => Object.fromEntries(indicators.map((item) => [item.id, { ...item.defaults, ...(state.secondaryIndicatorSettings[index]?.[item.id] || {}) }])));
 if (!Number.isInteger(state.activeChartSlot) || state.activeChartSlot < 0 || state.activeChartSlot > 3) state.activeChartSlot = 0;
 state.data = dataForSymbol(state.symbol, state.timeframe);
 resetViewState(); $(".workspace").classList.toggle("panel-closed", state.panelClosed); $(".chart-panel").style.setProperty("--subchart-height", `${Math.round(state.subchartHeight)}px`); chart.classList.add("pan-ready");

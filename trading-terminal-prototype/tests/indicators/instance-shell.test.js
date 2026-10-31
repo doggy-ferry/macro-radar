@@ -1,0 +1,234 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  SHELL_INSTANCE_STORAGE_KEY, addInstanceTemplate, appendDefinitionInstance, applyTemplateToCollection, buildDefinitionCatalog,
+  calculationCacheKey, createInstanceIdFactory, defaultSubPaneKey, duplicateInstance, getInstanceTemplate, loadShellInstanceSlots,
+  removeInstanceTemplate, renameInstanceTemplate, reorderInstances, replaceInstanceTemplateSnapshots, resolveSlotCollection,
+  saveShellInstanceSlots, snapshotsFromCollection,
+} from "../../src/indicators/instance-shell.js";
+import {
+  createIndicatorInstanceCollection, getIndicatorInstance, removeIndicatorInstance, replaceIndicatorInstanceSettings,
+  serializeIndicatorInstanceCollection,
+} from "../../src/indicators/indicator-instances.js";
+import { captureInstanceTemplate, createInstanceTemplateLibrary, migrateIndicatorTemplateLibraryV1 } from "../../src/indicators/indicator-template-instances.js";
+import { createIndicatorTemplateLibrary } from "../../src/indicators/indicator-templates.js";
+import { createMemoryStorage } from "../storage/memory-storage.js";
+
+const DEFINITIONS = [
+  { id: "MA20", name: "移动平均线", shortName: "MA", overlay: true, defaults: { visible: true, period: 20, color: "#f0b95a", width: 1.4 } },
+  { id: "MA50", name: "移动平均线", shortName: "MA", overlay: true, defaults: { visible: true, period: 50, color: "#6d8dff", width: 1.5 } },
+  { id: "RSI", name: "相对强弱指数", shortName: "RSI", overlay: false, defaults: { visible: true, period: 14, upper: 70, lower: 30, color: "#a88bff", width: 1.4 } },
+  { id: "VOL", name: "成交量", shortName: "Volume", overlay: true, defaults: { visible: true, maPeriod: 20, color: "#7d8797", width: 1 } },
+];
+const catalog = buildDefinitionCatalog(DEFINITIONS);
+const byId = (id) => DEFINITIONS.find((item) => item.id === id);
+const sequence = (prefix = "t") => { let n = 0; return () => `${prefix}-${++n}`; };
+const idsOf = (collection) => collection.instances.map((instance) => instance.id);
+
+test("legacy state migrates once in memory with deterministic ids and unchanged visible settings", () => {
+  const chart = { indicators: ["MA20", "VOL", "RSI", "MA20", "GHOST"], indicatorSettings: { MA20: { period: 33, color: "#111111" }, RSI: { pane: "sub", subPane: "pane-RSI" } } };
+  const first = resolveSlotCollection({ chart, catalog }), second = resolveSlotCollection({ chart, catalog });
+  assert.equal(first.source, "legacy");
+  assert.deepEqual(idsOf(first.collection), ["legacy:MA20", "legacy:VOL", "legacy:RSI"]);
+  assert.equal(serializeIndicatorInstanceCollection(first.collection), serializeIndicatorInstanceCollection(second.collection));
+  const ma = getIndicatorInstance(first.collection, "legacy:MA20");
+  assert.deepEqual(ma.settings, { visible: true, period: 33, color: "#111111", width: 1.4 });
+  assert.equal(ma.name, "MA");
+  assert.deepEqual(getIndicatorInstance(first.collection, "legacy:RSI").settings, { visible: true, period: 14, upper: 70, lower: 30, color: "#a88bff", width: 1.4, pane: "sub", subPane: "pane-RSI" });
+  assert.deepEqual(first.warnings.map((item) => [item.code, item.definitionId]), [["UNAVAILABLE_DEFINITION", "GHOST"]]);
+  assert.deepEqual(chart.indicators, ["MA20", "VOL", "RSI", "MA20", "GHOST"], "input is not mutated");
+});
+
+test("startup precedence is saved > canonical indicatorInstances > legacy fields, per slot", () => {
+  const canonical = serializeCollection([{ id: "c1", definitionId: "RSI", name: "canon", settings: { visible: true } }]);
+  const saved = serializeCollection([{ id: "s1", definitionId: "VOL", name: "saved", settings: { visible: false } }]);
+  const chart = { indicatorInstances: JSON.parse(canonical), indicators: ["MA20"], indicatorSettings: {} };
+  assert.deepEqual(idsOf(resolveSlotCollection({ chart, catalog }).collection), ["c1"]);
+  assert.equal(resolveSlotCollection({ chart, catalog }).source, "canonical");
+  const both = resolveSlotCollection({ saved: JSON.parse(saved), chart, catalog });
+  assert.deepEqual([both.source, ...idsOf(both.collection)], ["saved", "s1"]);
+  const corrupt = resolveSlotCollection({ saved: { version: 1, instances: "nope" }, chart: { indicators: ["MA20"], indicatorSettings: {} }, catalog });
+  assert.equal(corrupt.source, "legacy");
+  assert.ok(corrupt.warnings.some((item) => item.code === "INVALID_INSTANCES"));
+});
+
+test("repeated definitions survive resolution; unavailable stored definitions are reported not fabricated", () => {
+  const stored = JSON.parse(serializeCollection([
+    { id: "a", definitionId: "MA20", name: "fast", settings: { period: 10 } },
+    { id: "b", definitionId: "MA20", name: "mid", settings: { period: 20 } },
+    { id: "c", definitionId: "MA20", name: "slow", settings: { period: 50 } },
+    { id: "d", definitionId: "SCRIPT-GONE", name: "gone", settings: {} },
+  ]));
+  const resolved = resolveSlotCollection({ saved: stored, chart: {}, catalog });
+  assert.deepEqual(idsOf(resolved.collection), ["a", "b", "c"]);
+  assert.deepEqual(resolved.warnings.map((item) => item.definitionId), ["SCRIPT-GONE"]);
+});
+
+function serializeCollection(instances) { return serializeIndicatorInstanceCollection(createIndicatorInstanceCollection(instances)); }
+
+test("add always creates a fresh instance and independent edits do not touch siblings", () => {
+  const nextId = sequence();
+  let collection = createIndicatorInstanceCollection([]);
+  for (let index = 0; index < 3; index += 1) collection = appendDefinitionInstance(collection, byId("MA20"), nextId());
+  assert.deepEqual(idsOf(collection), ["t-1", "t-2", "t-3"]);
+  collection = replaceIndicatorInstanceSettings(collection, "t-1", { ...getIndicatorInstance(collection, "t-1").settings, period: 10, color: "#ff0000", pane: "main" });
+  collection = replaceIndicatorInstanceSettings(collection, "t-3", { ...getIndicatorInstance(collection, "t-3").settings, period: 50, visible: false, pane: "sub", subPane: "pane-t-3" });
+  assert.deepEqual(collection.instances.map((item) => item.settings.period), [10, 20, 50]);
+  const afterDelete = removeIndicatorInstance(collection, "t-2");
+  assert.deepEqual(afterDelete.instances.map((item) => [item.id, item.settings.period]), [["t-1", 10], ["t-3", 50]]);
+  assert.equal(getIndicatorInstance(afterDelete, "t-3").settings.visible, false);
+  assert.equal(getIndicatorInstance(afterDelete, "t-1").settings.visible, true);
+});
+
+test("duplicate copies settings, inserts after the source, and gets its own default sub-pane", () => {
+  const base = createIndicatorInstanceCollection([
+    { id: "legacy:RSI", definitionId: "RSI", name: "RSI", settings: { period: 14, pane: "sub", subPane: "pane-RSI" } },
+    { id: "legacy:VOL", definitionId: "VOL", name: "Volume", settings: { maPeriod: 20 } },
+  ]);
+  const copy = duplicateInstance(base, "legacy:RSI", "ind-new");
+  assert.deepEqual(idsOf(copy), ["legacy:RSI", "ind-new", "legacy:VOL"]);
+  const duplicated = getIndicatorInstance(copy, "ind-new");
+  assert.equal(duplicated.name, "RSI 副本");
+  assert.deepEqual(duplicated.settings, { period: 14, pane: "sub" });
+  assert.equal(defaultSubPaneKey(duplicated), "pane-ind-new");
+  assert.equal(defaultSubPaneKey(getIndicatorInstance(copy, "legacy:RSI")), "pane-RSI");
+  assert.notEqual(duplicated.settings, getIndicatorInstance(copy, "legacy:RSI").settings);
+  assert.throws(() => duplicateInstance(base, "missing", "x"), /不存在/);
+});
+
+test("duplicate names stay within the 80 code unit limit", () => {
+  const name = "名".repeat(80);
+  const base = createIndicatorInstanceCollection([{ id: "a", definitionId: "RSI", name, settings: {} }]);
+  const copy = duplicateInstance(base, "a", "b");
+  assert.ok(getIndicatorInstance(copy, "b").name.length <= 80);
+});
+
+test("reorder uses instance ids and rejects partial or foreign orders", () => {
+  let collection = createIndicatorInstanceCollection([]);
+  const nextId = sequence();
+  for (const definition of ["MA20", "MA20", "RSI"]) collection = appendDefinitionInstance(collection, byId(definition), nextId());
+  assert.deepEqual(idsOf(reorderInstances(collection, ["t-3", "t-1", "t-2"])), ["t-3", "t-1", "t-2"]);
+  assert.throws(() => reorderInstances(collection, ["t-1", "t-2"]), RangeError);
+  assert.throws(() => reorderInstances(collection, ["t-1", "t-1", "t-2"]), RangeError);
+  assert.throws(() => reorderInstances(collection, ["t-1", "t-2", "zzz"]), RangeError);
+});
+
+test("id factory prefers randomUUID, checks collisions, and falls back safely", () => {
+  const taken = new Set(["ind-u1"]);
+  const uuids = ["u1", "u1", "u2"];
+  const factory = createInstanceIdFactory({ randomUUID: () => uuids.shift(), isTaken: (id) => taken.has(id) });
+  assert.equal(factory(), "ind-u2", "taken and repeated uuids are skipped");
+  const fallback = createInstanceIdFactory({ randomUUID: undefined, isTaken: (id) => id === "ind-local-1" });
+  assert.deepEqual([fallback(), fallback()], ["ind-local-2", "ind-local-3"]);
+  const throwing = createInstanceIdFactory({ randomUUID: () => { throw new Error("no crypto"); } });
+  assert.equal(throwing(), "ind-local-1");
+  assert.ok(![factory(), fallback(), throwing()].some((id) => id.startsWith("legacy:")));
+});
+
+test("per-slot persistence round-trips ids, order and settings without touching legacy keys", () => {
+  const legacy = { "northstar.indicators": '["MA20"]', "northstar.indicatorSettings": '{"MA20":{"period":9}}' };
+  const storage = createMemoryStorage({ ...legacy });
+  const slots = [0, 1, 2, 3].map((slot) => createIndicatorInstanceCollection(slot === 2 ? [] : [{ id: `s${slot}-a`, definitionId: "MA20", name: `n${slot}`, settings: { period: slot, visible: slot !== 1 } }]));
+  assert.deepEqual(saveShellInstanceSlots(storage, slots), { ok: true, error: null });
+  assert.deepEqual(storage.writes, [SHELL_INSTANCE_STORAGE_KEY]);
+  assert.equal(storage.getItem("northstar.indicators"), legacy["northstar.indicators"]);
+  const loaded = loadShellInstanceSlots(storage, [{}, {}, {}, {}], catalog);
+  assert.deepEqual(loaded.sources, ["saved", "saved", "saved", "saved"]);
+  loaded.collections.forEach((collection, slot) => assert.equal(serializeIndicatorInstanceCollection(collection), serializeIndicatorInstanceCollection(slots[slot])));
+  assert.deepEqual(loaded.warnings, []);
+});
+
+test("a corrupt stored slot falls back for that slot only; storage failures are reported not thrown", () => {
+  const good = createIndicatorInstanceCollection([{ id: "g", definitionId: "RSI", name: "RSI", settings: {} }]);
+  const raw = `{"schema":"northstar.indicatorInstances","version":1,"slots":[${serializeIndicatorInstanceCollection(good)},{"version":1,"instances":[{"id":"x"}]},null,${serializeIndicatorInstanceCollection(good)}]}`;
+  const storage = createMemoryStorage({ [SHELL_INSTANCE_STORAGE_KEY]: raw });
+  const charts = [{}, { indicators: ["VOL"], indicatorSettings: {} }, { indicators: ["MA20"], indicatorSettings: {} }, {}];
+  const loaded = loadShellInstanceSlots(storage, charts, catalog);
+  assert.deepEqual(loaded.sources, ["saved", "legacy", "legacy", "saved"]);
+  assert.deepEqual(idsOf(loaded.collections[1]), ["legacy:VOL"]);
+  assert.ok(loaded.warnings.some((item) => item.slot === 1 && item.code === "INVALID_INSTANCES"));
+
+  assert.equal(loadShellInstanceSlots(createMemoryStorage({ [SHELL_INSTANCE_STORAGE_KEY]: "{not json" }), charts, catalog).sources.every((source) => source === "legacy"), true);
+  const failing = createMemoryStorage({}, { failSet: () => true });
+  assert.equal(saveShellInstanceSlots(failing, loaded.collections).ok, false);
+  assert.equal(saveShellInstanceSlots(failing, []).ok, false);
+  assert.equal(loadShellInstanceSlots(createMemoryStorage({}, { failGet: () => true }), charts, catalog).warnings.some((item) => item.code === "READ_FAILED"), true);
+});
+
+test("slot exchange swaps whole collections; instances never leak between slots", () => {
+  const nextId = sequence("x");
+  let main = appendDefinitionInstance(createIndicatorInstanceCollection([]), byId("MA20"), nextId());
+  let sub = appendDefinitionInstance(appendDefinitionInstance(createIndicatorInstanceCollection([]), byId("RSI"), nextId()), byId("RSI"), nextId());
+  [main, sub] = [sub, main];
+  assert.deepEqual([idsOf(main), idsOf(sub)], [["x-2", "x-3"], ["x-1"]]);
+  main = replaceIndicatorInstanceSettings(main, "x-2", { period: 2 });
+  assert.equal(getIndicatorInstance(sub, "x-1").settings.period, 20);
+  assert.equal(getIndicatorInstance(main, "x-1"), null);
+});
+
+test("template round-trip: repeated MA copies apply to another slot as fresh detached instances", () => {
+  const nextId = sequence("src");
+  let source = createIndicatorInstanceCollection([]);
+  for (const period of [10, 20, 50]) {
+    const id = nextId();
+    source = appendDefinitionInstance(source, byId("MA20"), id);
+    source = replaceIndicatorInstanceSettings(source, id, { ...getIndicatorInstance(source, id).settings, period, pane: period === 50 ? "sub" : "main", subPane: "pane-shared" });
+  }
+  const captured = captureInstanceTemplate({ id: "tpl-1", name: "triple", now: 5, snapshots: snapshotsFromCollection(source) });
+  const library = addInstanceTemplate(createInstanceTemplateLibrary([]), captured);
+  const template = getInstanceTemplate(library, "tpl-1");
+  const dst = sequence("dst");
+  const once = applyTemplateToCollection(template, catalog, () => dst());
+  const twice = applyTemplateToCollection(template, catalog, () => dst());
+  assert.deepEqual(idsOf(once.collection), ["dst-1", "dst-2", "dst-3"]);
+  assert.deepEqual(idsOf(twice.collection), ["dst-4", "dst-5", "dst-6"]);
+  assert.deepEqual(once.collection.instances.map((item) => [item.definitionId, item.settings.period]), [["MA20", 10], ["MA20", 20], ["MA20", 50]]);
+  assert.deepEqual(once.collection.instances.map((item) => item.settings.pane), ["main", "main", "sub"]);
+  assert.ok(once.collection.instances.every((item) => !idsOf(source).includes(item.id)));
+  assert.deepEqual(once.warnings, []);
+});
+
+test("applying a template skips unavailable definitions with warnings and can yield an empty result", () => {
+  const library = addInstanceTemplate(createInstanceTemplateLibrary([]), captureInstanceTemplate({
+    id: "t", name: "mix", now: 1,
+    snapshots: [{ definitionId: "RSI", name: "r", settings: {} }, { definitionId: "script-9", name: "s", settings: {} }],
+  }));
+  const applied = applyTemplateToCollection(getInstanceTemplate(library, "t"), catalog, sequence("n"));
+  assert.deepEqual(idsOf(applied.collection), ["n-1"]);
+  assert.deepEqual(applied.warnings.map((item) => item.definitionId), ["script-9"]);
+  const none = applyTemplateToCollection(getInstanceTemplate(library, "t"), { VOL: catalog.VOL }, sequence("n"));
+  assert.deepEqual([none.collection.instances.length, none.warnings.length], [0, 2]);
+});
+
+test("a v1 template library upgrades and applies; chart context fields never reach instances", () => {
+  const v1 = createIndicatorTemplateLibrary([{
+    id: "old", name: "old", createdAt: 1, updatedAt: 1,
+    indicators: [{ definitionId: "MA20", settings: { period: 7, symbol: "AAPL", timeframe: "1D", pane: "main" } }],
+  }]);
+  const upgraded = migrateIndicatorTemplateLibraryV1(v1);
+  const applied = applyTemplateToCollection(getInstanceTemplate(upgraded, "old"), catalog, sequence("a"));
+  const [instance] = applied.collection.instances;
+  assert.deepEqual([instance.id, instance.definitionId, instance.name], ["a-1", "MA20", "MA20"]);
+  assert.deepEqual(instance.settings, { period: 7, pane: "main" });
+});
+
+test("template library mutators rename, replace, remove and keep order", () => {
+  let library = createInstanceTemplateLibrary([]);
+  for (const id of ["a", "b"]) library = addInstanceTemplate(library, captureInstanceTemplate({ id, name: id, now: 10, snapshots: [{ definitionId: "RSI", name: "r", settings: { period: 14 } }] }));
+  library = renameInstanceTemplate(library, "a", "alpha", 20);
+  assert.deepEqual(library.templates.map((item) => [item.id, item.name, item.updatedAt]), [["a", "alpha", 20], ["b", "b", 10]]);
+  library = replaceInstanceTemplateSnapshots(library, "b", [{ definitionId: "MA20", name: "m", settings: { period: 3 } }, { definitionId: "MA20", name: "n", settings: { period: 4 } }], 30);
+  assert.deepEqual(getInstanceTemplate(library, "b").indicators.map((item) => item.name), ["m", "n"]);
+  assert.throws(() => addInstanceTemplate(library, getInstanceTemplate(library, "a")), (error) => error.code === "DUPLICATE_ID");
+  assert.throws(() => renameInstanceTemplate(library, "zzz", "x", 40), RangeError);
+  library = removeInstanceTemplate(library, "a");
+  assert.deepEqual(library.templates.map((item) => item.id), ["b"]);
+  assert.throws(() => removeInstanceTemplate(library, "a"), RangeError);
+});
+
+test("calculation cache key ignores display names and instance identity", () => {
+  const params = { length: 20, source: "close" };
+  assert.equal(calculationCacheKey("SMA", params), calculationCacheKey("SMA", { length: 20, source: "close" }));
+  assert.notEqual(calculationCacheKey("SMA", params), calculationCacheKey("SMA", { length: 21, source: "close" }));
+  assert.notEqual(calculationCacheKey("SMA", params), calculationCacheKey("EMA", params));
+});
