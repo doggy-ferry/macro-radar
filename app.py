@@ -1,4 +1,4 @@
-"""Buy-Side Macro Quant Portal — self-contained Streamlit dashboard."""
+"""Macro Quant Desk — English cross-asset research terminal."""
 from __future__ import annotations
 
 from datetime import date, datetime, time as dt_time, timedelta
@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from io import BytesIO, StringIO
 from pathlib import Path
 from urllib.request import Request, urlopen
+import os
 import hmac
 import hashlib
 import html
@@ -28,6 +29,13 @@ from dual_rrg import FLOW_TICKERS, build_flow_rrg, flow_quadrant, convergence_la
 from sector_options import sector_option_signal
 from tactical_signals import participation_metrics, early_rrg_signals
 from trend_attribution import sma_slope_panel, slope_statistics, slope_regime, beta_return_decomposition
+import treasury_curve as tsy
+import analytics_extras as ax
+import macro_data as macro
+import market_calendar as mcal
+from market_internals import drawdown_detail
+from technical_indicators import (TIMEFRAME_SOURCE, resample_ohlcv, bollinger_bands,
+    anchored_vwap, adx_di, ssl_hybrid, heikin_trend, candle_patterns)
 
 try:
     from scipy.signal import argrelextrema
@@ -45,19 +53,15 @@ except ImportError:
                 matches.append(index)
         return (np.asarray(matches,dtype=int),)
 
-st.set_page_config(page_title="Buy-Side Quant Portal", page_icon="◈", layout="wide", initial_sidebar_state="collapsed")
-
-# Community Cloud reads the real password from Settings > Secrets.
-# The fallback is intentionally only a local-development password.
-LOCAL_TEST_PASSWORD = "doge2026"
+st.set_page_config(page_title="Macro Quant Desk", page_icon="◈", layout="wide", initial_sidebar_state="collapsed")
 
 
 def configured_access_key() -> str:
+    """Enable the gate only when the deployer explicitly configures a secret."""
     try:
-        return str(st.secrets.get("AUTH_PASSWORD",LOCAL_TEST_PASSWORD))
+        return str(st.secrets.get("AUTH_PASSWORD",os.getenv("AUTH_PASSWORD",""))).strip()
     except Exception:
-        # Accessing st.secrets raises when no local secrets.toml exists.
-        return LOCAL_TEST_PASSWORD
+        return os.getenv("AUTH_PASSWORD","").strip()
 
 
 def verify_access_key() -> None:
@@ -70,7 +74,8 @@ def verify_access_key() -> None:
         st.session_state["_portal_key_invalid"]=True
 
 
-if not st.session_state.get("_portal_authenticated",False):
+_configured_password=configured_access_key()
+if _configured_password and not st.session_state.get("_portal_authenticated",False):
     st.markdown("""
     <style>
     .stApp{background:radial-gradient(circle at 50% 0%,#14243b 0,#080d15 48%,#05080e 100%)}
@@ -80,27 +85,27 @@ if not st.session_state.get("_portal_authenticated",False):
     .gate-title{color:#eef5ff;font:650 1.5rem Inter,sans-serif;letter-spacing:.08em;text-align:center;margin:.55rem 0 .2rem}
     .gate-note{color:#71849f;font:.76rem Inter,sans-serif;text-align:center;margin-bottom:1.35rem}
     </style>
-    <div class="gate-mark">RESTRICTED RESEARCH TERMINAL</div>
-    <div class="gate-title">BUY-SIDE QUANT PORTAL</div>
-    <div class="gate-note">请输入访问密钥并按 Enter 解锁</div>
+    <div class="gate-mark">PRIVATE RESEARCH ACCESS</div>
+    <div class="gate-title">MACRO QUANT DESK</div>
+    <div class="gate-note">Enter the configured access key to continue.</div>
     """,unsafe_allow_html=True)
-    st.text_input("Access Key · 访问密钥",type="password",key="_portal_key_input",
+    st.text_input("Access key",type="password",key="_portal_key_input",
                   placeholder="••••••••",on_change=verify_access_key)
     if st.session_state.get("_portal_key_invalid",False):
-        st.error("访问密钥不正确。")
+        st.error("The access key is incorrect.")
     # This executes before any cache function is called or any market request is made.
     st.stop()
 
 SECTORS = {
-    "XLK": ("Information Technology", "信息科技", 33.0), "XLC": ("Communication Services", "通信服务", 9.8),
-    "XLY": ("Consumer Discretionary", "可选消费", 10.4), "XLI": ("Industrials", "工业", 8.6),
-    "XLE": ("Energy", "能源", 2.9), "XLF": ("Financials", "金融", 13.9),
-    "XLV": ("Health Care", "医疗保健", 9.6), "XLP": ("Consumer Staples", "日常消费", 5.2),
-    "XLU": ("Utilities", "公用事业", 2.4), "XLRE": ("Real Estate", "房地产", 2.0),
-    "XLB": ("Materials", "原材料", 2.2),
+    "XLK": ("Information Technology", "Technology", 33.0), "XLC": ("Communication Services", "Communications", 9.8),
+    "XLY": ("Consumer Discretionary", "Discretionary", 10.4), "XLI": ("Industrials", "Industrials", 8.6),
+    "XLE": ("Energy", "Energy", 2.9), "XLF": ("Financials", "Financials", 13.9),
+    "XLV": ("Health Care", "Health Care", 9.6), "XLP": ("Consumer Staples", "Staples", 5.2),
+    "XLU": ("Utilities", "Utilities", 2.4), "XLRE": ("Real Estate", "Real Estate", 2.0),
+    "XLB": ("Materials", "Materials", 2.2),
 }
-RRG_EXTRA = {"SMH": "Semiconductors · 半导体", "SOXX": "Semiconductors · 芯片", "GLD": "Gold · 黄金"}
-COMMODITIES = {"GLD": "黄金", "SLV": "白银", "USO": "原油", "CPER": "铜", "UUP": "美元指数", "TLT": "20年+美债"}
+RRG_EXTRA = {"SMH": "Semiconductors", "SOXX": "Semiconductors", "GLD": "Gold"}
+COMMODITIES = {"GLD": "Gold", "SLV": "Silver", "USO": "Crude Oil", "CPER": "Copper", "UUP": "U.S. Dollar", "TLT": "20Y+ Treasuries"}
 
 # Representative S&P weights for heat-map area only; all price/return data are live.
 HEAT_UNIVERSE = {
@@ -152,10 +157,10 @@ PERIOD_BARS = {"1M":21,"3M":63,"6M":126,"YTD":None,"1Y":252,"3Y":756,"5Y":1260,"
 REGIME_PAIRS = {"QQQ / TQQQ":("QQQ","TQQQ"),"SPY / SPXL":("SPY","SPXL"),
                 "SOXX / SOXL":("SOXX","SOXL"),"XLK / TECL":("XLK","TECL")}
 AI_THEMES = {
-    "宏观 11 大行业 ETF": ["XLK","XLE","XLI","XLY","XLC","XLF","XLV","XLP","XLU","XLRE","XLB","SMH","SOXX"],
-    "AI 算力与半导体龙头": ["NVDA","AMD","TSM","AVGO","ASML","MU"],
-    "AI 物理基建 (电力/核能/液冷)": ["VST","CEG","CCJ","OKLO","VRT","ETN"],
-    "关键资源与地缘避险": ["FCX","CPER","LMT","RTX","ITA","XLE"],
+    "Macro Sectors & Semiconductors": ["XLK","XLE","XLI","XLY","XLC","XLF","XLV","XLP","XLU","XLRE","XLB","SMH","SOXX"],
+    "AI Compute & Semiconductor Leaders": ["NVDA","AMD","TSM","AVGO","ASML","MU"],
+    "AI Physical Infrastructure": ["VST","CEG","CCJ","OKLO","VRT","ETN"],
+    "Critical Resources & Defense": ["FCX","CPER","LMT","RTX","ITA","XLE"],
 }
 TACTICAL_NAMES = {
     "NVDA":"NVIDIA","AMD":"Advanced Micro Devices","TSM":"TSMC","AVGO":"Broadcom","ASML":"ASML Holding","MU":"Micron",
@@ -168,12 +173,12 @@ OPTION_LABELS = {"SMH":"SMH (VanEck 芯片龙头 ETF)","SOXX":"SOXX (iShares 费
                  "XLE":"XLE (标普能源 ETF)","XLF":"XLF (标普金融 ETF)","XLK":"XLK (标普科技 ETF)"}
 LEVERAGED_ETFS = ("TQQQ","SOXL")
 PRIMARY_FLOW_ETFS = {
-    "TQQQ": {"label":"TQQQ (3x 纳指)","threshold":500_000_000.0,"class":"杠杆 ETF"},
-    "SOXL": {"label":"SOXL (3x 半导体)","threshold":500_000_000.0,"class":"杠杆 ETF"},
-    "QQQ": {"label":"QQQ (纳指基准)","threshold":1_500_000_000.0,"class":"基石 ETF"},
-    "SPY": {"label":"SPY (标普基准)","threshold":1_500_000_000.0,"class":"基石 ETF"},
-    "SOXX": {"label":"SOXX (iShares 半导体)","threshold":300_000_000.0,"class":"芯片 ETF"},
-    "SMH": {"label":"SMH (VanEck 半导体)","threshold":300_000_000.0,"class":"芯片 ETF"},
+    "TQQQ": {"label":"TQQQ (3x Nasdaq-100)","threshold":500_000_000.0,"class":"Leveraged ETF"},
+    "SOXL": {"label":"SOXL (3x Semiconductors)","threshold":500_000_000.0,"class":"Leveraged ETF"},
+    "QQQ": {"label":"QQQ (Nasdaq-100 Core)","threshold":1_500_000_000.0,"class":"Core ETF"},
+    "SPY": {"label":"SPY (S&P 500 Core)","threshold":1_500_000_000.0,"class":"Core ETF"},
+    "SOXX": {"label":"SOXX (iShares Semiconductors)","threshold":300_000_000.0,"class":"Semiconductor ETF"},
+    "SMH": {"label":"SMH (VanEck Semiconductors)","threshold":300_000_000.0,"class":"Semiconductor ETF"},
 }
 COLORS = {
     "XLK": "#40c4ff", "XLC": "#8b7cff", "XLY": "#ff8f5a", "XLI": "#b7c5d8", "XLE": "#00d7a3",
@@ -183,9 +188,9 @@ COLORS = {
 }
 with st.sidebar:
     theme_choice = st.selectbox(
-        "🎨 终端皮肤风格 (Theme HUD)",
-        ["Bloomberg Pro (买方经典)", "Cyberpunk 2077 (赛博朋克)", "Matrix Green (黑客终端)"],
-        index=1,
+        "Terminal theme",
+        ["Bloomberg Pro", "Cyberpunk 2077", "Matrix Green"],
+        index=0,
         key="portal_theme_choice",
     )
 inject_theme(st.session_state.portal_theme_choice)
@@ -327,6 +332,45 @@ def load_sp500_breadth_prices(symbols: tuple[str,...]) -> pd.DataFrame:
     return pd.concat(parts,axis=1).reindex(columns=list(symbols)) if parts else pd.DataFrame(columns=list(symbols))
 
 
+@st.cache_data(ttl=86400, show_spinner=False)
+def load_sp500_sector_map() -> dict[str, str]:
+    url="https://raw.githubusercontent.com/datasets/s-and-p-500-companies/master/data/constituents.csv"
+    request=Request(url,headers={"User-Agent":"Mozilla/5.0 QuantDashboard/1.0"})
+    table=pd.read_csv(StringIO(urlopen(request,timeout=20).read().decode("utf-8")))
+    return dict(zip(table["Symbol"].astype(str).str.replace(".","-",regex=False),table["GICS Sector"].astype(str)))
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_sp500_history(symbols: tuple[str,...]) -> pd.DataFrame:
+    """Two years of adjusted closes for the breadth universe, downloaded in chunks."""
+    parts=[]
+    for start in range(0,len(symbols),80):
+        try:
+            part=load_custom_prices(tuple(symbols[start:start+80]),"2y")
+            if not part.empty: parts.append(part)
+        except Exception:
+            continue
+    return pd.concat(parts,axis=1,sort=True) if parts else pd.DataFrame()
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_split_adjusted_close(ticker: str) -> pd.Series:
+    """Full daily close history adjusted for splits only (no dividend back-adjustment)."""
+    data=yf.download(ticker,period="max",auto_adjust=False,progress=False)
+    if data.empty or "Close" not in data:
+        return pd.Series(dtype=float)
+    close=data["Close"]
+    if isinstance(close,pd.DataFrame):
+        close=close.iloc[:,0]
+    close.index=pd.to_datetime(close.index).tz_localize(None)
+    close=close.dropna().sort_index()
+    # Historical statistics use completed sessions only: drop today's bar until the 16:00 ET close.
+    now_et=datetime.now(pytz.timezone("US/Eastern"))
+    if len(close) and close.index[-1].date()==now_et.date() and now_et.time().replace(tzinfo=None)<mcal.close_time(now_et.date()):
+        close=close.iloc[:-1]
+    return close
+
+
 @st.cache_data(ttl=900, show_spinner=False)
 def load_flow_data(tickers: tuple[str, ...], period: str = "3mo") -> tuple[pd.DataFrame, pd.DataFrame]:
     """Download adjusted closes and volume for signed-dollar-volume flow proxies."""
@@ -368,6 +412,33 @@ def load_ohlcv(tickers: tuple[str,...], period: str = "max") -> pd.DataFrame:
     return pd.concat(frames,axis=1) if frames else pd.DataFrame()
 
 
+@st.cache_data(ttl=900,show_spinner=False)
+def load_technical_ohlcv(symbol: str, timeframe: str) -> pd.DataFrame:
+    """Fetch native Yahoo bars and aggregate only where Yahoo has no native interval."""
+    interval,period=TIMEFRAME_SOURCE[timeframe]
+    history_args={"interval":interval,"auto_adjust":True,"prepost":False}
+    if period.endswith("d"):
+        # Yahoo rejects arbitrary range strings on some symbols; explicit dates
+        # also keep intraday requests inside its rolling retention window.
+        now_et=pd.Timestamp.now(tz="America/New_York")
+        history_args["start"]=now_et-pd.Timedelta(days=int(period[:-1])-1)
+        history_args["end"]=now_et+pd.Timedelta(days=1)
+    else:
+        history_args["period"]=period
+    raw=yf.Ticker(symbol).history(**history_args)
+    if raw.empty:
+        return pd.DataFrame()
+    fields=["Open","High","Low","Close","Volume"]
+    data=raw.reindex(columns=fields).apply(pd.to_numeric,errors="coerce")
+    data=data.dropna(subset=fields[:4])
+    if data.index.tz is not None:
+        data.index=data.index.tz_convert("America/New_York").tz_localize(None)
+    else:
+        data.index=pd.to_datetime(data.index)
+    data=data[~data.index.duplicated(keep="last")].sort_index()
+    return resample_ohlcv(data,timeframe)
+
+
 @st.cache_data(ttl=900, show_spinner=False)
 def load_market_news(symbols: tuple[str, ...], per_symbol: int = 6) -> pd.DataFrame:
     """Normalize both legacy and current yfinance news payloads."""
@@ -402,28 +473,28 @@ def load_market_news(symbols: tuple[str, ...], per_symbol: int = 6) -> pd.DataFr
 
 
 def us_market_status(now_et: datetime | None = None) -> dict[str,str]:
-    """US/Eastern session badge and countdown using weekday cash-session conventions."""
+    """US/Eastern session badge and countdown using the NYSE holiday and early-close calendar."""
     eastern=pytz.timezone("US/Eastern")
     now=now_et or datetime.now(eastern)
     if now.tzinfo is None:
         now=eastern.localize(now)
-    today=now.date(); clock=now.time().replace(tzinfo=None); weekday=now.weekday()
-    pre_open,regular_open,regular_close,after_close=dt_time(4,0),dt_time(9,30),dt_time(16,0),dt_time(20,0)
-    if weekday<5 and pre_open<=clock<regular_open:
-        label,color,event="🟡 PRE-MARKET","#f6c453","距离开盘"
+    today=now.date(); clock=now.time().replace(tzinfo=None); trading=mcal.is_trading_day(today)
+    pre_open,regular_open,after_close=dt_time(4,0),dt_time(9,30),dt_time(20,0)
+    regular_close=mcal.close_time(today)
+    if trading and pre_open<=clock<regular_open:
+        label,color,event="🟡 PRE-MARKET","#f6c453","until open"
         target=eastern.localize(datetime.combine(today,regular_open))
-    elif weekday<5 and regular_open<=clock<regular_close:
-        label,color,event="🟢 MARKET OPEN","#31d6a0","距离收盘"
+    elif trading and regular_open<=clock<regular_close:
+        label,color,event="🟢 MARKET OPEN","#31d6a0","until close"
+        if regular_close==mcal.EARLY_CLOSE: label="🟢 MARKET OPEN · EARLY CLOSE 13:00"
         target=eastern.localize(datetime.combine(today,regular_close))
-    elif weekday<5 and regular_close<=clock<after_close:
-        label,color,event="🔵 AFTER-HOURS","#4f86d9","距离下次开盘"
-        next_day=today+timedelta(days=1)
-        while next_day.weekday()>=5: next_day+=timedelta(days=1)
-        target=eastern.localize(datetime.combine(next_day,regular_open))
+    elif trading and regular_close<=clock<after_close:
+        label,color,event="🔵 AFTER-HOURS","#4f86d9","until next open"
+        target=eastern.localize(datetime.combine(mcal.next_trading_day(today),regular_open))
     else:
-        label,color,event="🔴 MARKET CLOSED","#697689","距离下次开盘"
-        next_day=today if weekday<5 and clock<regular_open else today+timedelta(days=1)
-        while next_day.weekday()>=5: next_day+=timedelta(days=1)
+        label,color,event="🔴 MARKET CLOSED","#697689","until next open"
+        if today in mcal.nyse_holidays(today.year): label=f"🔴 CLOSED · {mcal.nyse_holidays(today.year)[today].upper()}"
+        next_day=today if trading and clock<regular_open else mcal.next_trading_day(today)
         target=eastern.localize(datetime.combine(next_day,regular_open))
     seconds=max(0,int((target-now).total_seconds())); hours,rem=divmod(seconds,3600); minutes=rem//60
     return {"label":label,"color":color,"time":now.strftime("%Y-%m-%d %H:%M ET"),
@@ -516,7 +587,7 @@ def unusual_option_rows(chain: pd.DataFrame,spot: float,ratio_floor: float=1.5,v
 
 def continuation_price_diagnostics(ohlcv: pd.DataFrame) -> dict:
     """Diagnose whether a recent high-volume breakout is holding through consolidation."""
-    empty={"detected":False,"reason":"过去 10 个交易日未检测到 RVOL ≥ 2.0 且涨幅 ≥ 3% 的放量突破。"}
+    empty={"detected":False,"reason":"No RVOL ≥ 2.0 and return ≥ 3% breakout was detected in the last 10 sessions."}
     required={"High","Low","Close","Volume"}
     if ohlcv is None or ohlcv.empty or not required.issubset(ohlcv.columns):
         return empty
@@ -524,7 +595,7 @@ def continuation_price_diagnostics(ohlcv: pd.DataFrame) -> dict:
     data=data.dropna(subset=["High","Low","Close","Volume"])
     data=data[data["Volume"]>0]
     if len(data)<22:
-        return {"detected":False,"reason":"有效 OHLCV 历史不足 22 个交易日，无法计算突破量比。"}
+        return {"detected":False,"reason":"Fewer than 22 valid OHLCV sessions; breakout relative volume cannot be calculated."}
 
     data["Return"]=data["Close"].pct_change()
     # Exclude the event day from the denominator so RVOL is not diluted by itself.
@@ -551,23 +622,23 @@ def continuation_price_diagnostics(ohlcv: pd.DataFrame) -> dict:
     dryup_pass=bool(np.isfinite(dryup) and dryup<=.45)
     ema_pass=bool(np.isfinite(ema_distance) and ema_distance<=2.5)
 
-    avwap_label="🟢 守住机构成本线" if avwap_pass else "🚨 跌破机构底线"
+    avwap_label="🟢 Above anchored institutional cost" if avwap_pass else "🚨 Below anchored institutional cost"
     if not np.isfinite(dryup):
-        dryup_label="⏳ 突破刚发生，等待缩量样本"
+        dryup_label="⏳ Breakout is recent; awaiting consolidation volume"
     elif dryup<=.45:
-        dryup_label="🟢 筹码高度锁仓 (成交量极度萎缩)"
+        dryup_label="🟢 Constructive volume dry-up"
     elif dryup>.70:
-        dryup_label="⚠️ 放量滞涨 (警惕派发)"
+        dryup_label="⚠️ High-volume stall / distribution risk"
     else:
-        dryup_label="🟡 温和缩量，继续观察"
+        dryup_label="🟡 Moderate volume contraction"
     if not np.isfinite(ema_distance):
-        ema_label="⚪ EMA20 数据不足"
+        ema_label="⚪ Insufficient EMA20 history"
     elif ema_distance<=2.5:
-        ema_label="🟢 均线回踩到位 (蓄势待发)"
+        ema_label="🟢 Constructive EMA20 retest"
     elif ema_distance>6:
-        ema_label="⏳ 乖离过大 (仍在等待均线)"
+        ema_label="⏳ Extended above EMA20"
     else:
-        ema_label="🟡 均线靠拢中"
+        ema_label="🟡 Converging toward EMA20"
     return {
         "detected":True,"anchor":anchor,"days_since":len(data)-1-anchor_loc,
         "breakout_return":float(data.loc[anchor,"Return"]*100),"breakout_rvol":float(data.loc[anchor,"RVOL"]),
@@ -688,10 +759,10 @@ def theme_tactical_scoreboard(price_frame: pd.DataFrame,ohlcv: pd.DataFrame,tick
         ema50=float(ratio.ewm(span=50,adjust=False).mean().iloc[-1]); sma200=float(ratio.rolling(200,min_periods=200).mean().iloc[-1])
         d20=(latest/ema20-1)*100 if ema20 else np.nan; d50=(latest/ema50-1)*100 if ema50 else np.nan
         above20,above50,above200=latest>ema20,latest>ema50,latest>sma200
-        if above20 and above50 and above200: regime="🔥 绝对强势"
-        elif above20 and above50: regime="⚡ 超跌反弹"
-        elif above200: regime="⚠️ 强势回调"
-        else: regime="❄️ 弱势破位"
+        if above20 and above50 and above200: regime="🔥 Absolute Strength"
+        elif above20 and above50: regime="⚡ Counter-Trend Rebound"
+        elif above200: regime="⚠️ Strong Pullback"
+        else: regime="❄️ Weak Breakdown"
         close=pair[ticker].dropna(); price=float(close.iloc[-1]); day_return=last_return(close,1)
         metrics=participation_metrics(pd.DataFrame())
         try:
@@ -706,12 +777,12 @@ def theme_tactical_scoreboard(price_frame: pd.DataFrame,ohlcv: pd.DataFrame,tick
             "Price":f"${price:,.2f} · {day_return:+.2f}%" if np.isfinite(day_return) else f"${price:,.2f}",
             "RS vs 20EMA":f"{'🟢 Above' if above20 else '🔴 Below'} ({d20:+.2f}%)",
             "RS vs 50EMA":f"{'🟢 Above' if above50 else '🔴 Below'} ({d50:+.2f}%)",
-            "RVOL (20D)":f"🔥 资金爆量 · {rvol:.2f}x" if np.isfinite(rvol) and rvol>=2.0 else (f"{rvol:.2f}x" if np.isfinite(rvol) else "N/A"),
+            "RVOL (20D)":f"🔥 Volume Surge · {rvol:.2f}x" if np.isfinite(rvol) and rvol>=2.0 else (f"{rvol:.2f}x" if np.isfinite(rvol) else "N/A"),
             "Dollar Volume ($M)":f"${dollar_volume:,.1f}" if np.isfinite(dollar_volume) else "N/A",
             "Volume Trend (5D vs 20D)":f"{volume_trend:+.1f}%" if np.isfinite(volume_trend) else "N/A",
-            "AVWAP 机构成本线状态":(f"🟢 Above ({avwap_distance:+.1f}%)" if avwap_distance>=0 else
+            "AVWAP Cost Basis":(f"🟢 Above ({avwap_distance:+.1f}%)" if avwap_distance>=0 else
                                     f"🔴 Below ({avwap_distance:+.1f}%)") if np.isfinite(avwap_distance) else "N/A",
-            "Regime 状态定性":regime,
+            "Regime":regime,
             "_MomentumScore":float(np.nan_to_num(d20)+np.nan_to_num(d50)+np.nan_to_num(day_return)*.25),
             "_RVOL":rvol,
         })
@@ -1001,7 +1072,7 @@ def load_primary_flow(symbol: str) -> pd.DataFrame:
 
 def sector_rs_scoreboard(price_frame: pd.DataFrame) -> pd.DataFrame:
     rows=[]
-    sector_specs={**SECTORS,"SMH":("Semiconductors","芯片龙头",0),"SOXX":("Semiconductors","费城半导体",0)}
+    sector_specs={**SECTORS,"SMH":("Semiconductors","VanEck",0),"SOXX":("Semiconductors","iShares",0)}
     for ticker,(name,cn_name,_) in sector_specs.items():
         if ticker not in price_frame: continue
         pair=price_frame[[ticker,"SPY"]].dropna(); ratio=pair[ticker].div(pair["SPY"])
@@ -1009,13 +1080,13 @@ def sector_rs_scoreboard(price_frame: pd.DataFrame) -> pd.DataFrame:
         latest=float(ratio.iloc[-1]); ma20=float(ratio.ewm(span=20,adjust=False).mean().iloc[-1])
         ma50=float(ratio.ewm(span=50,adjust=False).mean().iloc[-1]); ma200=float(ratio.rolling(200).mean().iloc[-1])
         above20,above50,above200=latest>ma20,latest>ma50,latest>ma200
-        if above20 and above50 and above200: regime="🔥 绝对强势"
-        elif above20 and above50 and not above200: regime="⚡ 超跌反弹"
-        elif not above20 and not above50 and above200: regime="⚠️ 强势回调"
-        elif not above20 and not above50 and not above200: regime="❄️ 弱势破位"
-        else: regime="🔄 均线过渡"
+        if above20 and above50 and above200: regime="🔥 Absolute Strength"
+        elif above20 and above50 and not above200: regime="⚡ Counter-Trend Rebound"
+        elif not above20 and not above50 and above200: regime="⚠️ Strong Pullback"
+        elif not above20 and not above50 and not above200: regime="❄️ Weak Breakdown"
+        else: regime="🔄 Transition"
         rows.append({"Sector":f"{name} · {cn_name}","ETF":ticker,"RS vs 20EMA":(latest/ma20-1)*100,
-                     "RS vs 50EMA":(latest/ma50-1)*100,"RS vs 200SMA":(latest/ma200-1)*100,"Regime 定性":regime})
+                     "RS vs 50EMA":(latest/ma50-1)*100,"RS vs 200SMA":(latest/ma200-1)*100,"Regime":regime})
     return pd.DataFrame(rows)
 
 
@@ -1077,10 +1148,10 @@ def normalized_slope(series: pd.Series) -> float:
 
 
 def trend_label(slope: float) -> str:
-    if not np.isfinite(slope): return "数据不足"
-    if slope > .035: return "多头加速"
-    if slope < -.035: return "空头衰退"
-    return "走平震荡"
+    if not np.isfinite(slope): return "Insufficient data"
+    if slope > .035: return "Bullish acceleration"
+    if slope < -.035: return "Bearish deterioration"
+    return "Flat / range-bound"
 
 
 def rrg_frame(target: pd.Series, benchmark: pd.Series) -> pd.DataFrame:
@@ -1157,13 +1228,13 @@ def market_sentiment(price_frame: pd.DataFrame) -> tuple[str,str,int]:
     """Classify risk appetite from transparent cross-asset relative trends."""
     checks=[]
     descriptions=[]
-    pairs=[("QQQ","SPY","科技相对大盘"),("IWM","SPY","小盘相对大盘"),("HYG","LQD","高收益信用相对投资级")]
+    pairs=[("QQQ","SPY","Technology vs broad market"),("IWM","SPY","Small caps vs broad market"),("HYG","LQD","High yield vs investment grade")]
     for numerator,denominator,label in pairs:
         if numerator in price_frame and denominator in price_frame:
             move=last_return(price_frame[numerator].div(price_frame[denominator]),20)
             if np.isfinite(move):
                 checks.append(1 if move>0 else -1); descriptions.append(f"{label}{move:+.1f}%")
-    for numerator,label in [("GLD","黄金相对SPY"),("TLT","长债相对SPY")]:
+    for numerator,label in [("GLD","Gold vs SPY"),("TLT","Long duration vs SPY")]:
         if numerator in price_frame and "SPY" in price_frame:
             move=last_return(price_frame[numerator].div(price_frame["SPY"]),20)
             if np.isfinite(move):
@@ -1171,11 +1242,11 @@ def market_sentiment(price_frame: pd.DataFrame) -> tuple[str,str,int]:
     if "^VIX" in price_frame:
         move=last_return(price_frame["^VIX"],20)
         if np.isfinite(move):
-            checks.append(-1 if move>0 else 1); descriptions.append(f"VIX月变动{move:+.1f}%")
+            checks.append(-1 if move>0 else 1); descriptions.append(f"VIX 1M change {move:+.1f}%")
     score=sum(checks)
-    if score>=3: state="风险偏好回归 / Risk-On"
-    elif score<=-3: state="避险情绪升温 / Risk-Off"
-    else: state="多空分化 / Transition"
+    if score>=3: state="Risk Appetite Returning / Risk-On"
+    elif score<=-3: state="Defensive Demand Rising / Risk-Off"
+    else: state="Mixed Market / Transition"
     return state,"；".join(descriptions),score
 
 
@@ -1200,7 +1271,7 @@ def relative_signal(target: pd.Series, benchmark: pd.Series) -> tuple[pd.DataFra
     """Build ratio indicators and a descriptive, non-predictive regime label."""
     pair = pd.concat([target, benchmark], axis=1).dropna()
     if len(pair) < 200:
-        return pd.DataFrame(), {"state": "数据不足"}
+        return pd.DataFrame(), {"state": "Insufficient data"}
     ratio = pair.iloc[:, 0].div(pair.iloc[:, 1]).replace([np.inf, -np.inf], np.nan).dropna()
     ma60 = ratio.rolling(60, min_periods=60).mean()
     ma200 = ratio.rolling(200, min_periods=200).mean()
@@ -1212,20 +1283,20 @@ def relative_signal(target: pd.Series, benchmark: pd.Series) -> tuple[pd.DataFra
                        zscore.rename("zscore"), macd], axis=1).dropna(subset=["ratio"])
     latest = frame.dropna().iloc[-1] if not frame.dropna().empty else None
     if latest is None:
-        return frame, {"state": "数据不足"}
+        return frame, {"state": "Insufficient data"}
     below_both = latest["ratio"] < latest["ma60"] and latest["ratio"] < latest["ma200"]
     above_both = latest["ratio"] > latest["ma60"] and latest["ratio"] > latest["ma200"]
     hist_rising = len(frame.dropna()) > 1 and latest["hist"] > frame.dropna().iloc[-2]["hist"]
     if above_both and latest["zscore"] >= 2:
-        state = "过热 · 考虑减仓"
+        state = "Overheated · Consider trimming"
     elif above_both:
-        state = "强势 · 持有观察"
+        state = "Strong · Hold / monitor"
     elif below_both and latest["zscore"] <= -1.5 and hist_rising:
-        state = "潜伏区 · 见底候选"
+        state = "Early watch · Bottoming candidate"
     elif below_both:
-        state = "潜伏观察 · 等待企稳"
+        state = "Early watch · Await stabilization"
     else:
-        state = "中性 · 均线过渡"
+        state = "Neutral · MA transition"
     stats: dict[str, float | str] = {
         "state": state, "ratio": float(latest["ratio"]), "zscore": float(latest["zscore"]),
         "vs_ma60": float((latest["ratio"] / latest["ma60"] - 1) * 100),
@@ -1260,17 +1331,17 @@ def regime_indicators(ohlc: pd.DataFrame) -> pd.DataFrame:
 def classify_regime(frame: pd.DataFrame) -> tuple[str,dict[str,float]]:
     valid=frame.dropna(subset=["ADX14","EMA20","EMA50","SMA200","BBW"])
     if valid.empty:
-        return "数据不足",{}
+        return "Insufficient data",{}
     last=valid.iloc[-1]; close=float(last["Close"]); adx=float(last["ADX14"])
     prior_adx=float(valid["ADX14"].iloc[-6]) if len(valid)>=6 else adx
     high20=float(valid["High"].tail(20).max()); box_high=float(valid["High"].tail(30).max()); box_low=float(valid["Low"].tail(30).min())
     zone_low=min(float(last["EMA20"]),float(last["EMA50"])); zone_high=max(float(last["EMA20"]),float(last["EMA50"]))
     pullback=(close>float(last["EMA50"]) and close<=zone_high*1.02 and close>=zone_low*.985 and high20/close-1>=.02)
-    if adx<22: state="📦 箱体震荡 (Range-Bound)"
-    elif close<float(last["EMA50"]) and adx>prior_adx: state="⚠️ 空头破位下跌 (Downtrend Break)"
-    elif pullback: state="📈 牛市趋势回调 (Bullish Pullback)"
-    elif close>float(last["EMA50"]) and float(last["+DI"])>float(last["-DI"]): state="📈 多头趋势延续 (Bull Trend)"
-    else: state="🔄 趋势过渡 (Transition)"
+    if adx<22: state="📦 Range-Bound"
+    elif close<float(last["EMA50"]) and adx>prior_adx: state="⚠️ Downtrend Break"
+    elif pullback: state="📈 Bullish Pullback"
+    elif close>float(last["EMA50"]) and float(last["+DI"])>float(last["-DI"]): state="📈 Bull Trend"
+    else: state="🔄 Transition"
     return state,{"close":close,"adx":adx,"plus_di":float(last["+DI"]),"minus_di":float(last["-DI"]),
                   "ema20":float(last["EMA20"]),"ema50":float(last["EMA50"]),"sma200":float(last["SMA200"]),
                   "bbw":float(last["BBW"]),"box_high":box_high,"box_low":box_low,"atr":float(last["ATR14"])}
@@ -1344,10 +1415,10 @@ def detect_geometric_patterns(frame: pd.DataFrame) -> dict[str,object]:
             upper_now=float(upper[-1]); lower_now=float(lower[-1])
             breakout_up=bool(closes[-1]>upper_now and closes[-2]<=prior_upper)
             breakout_down=bool(closes[-1]<lower_now and closes[-2]>=prior_lower)
-            if hi_slope<0 and lo_slope>0: triangle_type="对称三角收敛"
-            elif abs(hi_slope)<=abs(lo_slope)*.30: triangle_type="上升三角收敛"
-            elif abs(lo_slope)<=abs(hi_slope)*.30: triangle_type="下降三角收敛"
-            else: triangle_type="楔形收敛"
+            if hi_slope<0 and lo_slope>0: triangle_type="Symmetrical Triangle"
+            elif abs(hi_slope)<=abs(lo_slope)*.30: triangle_type="Ascending Triangle"
+            elif abs(lo_slope)<=abs(hi_slope)*.30: triangle_type="Descending Triangle"
+            else: triangle_type="Converging Wedge"
             result["triangle"]={"x":x_line,"upper":upper,"lower":lower,"high_idx":hi_idx,"low_idx":lo_idx,
                                 "type":triangle_type,"apex":float(apex),"breakout_up":breakout_up,
                                 "breakout_down":breakout_down,"height":float(max(upper[0]-lower[0],0))}
@@ -1537,6 +1608,20 @@ def load_etf_holdings(fund: str) -> tuple[pd.DataFrame,str]:
 
 
 @st.cache_data(ttl=3600,show_spinner=False)
+def load_treasury_curve() -> tuple[pd.DataFrame,dict]:
+    """Official Treasury par curve (live download, bundled snapshot fallback); see treasury_curve.py."""
+    return tsy.load_curve()
+
+
+@st.cache_data(ttl=21600,show_spinner=False)
+def load_policy_path() -> tuple[pd.DataFrame,dict]:
+    """Atlanta Fed Market Probability Tracker, latest observation date (about a 7 MB workbook)."""
+    response=requests.get(macro.MPT_URL,timeout=60)
+    response.raise_for_status()
+    return macro.policy_path(macro.parse_mpt(response.content))
+
+
+@st.cache_data(ttl=3600,show_spinner=False)
 def load_fred_series(series_ids: tuple[str,...]) -> tuple[pd.DataFrame,dict[str,str]]:
     """Merge current official observations with a dated, bundled offline snapshot."""
     headers={
@@ -1556,7 +1641,8 @@ def load_fred_series(series_ids: tuple[str,...]) -> tuple[pd.DataFrame,dict[str,
         url=("https://www.financialresearch.gov/financial-stress-index/data/fsi.csv"
              if series_id=="OFRFSI" else
              f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}")
-        response=requests.get(url,headers=headers,timeout=10)
+        # FRED stalls requests that claim to be a browser (observed 2026-12-08), so only OFR gets browser headers.
+        response=requests.get(url,headers=headers if series_id=="OFRFSI" else None,timeout=10)
         response.raise_for_status()
         raw=pd.read_csv(StringIO(response.text))
         date_col="Date" if series_id=="OFRFSI" else raw.columns[0]
@@ -1630,7 +1716,7 @@ def heat_style_table(frame: pd.DataFrame) -> pd.io.formats.style.Styler:
 
 
 def base_layout(fig: go.Figure, height: int, hovermode: str = "closest") -> go.Figure:
-    current_theme = st.session_state.get("portal_theme_choice", "Bloomberg Pro (买方经典)")
+    current_theme = st.session_state.get("portal_theme_choice", "Bloomberg Pro")
     return apply_quant_theme(fig, height, hovermode, theme_name=current_theme)
 
 
@@ -1647,51 +1733,61 @@ def format_num(value: float, suffix: str = "%") -> str:
     return "N/A" if not np.isfinite(value) else f"{value:+.2f}{suffix}"
 
 
+live_pulse_auto_refresh=True
+tail_length=5
+rs_horizon="1Y"
+z_window=120
+alert_channel="Discord Webhook"
+alert_webhook_url=""
+alert_bot_token=""
+alert_chat_id=""
+alert_auto_send=False
 with st.sidebar:
     st.markdown("### ◈ QUANT CONTROLS")
-    st.caption("研究数据缓存 15 分钟 · 顶部行情独立缓存 45 秒")
-    live_pulse_auto_refresh=st.toggle("顶部实时盘面 · 60s 局部刷新",value=True,
-        help="仅重跑 Global Market Pulse Fragment，不触发 RRG、期权链与宏观数据重新下载。")
-    tail_length = st.slider("RRG Tail · 尾迹交易日", 5, 10, 5)
-    rs_horizon = st.select_slider("RS Horizon · 观察期", options=list(PERIOD_BARS), value="1Y")
-    z_window = st.slider("Z-Score Window", 60, 250, 120, 5)
-    with st.expander("🔔 预警推送配置 (Alert Settings)",expanded=False):
-        alert_channel=st.selectbox("Webhook 类型",["Discord Webhook","Telegram Bot","通用 Webhook (LINE/飞书/Server酱)"],key="alert_channel")
-        alert_webhook_url=""; alert_bot_token=""; alert_chat_id=""
+    st.caption("Research cache 15 minutes · live pulse cache 45 seconds")
+    live_pulse_auto_refresh=st.toggle("Live pulse · 60s partial refresh",value=True,
+        help="Refreshes only Global Market Pulse; heavy RRG and macro requests remain cached.")
+    tail_length = st.slider("RRG tail · trading days", 5, 10, 5)
+    rs_horizon = st.select_slider("RS horizon", options=list(PERIOD_BARS), value="1Y")
+    z_window = st.slider("Z-score window", 60, 250, 120, 5)
+    with st.expander("🔔 Alert push settings",expanded=False):
+        alert_channel=st.selectbox("Webhook type",["Discord Webhook","Telegram Bot","Generic Webhook"],key="alert_channel")
         if alert_channel=="Telegram Bot":
             alert_bot_token=st.text_input("Bot Token",value=_secret("TELEGRAM_BOT_TOKEN"),type="password",key="alert_bot_token")
             alert_chat_id=st.text_input("Chat ID",value=_secret("TELEGRAM_CHAT_ID"),key="alert_chat_id")
         else:
             alert_webhook_url=st.text_input("Webhook URL",value=_secret("ALERT_WEBHOOK_URL"),type="password",key="alert_webhook_url")
-        alert_auto_send=st.toggle("自动推送 L1 / L2",value=False,key="alert_auto_send",
-            help="只发送此前未成功推送过的当日警报；浏览器会话内自动去重。")
-        if st.button("📨 发送测试通知 (Test Ping)",use_container_width=True):
-            test_message="**TEST PING · 连接验证**\nBuy-Side Quant Portal 预警通道已连通。\n`Research only · Not investment advice`"
+        alert_auto_send=st.toggle("Automatically send L1 / L2",value=False,key="alert_auto_send",
+            help="Sends only alerts not already delivered during this browser session.")
+        if st.button("📨 Send test notification",use_container_width=True):
+            test_message="**TEST PING**\nMacro Quant Desk alert channel is connected.\n`Research only · Not investment advice`"
             ok,note=send_webhook_notification(alert_channel,test_message,alert_webhook_url,alert_bot_token,alert_chat_id)
             (st.success if ok else st.error)(note)
     st.divider()
-    st.caption("Tab 01 RRG / RS 基准：QQQ / SPY 可切换\n\nDrawdown：近 2 年峰值\n\nAdv / Dec：核心权重股样本")
+    st.caption("English research terminal · full workflow")
 
 core_tickers = ["SPY", "QQQ", "IWM", "^GSPC", "^NDX", "^VIX", "^VIX3M", "HYG", "LQD"]
 theme_tickers=[ticker for members in AI_THEMES.values() for ticker in members]
 all_tickers = tuple(dict.fromkeys(core_tickers + list(SECTORS) + list(RRG_EXTRA) + list(COMMODITIES)
                                   + list(HEAT_UNIVERSE) + list(NASDAQ_UNIVERSE) + list(YIELD_TICKERS.values())
-                                  + theme_tickers + list(OPTION_POOL) + list(PRIMARY_FLOW_ETFS)))
+                                  + theme_tickers + list(PRIMARY_FLOW_ETFS)))
 end_date, start_date = date.today() + timedelta(days=1), date.today() - timedelta(days=2300)
+data_error=None
 try:
-    with st.spinner("SYNCING MARKET DATA / 正在同步市场数据…"):
+    with st.spinner("Synchronizing market data…"):
         prices = load_prices(all_tickers, start_date, end_date)
 except Exception as exc:
-    st.error(f"Market data download failed / 市场数据下载失败：{exc}")
-    st.info("请检查网络后刷新；Yahoo Finance 偶发限流时可等待几分钟重试。")
-    st.stop()
+    data_error=f"{type(exc).__name__}: {exc}"
+    prices=pd.DataFrame(columns=all_tickers)
 if prices.empty or prices.get("SPY", pd.Series(dtype=float)).dropna().empty:
-    st.error("SPY 基准数据不可用，无法构建看板。")
+    data_error=data_error or "SPY benchmark data is unavailable."
+    st.error(f"Market data unavailable: {data_error}")
+    st.info("Refresh after checking the network. Yahoo Finance may temporarily rate-limit requests.")
     st.stop()
 
 valid_columns = [c for c in prices if prices[c].notna().any()]
 missing_tickers = [c for c in all_tickers if c not in valid_columns]
-latest_date = prices.dropna(how="all").index.max()
+latest_date = prices.dropna(how="all").index.max() if not prices.dropna(how="all").empty else pd.NaT
 
 # Exact company-level S&P breadth: 500 companies, with unavailable quotes shown separately.
 sp500_symbols: tuple[str, ...] = ()
@@ -1708,10 +1804,11 @@ if len(sp500_symbols) == 500 and not sp500_breadth_prices.empty:
 else:
     sp_adv = sp_dec = sp_unch = 0; sp_missing = 500
 
+sector_flow_close,sector_flow_volume=pd.DataFrame(),pd.DataFrame()
 try:
     sector_flow_close,sector_flow_volume=load_flow_data(tuple(SECTORS),"3mo")
 except Exception:
-    sector_flow_close,sector_flow_volume=pd.DataFrame(),pd.DataFrame()
+    pass
 
 breakers=circuit_breaker_state(prices)
 
@@ -1730,10 +1827,10 @@ def render_live_market_pulse() -> None:
         quote_stamps=[stamp for stamp in pulse["QuoteTimeET"].tolist() if pd.notna(stamp)]
     quote_asof=max(quote_stamps).strftime("%H:%M:%S ET") if quote_stamps else "DAILY FALLBACK"
     st.markdown(f"""<div class="portal-head"><div><div class="portal-title">BUY-SIDE QUANT PORTAL</div>
-    <div class="portal-sub">CROSS-ASSET INTELLIGENCE · ROTATION · OPTIONS · PRIMARY FLOW · SYSTEM RISK</div></div>
+    <div class="portal-sub">CROSS-ASSET INTELLIGENCE · ROTATION · PRIMARY FLOW · SYSTEM RISK</div></div>
     <div class="market-clock"><span style="color:{session['color']}">{session['label']}</span><small>{session['time']} · {session['countdown']}</small></div>
     <div class="live">LAST UPDATED {refreshed_at:%H:%M:%S} ET<br><span style="color:#71849a">QUOTE {quote_asof}</span></div></div>
-    <div class="deck-label">Global Market Pulse / 实时盘面 · 60s Fragment · 45s Quote Cache</div>""",unsafe_allow_html=True)
+    <div class="deck-label">GLOBAL MARKET PULSE · 60s FRAGMENT · 45s QUOTE CACHE</div>""",unsafe_allow_html=True)
 
     deck=st.columns(8)
     for idx,(display_ticker,source_ticker) in enumerate((("SPY","SPY"),("QQQ","QQQ"),("IWM","IWM"),("VIX","^VIX"))):
@@ -1745,51 +1842,49 @@ def render_live_market_pulse() -> None:
             live_price=float(fallback.iloc[-1]) if not fallback.empty else np.nan; live_change=last_return(fallback,1)
         value="N/A" if not np.isfinite(live_price) else (f"{live_price:,.2f}" if display_ticker=="VIX" else f"${live_price:,.2f}")
         deck[idx].metric(display_ticker,value,format_num(live_change),delta_color="inverse" if display_ticker=="VIX" else "normal",
-            help="1分钟行情优先；不可用时回退至最近日线。VIX 上涨使用反向风险配色。")
+            help="Uses the latest intraday quote when available, then falls back to the most recent daily close. VIX uses inverse risk coloring.")
 
-    spx_dd=drawdown_from_high(prices["^GSPC"].dropna().tail(504)) if "^GSPC" in prices else np.nan
-    ndx_dd=drawdown_from_high(prices["^NDX"].dropna().tail(504)) if "^NDX" in prices else np.nan
-    deck[4].metric("SPX DRAWDOWN",format_num(spx_dd),"FROM 2Y HIGH",delta_color="off",help="15分钟研究缓存：相对近两年最高收盘价")
-    deck[5].metric("NDX DRAWDOWN",format_num(ndx_dd),"FROM 2Y HIGH",delta_color="off",help="15分钟研究缓存：相对近两年最高收盘价")
+    drawdown_help="Drawdown of the latest daily close from the highest daily close in the loaded history (about six years). The caption shows trading days since that high and its date."
+    for slot,label,source_ticker in ((4,"SPX DRAWDOWN","^GSPC"),(5,"NDX DRAWDOWN","^NDX")):
+        detail=drawdown_detail(prices[source_ticker]) if source_ticker in prices else drawdown_detail(pd.Series(dtype=float))
+        caption="N/A" if detail["high_date"] is None else f"{detail['trading_days']} TRADING DAYS · HIGH {detail['high_date']:%Y-%m-%d}"
+        deck[slot].metric(label,format_num(detail["pct"]),caption,delta_color="off",help=drawdown_help)
     sp_breadth_text="N/A" if sp_missing==500 else f"{sp_adv}/{sp_dec}/{sp_unch}/{sp_missing}"
     deck[6].metric("SPY 500 · A/D/U/M",sp_breadth_text,"SUM = 500",delta_color="off",
-        help="500家公司日线口径：上涨 / 下跌 / 平盘 / 缺失；四项合计恒为500")
+        help="Daily breadth across 500 constituents: advancing / declining / unchanged / missing. The four values always sum to 500.")
     ndx_returns=pd.Series({ticker:last_return(prices[ticker],1) for ticker in NASDAQ_UNIVERSE if ticker in prices}).dropna()
     ndx_adv,ndx_dec,ndx_unch=int((ndx_returns>0).sum()),int((ndx_returns<0).sum()),int((ndx_returns==0).sum())
     deck[7].metric("NDX SAMPLE · A / D / U",f"{ndx_adv} / {ndx_dec} / {ndx_unch}",
-        f"{len(NASDAQ_UNIVERSE)-len(ndx_returns)} MISSING",delta_color="off",help="Nasdaq-100 看板覆盖样本；不显示涨跌比率")
+        f"{len(NASDAQ_UNIVERSE)-len(ndx_returns)} MISSING",delta_color="off",help="Breadth across the Nasdaq coverage universe used by this dashboard.")
 
 
 render_live_market_pulse()
 
 if breakers["broken"]:
-    st.markdown(f'<div class="risk-lock">🚨 战略风控锁死：{", ".join(breakers["broken"])} 跌破 200SMA，杠杆多头（TQQQ / SOXL）配置权限关闭</div>',unsafe_allow_html=True)
+    st.markdown(f'<div class="risk-lock">🚨 STRATEGIC RISK LOCK: {", ".join(breakers["broken"])} below the 200-day SMA. Leveraged-long allocation is disabled.</div>',unsafe_allow_html=True)
 
 if missing_tickers:
-    st.caption(f"⚠ 本次自动跳过无有效行情的标的：{', '.join(missing_tickers)}")
+    st.caption(f"⚠ Symbols skipped because no valid market data was returned: {', '.join(missing_tickers)}")
 
-tab_briefing,tab_rotation,tab_market,tab_heat,tab_macro,tab_technical,tab_pattern,tab_options,tab_flow,tab_circuit,tab_fixed,tab_xray,tab_deep,tab_pulse = st.tabs([
-    "00  BRIEFING · 每日情报", "01  SECTOR & AI THEMES RRG · 轮动",
-    "02  MARKETS & BREADTH · 大盘表现与广度",
-    "03  HEAT MAPS · 板块热力图", "04  MACRO & COMMODITIES · 宏观与大宗",
-    "05  TECHNICALS · 相对强度", "06  REGIME & PATTERN · 状态形态",
-    "07  OPTIONS UOA & GAMMA · 期权", "08  PRIMARY ETF FLOW · 一级市场",
-    "09  CIRCUIT BREAKERS · 系统风控", "10  FIXED INCOME · 固定收益",
-    "11  ETF X-RAY · 穿透敞口", "12  MACRO DEEP DIVE · FRED", "13  EVENT PULSE · 新闻数据",
+tab_briefing,tab_rotation,tab_market,tab_heat,tab_macro,tab_technical,tab_pattern,tab_flow,tab_circuit,tab_fixed,tab_xray,tab_deep,tab_pulse = st.tabs([
+    "00  BRIEFING", "01  SECTOR & THEMES RRG",
+    "02  MARKETS & BREADTH",
+    "03  HEAT MAPS", "04  MACRO & COMMODITIES",
+    "05  TECHNICALS", "06  REGIME & PATTERN",
+    "07  PRIMARY ETF FLOW", "08  CIRCUIT BREAKERS", "09  FIXED INCOME",
+    "10  ETF X-RAY", "11  MACRO DEEP DIVE", "12  EVENT PULSE",
 ])
 
 with tab_briefing:
-    section_header("DAILY COMMAND CENTER","00 Briefing · 每日情报总控台","多维共振摘要；Yahoo 数据缺失时相应信号自动降级，不阻塞其他模块。")
+    section_header("DAILY COMMAND CENTER","00 Briefing","Cross-asset signal summary. Missing upstream data degrades only the affected signal and never blocks the rest of the terminal.")
     flow_snapshots={}
     # Briefing needs only the two leveraged products; QQQ/SPY are fetched lazily
     # when selected in Tab 08 so their issuer workbooks do not slow every rerun.
     for symbol in LEVERAGED_ETFS:
         try: flow_snapshots[symbol]=load_primary_flow(symbol)
         except Exception: flow_snapshots[symbol]=pd.DataFrame()
+    # Option-chain features are intentionally excluded from the public English edition.
     option_snapshots={}
-    for symbol in OPTION_POOL:
-        try: option_snapshots[symbol]=load_option_snapshot(symbol,1)
-        except Exception: option_snapshots[symbol]=(pd.DataFrame(),np.nan)
     latest_flows={symbol:(float(frame["DailyFlow"].dropna().iloc[-1]) if not frame.empty and not frame["DailyFlow"].dropna().empty else np.nan)
                   for symbol,frame in flow_snapshots.items()}
     flow_verified={symbol:(bool(frame["HasVerifiedShares"].iloc[-1]) if not frame.empty and "HasVerifiedShares" in frame else False)
@@ -1797,46 +1892,34 @@ with tab_briefing:
     extreme_flow=[s for s in LEVERAGED_ETFS if np.isfinite(latest_flows.get(s,np.nan))
                   and latest_flows[s]>=500_000_000 and flow_verified.get(s,False)]
     skew_values={}
-    for symbol in ("QQQ","SPY"):
-        chain,spot=option_snapshots.get(symbol,(pd.DataFrame(),np.nan)); skew_values[symbol]=option_skew_proxy(chain,spot)[0]
-    skew_alert=[s for s,v in skew_values.items() if np.isfinite(v) and v>=.95]
     rotation_universe=list(dict.fromkeys(list(SECTORS)+theme_tickers))
     improving=rrg_improving_crossovers(prices,rotation_universe)
     firewall_safe=not breakers["broken"] and not breakers["credit_warning"] and not breakers["vix_inverted"]
     alert_cards=st.columns(4)
     unavailable_flows=[symbol for symbol in LEVERAGED_ETFS if not flow_verified.get(symbol,False)]
-    alert_cards[0].metric("🚨 杠杆 ETF 一级市场", "🔥 机构级抄底流入确认" if extreme_flow else "OFFICIAL FLOW WATCH",
-        "、".join(f"{s} ${latest_flows[s]/1e6:,.0f}M" for s in extreme_flow) if extreme_flow else
-        (f"待补官方份额：{'、'.join(unavailable_flows)}" if unavailable_flows else "TQQQ / SOXL · $500M 阈值"),delta_color="off")
-    alert_cards[1].metric("⚡ Gamma 挤压 & 偏度", "⚡ 偏度严重倒挂 / 潜在轧空" if skew_alert else "SKEW NORMAL",
-        " · ".join(f"{s} {skew_values[s]:.2f}" for s in skew_values if np.isfinite(skew_values[s])) or "期权链暂不可用",delta_color="off")
-    alert_cards[2].metric("🎯 RRG 弱转强", "、".join(improving[:5]) if improving else "暂无确认",
-        "近3日 Lagging → Improving",delta_color="off")
-    alert_cards[3].metric("🛡️ 地缘与宏观防火墙", "🟢 战略环境安全" if firewall_safe else "🚨 触发风控熔断",
+    alert_cards[0].metric("🚨 PRIMARY-MARKET FLOW", "🔥 INSTITUTIONAL CREATION" if extreme_flow else "OFFICIAL FLOW WATCH",
+        ", ".join(f"{s} ${latest_flows[s]/1e6:,.0f}M" for s in extreme_flow) if extreme_flow else
+        (f"Awaiting issuer shares: {', '.join(unavailable_flows)}" if unavailable_flows else "TQQQ / SOXL · $500M threshold"),delta_color="off")
+    alert_cards[1].metric("⚡ MARKET INTERNALS", "BREADTH CONFIRMED" if improving and firewall_safe else "MIXED / MONITOR",
+        f"{len(improving)} recent RRG upgrades · {'Risk locks clear' if firewall_safe else 'Risk lock active'}",delta_color="off")
+    alert_cards[2].metric("🎯 RRG IMPROVING", ", ".join(improving[:5]) if improving else "NO CONFIRMED CROSSOVER",
+        "Lagging → Improving over the last 3 sessions",delta_color="off")
+    alert_cards[3].metric("🛡️ MACRO FIREWALL", "🟢 STRATEGIC ENVIRONMENT CLEAR" if firewall_safe else "🚨 RISK CIRCUIT BREAKER",
         f"200SMA {len(breakers['broken'])} · Credit {'RISK' if breakers['credit_warning'] else 'OK'} · VIX {'INV' if breakers['vix_inverted'] else 'OK'}",delta_color="off")
-
-    uoa_reports=[]
-    for symbol,(chain,spot) in option_snapshots.items():
-        unusual=unusual_option_rows(chain,spot,2.0,1000,.20).head(3)
-        if unusual.empty: continue
-        unusual.insert(0,"Symbol",symbol); uoa_reports.append(unusual)
-    uoa_report=pd.concat(uoa_reports,ignore_index=True) if uoa_reports else pd.DataFrame()
     ai_momentum=[]
     for theme,members in AI_THEMES.items():
-        if theme.startswith("宏观"): continue
+        if theme.startswith("Macro"): continue
         returns={ticker:last_return(prices[ticker],5) for ticker in members if ticker in prices}
         valid={ticker:value for ticker,value in returns.items() if np.isfinite(value)}
         if valid:
             leader=max(valid,key=valid.get); ai_momentum.append((theme,float(np.mean(list(valid.values()))),leader,valid[leader]))
     ai_momentum.sort(key=lambda item:item[1],reverse=True)
-    section_header("QUANT DIAGNOSTIC","今日量化诊断清单","异常期权为监控池扫描；Volume/OI 无法单独确认主动买卖或开平仓方向。")
-    uoa_text="；".join(f"{row['Symbol']} {row['Type']} {row['Strike']:g} · Vol/OI {row['Vol/OI']:.1f}" for _,row in uoa_report.head(5).iterrows()) if not uoa_report.empty else "监控池内暂无 Vol > 2×OI 且成交量≥1000 的近月虚值合约"
-    ai_text="；".join(f"{theme.replace('AI · ','')}：{leader} {leader_ret:+.1f}%（主题5日均值 {avg:+.1f}%）" for theme,avg,leader,leader_ret in ai_momentum[:3]) or "AI 主题数据不足"
+    section_header("QUANT DIAGNOSTIC","Daily Quantitative Diagnostic","A compact synthesis of leadership, systemic risk and verified primary-market activity.")
+    ai_text="; ".join(f"{theme}: {leader} {leader_ret:+.1f}% (theme 5D mean {avg:+.1f}%)" for theme,avg,leader,leader_ret in ai_momentum[:3]) or "Insufficient AI-theme data"
     st.markdown(f"""
-- **期权异常榜：** {uoa_text}
-- **AI 动能榜：** {ai_text}
-- **系统风控：** 指数破位 `{', '.join(breakers['broken']) or '无'}`；信用流动性 `{'收紧' if breakers['credit_warning'] else '正常'}`；VIX期限结构 `{'倒挂' if breakers['vix_inverted'] else '正向'}`。
-- **执行纪律：** 只有趋势、广度、期权与一级市场资金流形成共振时才升级信号等级；单一代理指标不构成交易指令。
+- **AI momentum:** {ai_text}
+- **System risk:** index breakdowns `{', '.join(breakers['broken']) or 'none'}`; credit liquidity `{'tightening' if breakers['credit_warning'] else 'normal'}`; VIX term structure `{'inverted' if breakers['vix_inverted'] else 'contango / normal'}`.
+- **Execution discipline:** signal conviction rises only when trend, breadth and verified primary-market creation agree. No single proxy is a trade instruction.
 """)
 
     active_alerts=evaluate_market_alerts(breakers,flow_snapshots,skew_values,option_snapshots,improving,latest_date)
@@ -1856,20 +1939,20 @@ with tab_briefing:
             ok,note=send_webhook_notification(alert_channel,body,alert_webhook_url,alert_bot_token,alert_chat_id)
             if ok:
                 sent_ids.update(item["ID"] for item in pending); st.session_state["_sent_alert_ids"]=list(sent_ids)[-200:]
-                st.toast(f"预警已推送 · {len(pending)} 条",icon="🔔")
+                st.toast(f"Sent {len(pending)} alert(s)",icon="🔔")
             elif alert_webhook_url or (alert_bot_token and alert_chat_id):
-                st.warning(f"自动推送未完成：{note}")
+                st.warning(f"Automatic alert delivery failed: {note}")
 
-    section_header("ALERT CENTER","今日未读警报日志 · Active Alerts Log","L1/L2 可自动推送；相同数据日与规则触发在当前浏览器会话内只发送一次。")
+    section_header("ALERT CENTER","Active Alerts Log","L1/L2 alerts may be sent by webhook. Duplicate rules for the same observation date are suppressed within the session.")
     log_frame=pd.DataFrame(st.session_state.get("_active_alert_log",[]))
     unread_count=int(log_frame["Unread"].sum()) if not log_frame.empty and "Unread" in log_frame else 0
     log_left,log_right=st.columns([5,1],vertical_alignment="bottom")
     log_left.caption(f"ACTIVE {len(active_alerts)} · UNREAD {unread_count} · HISTORY {len(log_frame)}")
-    if log_right.button("全部标为已读",use_container_width=True,disabled=unread_count==0):
+    if log_right.button("Mark all as read",use_container_width=True,disabled=unread_count==0):
         for item in st.session_state.get("_active_alert_log",[]): item["Unread"]=False
         st.rerun()
     if log_frame.empty:
-        st.success("🟢 当前规则矩阵没有触发警报。")
+        st.success("🟢 No active alerts in the current rule matrix.")
     else:
         display_log=log_frame[["Unread","Severity","Category","Message","As Of"]].copy()
         display_log["Unread"]=display_log["Unread"].map({True:"● NEW",False:"READ"})
@@ -1878,15 +1961,14 @@ with tab_briefing:
 with tab_rotation:
     rotation_head,rotation_control,benchmark_control=st.columns([4.6,1.75,1.0],vertical_alignment="bottom")
     with rotation_head:
-        section_header("DUAL-RRG CONVERGENCE","01 Sector & Themes · 双轨动能与资金流共振","左屏价格旋转；右屏仅采用发行商已公布份额计算一级市场净申赎。")
+        section_header("DUAL-RRG CONVERGENCE","01 Sector & Themes","Price rotation on the left; verified issuer-share creation and redemption on the right.")
     with rotation_control:
-        selected_theme=st.selectbox("Theme 观测池",list(AI_THEMES),key="rrg_theme_selector")
+        selected_theme=st.selectbox("Theme universe",list(AI_THEMES),key="rrg_theme_selector")
     with benchmark_control:
         rrg_benchmark=st.selectbox("RRG Benchmark",["QQQ","SPY"],key="rrg_benchmark")
     selected_rrg_tickers=AI_THEMES[selected_theme]
     verified_shares=load_dual_rrg_share_records()
     flow_trails,flow_five_day=build_flow_rrg(prices,verified_shares)
-    option_signals=load_sector_option_sentiment(FLOW_TICKERS)
     price_quadrants={}
     for ticker in FLOW_TICKERS:
         if ticker in prices and rrg_benchmark in prices:
@@ -1900,32 +1982,19 @@ with tab_rotation:
         flow_zone=flow_quadrant(float(tail["flow_ratio"].iloc[-1]),float(tail["flow_momentum"].iloc[-1])) if tail is not None else "N/A"
         price_zone=price_quadrants.get(ticker,"N/A")
         five_day=flow_five_day.get(ticker,np.nan)
-        option_label=str(option_signals[ticker]["label"])
         close=prices[ticker].dropna() if ticker in prices else pd.Series(dtype=float)
-        convergence_rows.append({"板块":ticker,"现价":float(close.iloc[-1]) if not close.empty else np.nan,
-            "价格象限":price_zone,"资金象限":flow_zone,"5D累计净申赎 ($M)":five_day/1e6 if np.isfinite(five_day) else np.nan,
-            "Options Sentiment · 期权伏兵定性":option_label,
-            "系统判定":convergence_label(price_zone,flow_zone,five_day)})
+        convergence_rows.append({"Sector":ticker,"Price":float(close.iloc[-1]) if not close.empty else np.nan,
+            "Price Quadrant":price_zone,"Flow Quadrant":flow_zone,"5D Net Creation ($M)":five_day/1e6 if np.isfinite(five_day) else np.nan,
+            "System Signal":convergence_label(price_zone,flow_zone,five_day)})
     convergence=pd.DataFrame(convergence_rows)
-    early=convergence.loc[convergence["系统判定"].eq("🔥 机构抢跑起爆"),"板块"].tolist()
-    traps=convergence.loc[convergence["系统判定"].eq("⚠️ 缩量虚火诱多"),"板块"].tolist()
-    st.info(f"🔥 机构抢跑：{'、'.join(early) or '暂无已核实信号'}　｜　⚠️ 价格领先但资金背离：{'、'.join(traps) or '暂无已核实信号'}　｜　资金轨迹覆盖 {len(flow_trails)}/{len(FLOW_TICKERS)} 只 ETF")
-    three_dim=[]
-    now_utc=pd.Timestamp.now(tz="UTC")
-    for ticker in FLOW_TICKERS:
-        signal=option_signals[ticker]
-        observed=pd.to_datetime(signal.get("asof_utc"),utc=True,errors="coerce")
-        if (price_quadrants.get(ticker) in {"Improving","Leading"}
-            and flow_five_day.get(ticker,0)>0 and signal["label"]=="🔥 Call 抢筹伏兵"
-            and pd.notna(observed) and now_utc-observed<=pd.Timedelta(days=3)):
-            three_dim.append(ticker)
-    if three_dim:
-        st.warning(f"🚨【三维共振预警】{' / '.join(three_dim)} 检测到一级市场净申购与近虚值 Call 异动协同；属于候选信号，不能据此确认主动买入。")
+    early=convergence.loc[convergence["System Signal"].eq("🔥 机构抢跑起爆"),"Sector"].tolist()
+    traps=convergence.loc[convergence["System Signal"].eq("⚠️ 缩量虚火诱多"),"Sector"].tolist()
+    st.info(f"🔥 Institutional accumulation: {', '.join(early) or 'no verified signal'}  |  ⚠️ Price/flow divergence: {', '.join(traps) or 'no verified signal'}  |  Flow coverage: {len(flow_trails)}/{len(FLOW_TICKERS)} ETFs")
     theme_crossovers=rrg_improving_crossovers(prices,selected_rrg_tickers,rrg_benchmark)
     if theme_crossovers:
-        st.success(f"🎯 弱转强自动诊断：{'、'.join(theme_crossovers)} 最近3日由 Lagging 跨入 Improving。")
+        st.success(f"🎯 Improving crossover: {', '.join(theme_crossovers)} moved from Lagging to Improving over the last three sessions.")
     else:
-        st.info("弱转强自动诊断：当前主题暂无 Lagging → Improving 的三日确认信号。")
+        st.info("No three-session Lagging → Improving crossover in the selected theme.")
     try:
         theme_ohlcv=load_ohlcv(tuple(selected_rrg_tickers),"1y")
     except Exception:
@@ -1945,25 +2014,28 @@ with tab_rotation:
             if climax: climax_candidates.append(ticker)
         except (KeyError,ValueError,TypeError,IndexError):
             continue
-    section_header("EARLY AMBUSH RADAR","早期埋伏与防追高雷达",
-        "RRG 动能 + EMA20 + 5D/20D 二级市场量能；ETF 如有官方 5D 份额流则参与确认，量能不等于净申赎。")
+    section_header("EARLY AMBUSH RADAR","Early Entry & Anti-Chase Radar",
+        "RRG momentum + EMA20 + 5D/20D secondary-market participation. Verified 5D issuer flow is used when available; volume is never treated as fund flow.")
     if ambush_candidates:
-        st.success(f"🎯 检测到黄金埋伏标的: {'、'.join(ambush_candidates)}（动能反转 + 量能/官方流量确认；仅为观察候选，非买入指令）")
+        st.success(f"🎯 Early-entry candidates: {', '.join(ambush_candidates)} · momentum reversal plus participation / verified flow confirmation. Watchlist only.")
     else:
-        st.info("🎯 黄金埋伏池：当前主题暂无同时满足动能反转、均线收复与参与度扩大的标的。")
+        st.info("No symbol currently meets the combined momentum reversal, EMA recovery and participation criteria.")
     if climax_candidates:
-        st.warning(f"⚠️ 动能衰竭预警: {'、'.join(climax_candidates)}（Leading 象限动能回落或 X>105；谨防追高及短线回踩）")
+        st.warning(f"⚠️ Momentum exhaustion: {', '.join(climax_candidates)} · Leading-quadrant momentum is rolling over or RS-Ratio exceeds 105.")
     else:
-        st.caption("⚠️ 当前主题未触发 Leading 象限动能衰竭条件。")
+        st.caption("No Leading-quadrant momentum-exhaustion signal in the selected theme.")
     col_left, col_right = st.columns(2, gap="medium")
     with col_left:
-        section_header("PRICE RRG", f"价格动能旋转图 · {selected_theme}", f"相对 {rrg_benchmark}；末端为最新交易日，尾迹长度由侧边栏控制。")
+        section_header("PRICE RRG", f"Price Momentum Rotation · {selected_theme}", f"Relative to {rrg_benchmark}; the terminal point is the latest session.")
+        rrg_mode = st.radio("RRG frequency", ["Daily", "Weekly (10w / 4w)"], horizontal=True, key="rrg_frequency", label_visibility="collapsed",
+                            help="Weekly: RS-Ratio = RS / 10-week mean, RS-Momentum = RS-Ratio / 4-week mean; the tail slider counts weeks. Applies to this chart only; signals and tables stay daily.")
+        rrg_builder = ax.weekly_rrg_frame if rrg_mode.startswith("Weekly") else rrg_frame
         fig, tails = go.Figure(), []
         rrg_names = {ticker:(SECTORS[ticker][1] if ticker in SECTORS else TACTICAL_NAMES.get(ticker,RRG_EXTRA.get(ticker,ticker))) for ticker in selected_rrg_tickers}
         palette=px.colors.qualitative.Bold+px.colors.qualitative.Safe
         for ticker, label in rrg_names.items():
             if ticker not in prices: continue
-            tail = rrg_frame(prices[ticker], prices[rrg_benchmark]).tail(tail_length)
+            tail = rrg_builder(prices[ticker], prices[rrg_benchmark]).tail(tail_length)
             if tail.empty: continue
             tails.append(tail)
             color = COLORS.get(ticker,palette[list(rrg_names).index(ticker)%len(palette)])
@@ -1983,12 +2055,12 @@ with tab_rotation:
         else: xr, yr = [98, 102], [98, 102]
         base_layout(fig, 570)
         fig.add_vline(x=100, line_dash="dash", line_color="#71829a", line_width=1); fig.add_hline(y=100, line_dash="dash", line_color="#71829a", line_width=1)
-        for x, y, text, color, anchor in [(.02,.97,"IMPROVING · 改善","#21d9a3","left"),(.98,.97,"LEADING · 领跑","#ff5874","right"),(.02,.03,"LAGGING · 落后","#718cff","left"),(.98,.03,"WEAKENING · 衰竭","#e5c34d","right")]:
+        for x, y, text, color, anchor in [(.02,.97,"IMPROVING","#21d9a3","left"),(.98,.97,"LEADING","#ff5874","right"),(.02,.03,"LAGGING","#718cff","left"),(.98,.03,"WEAKENING","#e5c34d","right")]:
             fig.add_annotation(xref="paper", yref="paper", x=x, y=y, text=f"<b>{text}</b>", showarrow=False, xanchor=anchor, font=dict(color=color, size=9))
         fig.update_xaxes(title="RS-Ratio", range=xr); fig.update_yaxes(title="RS-Momentum", range=yr)
         st.plotly_chart(fig, use_container_width=True, config={"displaylogo": False})
     with col_right:
-        section_header("FLOW RRG", "资金流渗透旋转图 · 11行业 + SMH/SOXX", "20D 净申赎 / AUM 横截面标准化；5D 加速度；仅采用连续披露的官方份额。")
+        section_header("FLOW RRG", "Primary-Market Flow Rotation · Sectors + SMH/SOXX", "Cross-sectional 20D net creation / AUM with 5D velocity. Only consecutively disclosed issuer shares are used.")
         flow_fig=go.Figure()
         flow_tails=[]
         for index,ticker in enumerate(FLOW_TICKERS):
@@ -2015,22 +2087,24 @@ with tab_rotation:
         base_layout(flow_fig,570)
         flow_fig.add_vline(x=100,line_dash="dash",line_color="#71829a",line_width=1)
         flow_fig.add_hline(y=100,line_dash="dash",line_color="#71829a",line_width=1)
-        for x,y,label,color,anchor in [(.02,.97,"IMPROVING · 暗涌抢筹","#21d9a3","left"),(.98,.97,"LEADING · 机构主买","#ff5874","right"),
-                                        (.02,.03,"LAGGING · 资金失血","#718cff","left"),(.98,.03,"WEAKENING · 流入减速","#e5c34d","right")]:
+        for x,y,label,color,anchor in [(.02,.97,"IMPROVING · Accumulation","#21d9a3","left"),(.98,.97,"LEADING · Institutional Demand","#ff5874","right"),
+                                        (.02,.03,"LAGGING · Outflows","#718cff","left"),(.98,.03,"WEAKENING · Decelerating","#e5c34d","right")]:
             flow_fig.add_annotation(xref="paper",yref="paper",x=x,y=y,text=f"<b>{label}</b>",showarrow=False,xanchor=anchor,font=dict(color=color,size=9))
         flow_fig.update_xaxes(title="Flow-Intensity Ratio",range=flow_x)
         flow_fig.update_yaxes(title="Flow-Velocity Momentum",range=flow_y)
         st.plotly_chart(flow_fig,use_container_width=True,config={"displaylogo":False})
         if not flow_tails:
-            st.caption("尚无足够的连续官方份额记录生成 20D 强度与 5D 轨迹。缺失不会被价格或成交量代理填补。")
+            st.caption("Insufficient consecutive issuer-share observations for a 20D intensity and 5D trail. Missing values are never backfilled with price or volume proxies.")
 
-    section_header("CONVERGENCE MATRIX","双轨量价共振矩阵雷达","金额单位 $M；N/A 表示缺少连续发行商份额，不能推断真实净申赎。")
-    st.dataframe(convergence.style.format({"现价":"${:,.2f}","5D累计净申赎 ($M)":"{:+,.1f}"},na_rep="—"),
+    signal_en={"🔥 机构抢跑起爆":"🔥 Institutional Accumulation","🚀 真金主升浪":"🚀 Confirmed Leadership","⚠️ 缩量虚火诱多":"⚠️ Price / Flow Divergence","❄️ 双弱阴跌深渊":"❄️ Dual Weakness","待核实·官方份额不足":"Pending · Insufficient Issuer Data"}
+    convergence["System Signal"]=convergence["System Signal"].map(signal_en).fillna(convergence["System Signal"])
+    section_header("CONVERGENCE MATRIX","Dual-Track Price / Flow Matrix","Dollar values in USD millions. N/A means issuer-share continuity is insufficient to infer primary-market creation or redemption.")
+    st.dataframe(convergence.style.format({"Price":"${:,.2f}","5D Net Creation ($M)":"{:+,.1f}"},na_rep="—"),
                  use_container_width=True,hide_index=True,height=500)
-    st.caption("资金流 = 相邻官方份额变动 × 前一交易日收盘价；未披露日不补零、不将二级市场成交量伪装成一级市场资金。")
+    st.caption("Flow = change in consecutively disclosed shares × prior close. Undisclosed days are not zero-filled, and secondary-market volume is never presented as fund flow.")
 
-    section_header("RELATIVE STRENGTH",f"Theme RS vs {rrg_benchmark} · 主题相对强弱",
-                   "恢复原有相对强度图：观察期起点归一至 100，虚线为预先计算的 200 日平滑，基准锚定 100。")
+    section_header("RELATIVE STRENGTH",f"Theme Relative Strength vs {rrg_benchmark}",
+                   "Rebased to 100 at the start of the visible window; dotted lines show the precomputed 200-day smoothing and the benchmark remains anchored at 100.")
     rs_fig=go.Figure()
     for index,ticker in enumerate(selected_rrg_tickers):
         pair=prices[[ticker,rrg_benchmark]].dropna() if ticker in prices else pd.DataFrame()
@@ -2055,55 +2129,36 @@ with tab_rotation:
     rs_fig.update_yaxes(title="Relative Performance · Rebased 100")
     st.plotly_chart(rs_fig,use_container_width=True,config={"displaylogo":False})
 
-    section_header("TACTICAL STOCK RADAR",f"个股多空强弱与异常量能 · {selected_theme}",f"价格、相对 {rrg_benchmark} 均线、量比、成交金额与近期放量日锚定 VWAP；成交金额不是净流入。")
+    section_header("TACTICAL STOCK RADAR",f"Security Strength & Participation · {selected_theme}",f"Price, relative-strength averages vs {rrg_benchmark}, RVOL, dollar volume and anchored VWAP. Dollar volume is not net flow.")
     tactical=theme_tactical_scoreboard(prices,theme_ohlcv,selected_rrg_tickers,rrg_benchmark)
-    tactical_sort=st.radio("战术排序",["动能强 → 弱","RVOL 高 → 低","观测池顺序"],horizontal=True,key="theme_tactical_sort")
+    tactical_sort=st.radio("Tactical sort",["Momentum high → low","RVOL high → low","Universe order"],horizontal=True,key="theme_tactical_sort")
     if tactical.empty:
-        st.warning("当前主题个股历史或成交量数据不足，暂无法生成战术矩阵。")
+        st.warning("Insufficient price or volume history to build the tactical matrix for this theme.")
     else:
-        if tactical_sort=="动能强 → 弱": tactical=tactical.sort_values("_MomentumScore",ascending=False)
-        elif tactical_sort=="RVOL 高 → 低": tactical=tactical.sort_values("_RVOL",ascending=False,na_position="last")
+        if tactical_sort=="Momentum high → low": tactical=tactical.sort_values("_MomentumScore",ascending=False)
+        elif tactical_sort=="RVOL high → low": tactical=tactical.sort_values("_RVOL",ascending=False,na_position="last")
         else:
             order={ticker:index for index,ticker in enumerate(selected_rrg_tickers)}
             tactical=tactical.assign(_order=tactical["Ticker"].str.split(" · ").str[0].map(order)).sort_values("_order").drop(columns="_order")
         tactical_display=tactical.drop(columns=["_MomentumScore","_RVOL"])
         tactical_style=tactical_display.style.map(
-            lambda value:"background-color:rgba(246,196,83,.16);color:#f6c453;font-weight:700" if "资金爆量" in str(value) else "",
+            lambda value:"background-color:rgba(246,196,83,.16);color:#f6c453;font-weight:700" if "Volume Surge" in str(value) else "",
             subset=["RVOL (20D)"])
         st.dataframe(tactical_style,use_container_width=True,hide_index=True,height=min(470,42+36*len(tactical_display)))
 
-    section_header("THEME OPTIONS UOA",f"今日期权伏击清单 · {selected_theme}","自动扫描主题成分股 7–30 DTE、现价 ±15% 的近虚值合约；阈值为 Volume ≥ 1.5×OI 且 Volume ≥ 500。")
-    with st.spinner("SCANNING THEME OPTIONS / 正在扫描主题期权链…"):
-        try:
-            theme_uoa=load_theme_option_uoa(tuple(selected_rrg_tickers))
-        except Exception:
-            theme_uoa=pd.DataFrame()
-    if theme_uoa.empty:
-        st.info("当前主题成分股未检测到极端虚值期权抢筹异动")
-    else:
-        uoa_style=theme_uoa.head(120).style.format({
-            "Strike":"${:,.2f}","Moneyness":"{:+.2f}%","Vol":"{:,.0f}","OI":"{:,.0f}","Vol/OI":"{:.2f}x"
-        },na_rep="—").map(lambda value:"color:#31d6a0;font-weight:700" if str(value)=="Call" else
-            ("color:#ff8f5a;font-weight:700" if str(value)=="Put" else ""),subset=["Type"])
-        st.dataframe(uoa_style,use_container_width=True,hide_index=True,height=min(510,42+35*min(len(theme_uoa),120)))
-        st.caption("Volume/OI 仅表示成交量相对存量异常，Yahoo 公开链不提供逐笔主动买卖与开平仓方向；‘抢筹/防守候选’需结合价格、IV 与后续 OI 复核。")
-
     scoreboard=sector_rs_scoreboard(prices)
-    if not scoreboard.empty:
-        scoreboard["Options Sentiment · 期权伏兵定性"]=scoreboard["ETF"].map(
-            lambda ticker:str(option_signals.get(ticker,{}).get("label","N/A · 期权链不可用")))
-    section_header("SECTOR SCOREBOARD","行业与芯片 ETF 多空全景矩阵","相对 SPY 的 20/50/200 日均线结构，叠加近月虚值期权成交量异常。")
-    score_sort=st.radio("状态排序",["默认行业顺序","强 → 弱","弱 → 强"],horizontal=True,key="scoreboard_sort")
-    if not scoreboard.empty and score_sort!="默认行业顺序":
-        regime_rank={"🔥 绝对强势":4,"⚡ 超跌反弹":3,"🔄 均线过渡":2,"⚠️ 强势回调":1,"❄️ 弱势破位":0}
-        scoreboard=scoreboard.assign(_rank=scoreboard["Regime 定性"].map(regime_rank).fillna(2)).sort_values("_rank",ascending=score_sort=="弱 → 强").drop(columns="_rank")
+    section_header("SECTOR SCOREBOARD","Sector & Semiconductor ETF Regime Matrix","Relative to SPY across 20 / 50 / 200-day moving-average structures.")
+    score_sort=st.radio("Sort regime",["Default sector order","Strong → Weak","Weak → Strong"],horizontal=True,key="scoreboard_sort")
+    if not scoreboard.empty and score_sort!="Default sector order":
+        regime_rank={"🔥 Absolute Strength":4,"⚡ Counter-Trend Rebound":3,"🔄 Transition":2,"⚠️ Strong Pullback":1,"❄️ Weak Breakdown":0}
+        scoreboard=scoreboard.assign(_rank=scoreboard["Regime"].map(regime_rank).fillna(2)).sort_values("_rank",ascending=score_sort=="Weak → Strong").drop(columns="_rank")
     if scoreboard.empty:
-        st.warning("行业相对强度历史不足。")
+        st.warning("Insufficient sector relative-strength history.")
     else:
         score_style=scoreboard.style.format({"RS vs 20EMA":"{:+.2f}%","RS vs 50EMA":"{:+.2f}%","RS vs 200SMA":"{:+.2f}%"},na_rep="—").map(
             color_return,subset=["RS vs 20EMA","RS vs 50EMA","RS vs 200SMA"])
         st.dataframe(score_style,use_container_width=True,hide_index=True,height=455)
-        st.caption("板块期权伏兵来自已标记 UTC 时间的链快照：7–30 DTE、现价 ±10% 内虚值合约，Vol > 1.5×OI 且 Vol ≥ 1000；N/A 表示链不可用。Volume/OI 不证明主动买入或新开仓。")
+        st.caption("Relative-strength regimes are descriptive diagnostics, not trading instructions.")
 
 with tab_market:
     tape_tab, ndx_tab, matrix_tab = st.tabs(["MARKET BREADTH TAPE", "NDX LEADERS", "SECTOR MATRIX"])
@@ -2136,7 +2191,7 @@ with tab_market:
 
         left_chart, right_chart = st.columns(2, gap="medium")
         with left_chart:
-            section_header("INDEX TREND", f"{benchmark} · Price & Moving Averages", "一年价格趋势与 20 / 50 / 200 日均线。")
+            section_header("INDEX TREND", f"{benchmark} · Price & Moving Averages", "One-year price trend with 20 / 50 / 200-day moving averages.")
             s = prices[benchmark].dropna().tail(300)
             price_fig = go.Figure()
             price_fig.add_trace(go.Scatter(x=s.index, y=s, name=benchmark, line=dict(color="#f0a13a", width=2),
@@ -2148,7 +2203,7 @@ with tab_market:
             price_fig.update_yaxes(title="Adjusted Close")
             st.plotly_chart(price_fig, use_container_width=True, config={"displaylogo": False})
         with right_chart:
-            section_header("INTERNALS", f"{breadth_scope} · Net Breadth %", "(上涨家数 − 下跌家数) / 活跃样本；橙线为 20 日均值。")
+            section_header("INTERNALS", f"{breadth_scope} · Net Breadth %", "(Advancers − decliners) / active sample; the orange line is the 20-day mean.")
             breadth_fig = go.Figure()
             recent = breadth.tail(300)
             breadth_fig.add_trace(go.Scatter(x=recent.index, y=recent["net_pct"], name="Daily Net Breadth",
@@ -2163,11 +2218,11 @@ with tab_market:
         movers = mover_frame(prices, universe)
         gain_col, loss_col = st.columns(2, gap="medium")
         for col, title, frame in [
-            (gain_col, "TOP 10 GAINERS · 领涨", movers.nlargest(10, "1D %") if not movers.empty else movers),
-            (loss_col, "TOP 10 LOSERS · 领跌", movers.nsmallest(10, "1D %") if not movers.empty else movers),
+            (gain_col, "TOP 10 GAINERS", movers.nlargest(10, "1D %") if not movers.empty else movers),
+            (loss_col, "TOP 10 LOSERS", movers.nsmallest(10, "1D %") if not movers.empty else movers),
         ]:
             with col:
-                section_header("LEADERSHIP TAPE", title, f"基于 {breadth_scope} 看板覆盖样本的最近交易日排名。")
+                section_header("LEADERSHIP TAPE", title, f"Latest-session ranking across the {breadth_scope} coverage universe.")
                 styled_movers = frame.style.format({"Last": "${:,.2f}", "1D %": "{:+.2f}%"}, na_rep="—").map(
                     color_return, subset=["1D %"])
                 st.dataframe(styled_movers, use_container_width=True, hide_index=True, height=380)
@@ -2176,15 +2231,15 @@ with tab_market:
         ndx_movers = mover_frame(prices, NASDAQ_UNIVERSE)
         gain_col, loss_col = st.columns(2, gap="medium")
         for col, title, frame in [
-            (gain_col, "TOP 10 GAINERS · NDX 领涨", ndx_movers.nlargest(10, "1D %") if not ndx_movers.empty else ndx_movers),
-            (loss_col, "TOP 10 LOSERS · NDX 领跌", ndx_movers.nsmallest(10, "1D %") if not ndx_movers.empty else ndx_movers),
+            (gain_col, "TOP 10 GAINERS · NDX", ndx_movers.nlargest(10, "1D %") if not ndx_movers.empty else ndx_movers),
+            (loss_col, "TOP 10 LOSERS · NDX", ndx_movers.nsmallest(10, "1D %") if not ndx_movers.empty else ndx_movers),
         ]:
             with col:
-                section_header("NASDAQ LEADERSHIP", title, "按最近交易日涨跌幅排序；范围为本看板 Nasdaq-100 覆盖样本。")
+                section_header("NASDAQ LEADERSHIP", title, "Ranked by latest-session return across the dashboard's Nasdaq coverage universe.")
                 styled_ndx = frame.style.format({"Last":"${:,.2f}","1D %":"{:+.2f}%"},na_rep="—").map(
                     color_return,subset=["1D %"])
                 st.dataframe(styled_ndx,use_container_width=True,hide_index=True,height=405)
-        section_header("INDEX LEADERSHIP", "Nasdaq Core Holdings · Rebased 100", "核心权重股过去一年归一化走势。")
+        section_header("INDEX LEADERSHIP", "Nasdaq Core Holdings · Rebased 100", "One-year normalized performance of core index constituents.")
         ndx_fig = go.Figure()
         top_holdings = sorted(NASDAQ_UNIVERSE, key=lambda t: NASDAQ_UNIVERSE[t][2], reverse=True)[:10]
         for ticker in top_holdings:
@@ -2202,6 +2257,34 @@ with tab_market:
         st.plotly_chart(ndx_fig,use_container_width=True,config={"displaylogo":False})
 
     with matrix_tab:
+        section_header("CONSTITUENT BREADTH", "S&P 500 · % Above Moving Averages by GICS Sector",
+                       "Share of members closing above their 5/20/50/100/200-day SMA. One share class per company; members without a full window are excluded.")
+        if st.toggle("Load 500-stock breadth (downloads two years of prices, about a minute)", key="load_sector_breadth"):
+            try:
+                breadth_map = load_sp500_sector_map()
+                with st.spinner("Downloading constituent history…"):
+                    breadth_closes = load_sp500_history(sp500_symbols)
+            except Exception as exc:
+                breadth_map, breadth_closes = {}, pd.DataFrame()
+                st.warning(f"Constituent breadth unavailable: {type(exc).__name__}")
+            breadth_closes = breadth_closes.dropna(axis=1, how="all").sort_index()
+            if breadth_closes.empty:
+                st.warning("No constituent history was returned; breadth is not estimated.")
+            else:
+                breadth_closes = breadth_closes.ffill(limit=2)
+                breadth_table = ax.breadth_by_sector(breadth_closes, breadth_map)
+                pct_cols = [c for c in breadth_table.columns if c.endswith("(%)")]
+                st.dataframe(breadth_table.style.format({c: "{:.1f}" for c in pct_cols}, na_rep="—").map(lambda v: color_return(v - 50), subset=pct_cols),
+                             use_container_width=True, hide_index=True, height=460)
+                st.caption(f"As of {breadth_closes.index[-1]:%Y-%m-%d} · {breadth_closes.shape[1]} of {len(sp500_symbols)} companies returned data · green = at least half above.")
+                above_history = ax.pct_above_history(breadth_closes, 200)
+                if not above_history.empty:
+                    above_fig = go.Figure(go.Scatter(x=above_history.index, y=above_history, name="% above 200DMA", line=dict(color="#f0a13a", width=1.8),
+                                                     hovertemplate="%{x|%Y-%m-%d}<br>%{y:.1f}%<extra></extra>"))
+                    base_layout(above_fig, 320, "x unified")
+                    above_fig.add_hline(y=50, line_dash="dash", line_color="#718198")
+                    above_fig.update_yaxes(title="% above 200DMA", range=[0, 100], ticksuffix="%")
+                    st.plotly_chart(above_fig, use_container_width=True, config={"displaylogo": False})
         col_left, col_right = st.columns(2, gap="medium")
         rows = []
         for ticker, (en_name, cn_name, weight) in SECTORS.items():
@@ -2211,11 +2294,11 @@ with tab_market:
                          "Contribution (bp)":weight*day if np.isfinite(day) else np.nan})
         perf_df = pd.DataFrame(rows)
         with col_left:
-            section_header("SECTOR ATTRIBUTION", "Sector Performance & Contribution", "SPY 行业代理权重、跨周期收益与单日贡献；权重为静态近似值。")
+            section_header("SECTOR ATTRIBUTION", "Sector Performance & Contribution", "SPY sector proxy weights, multi-horizon returns and one-day contribution. Weights are static approximations.")
             styled = perf_df.style.format({"SPY Weight (%)":"{:.1f}","1D Return":"{:+.2f}%","1W Return":"{:+.2f}%","1M Return":"{:+.2f}%","YTD Return":"{:+.2f}%","Contribution (bp)":"{:+.2f}"}, na_rep="—").map(color_return, subset=["1D Return","1W Return","1M Return","YTD Return","Contribution (bp)"])
             st.dataframe(styled, use_container_width=True, hide_index=True, height=510)
         with col_right:
-            section_header("LONG-TERM REGIME", "200-Day MA Slope · 趋势雷达", "SMA200 最近 20 个交易日回归斜率，经当前 SMA200 归一化。")
+            section_header("LONG-TERM REGIME", "200-Day MA Slope", "Regression slope of the 200-day moving average over the latest 20 sessions, normalized by the current SMA200.")
             slope_rows=[]
             for ticker,(en_name,cn_name,_) in SECTORS.items():
                 slope=normalized_slope(prices[ticker]) if ticker in prices else np.nan
@@ -2245,7 +2328,7 @@ with tab_heat:
                                label_visibility="collapsed", key="heat_period")
     heat_universe = HEAT_UNIVERSE if heat_index == "S&P 500 CORE" else NASDAQ_UNIVERSE
     section_header("STOCK HEATMAP",f"{heat_index} · {heat_period} Change",
-                   "官方模式直接嵌入 TradingView Stock Heatmap；本地模式使用 yfinance 与 Plotly。")
+                   "Official mode embeds the TradingView Stock Heatmap; Quant Native uses yfinance and Plotly.")
     if heat_mode == "TradingView Official":
         tv_source="SPX500" if heat_index=="S&P 500 CORE" else "NASDAQ100"
         tv_color="change" if heat_period=="1D" else "Perf.1M"
@@ -2256,7 +2339,7 @@ with tab_heat:
         <script type="text/javascript" src="https://s3.tradingview.com/external-embedding/embed-widget-stock-heatmap.js" async>
         {{"dataSource":"{tv_source}","blockSize":"market_cap_basic","blockColor":"{tv_color}","grouping":"sector","locale":"en","colorTheme":"dark","hasTopBar":true,"isDataSetEnabled":true,"isZoomEnabled":true,"hasSymbolTooltip":true,"isMonoSize":false,"width":"100%","height":700}}
         </script></div>''',height=750,scrolling=False)
-        st.caption("TradingView 官方组件由 TradingView 直接提供行情和渲染；若网络策略拦截第三方脚本，请切换 Quant Native。")
+        st.caption("The official widget is priced and rendered directly by TradingView. Switch to Quant Native if third-party scripts are blocked.")
     else:
         rows=[]; periods=1 if heat_period=="1D" else 21
         for ticker,meta in heat_universe.items():
@@ -2267,7 +2350,7 @@ with tab_heat:
             else: company,group,weight=meta
             rows.append({"Group":group,"Ticker":ticker,"Company":company,"Market Weight":weight,"Return":ret,"Tile Text":f"{ret:+.2f}%"})
         heat_df=pd.DataFrame(rows)
-        if heat_df.empty: st.warning("热力图样本暂无有效数据。")
+        if heat_df.empty: st.warning("No valid observations are available for the heat-map universe.")
         else:
             floor=2.0 if heat_period=="1D" else 5.0; limit=max(floor,float(heat_df["Return"].abs().quantile(.92)))
             fig=px.treemap(heat_df,path=[px.Constant(heat_index),"Group","Ticker"],values="Market Weight",color="Return",
@@ -2279,7 +2362,7 @@ with tab_heat:
             fig.update_layout(margin=dict(l=2,r=2,t=10,b=2),coloraxis_colorbar=dict(title=f"{heat_period} %",thickness=11,len=.58,tickformat="+.1f"))
             st.plotly_chart(fig,use_container_width=True,config={"displaylogo":False})
 
-    section_header("TRADING PRESSURE",f"{heat_index} · 20D Secondary-Market Activity","仅衡量二级市场上涨/下跌日成交活跃度，不代表 ETF 申赎或一级市场资金流。")
+    section_header("TRADING PRESSURE",f"{heat_index} · 20D Secondary-Market Activity","Measures activity on up and down days only. It does not represent ETF creations, redemptions or primary-market flow.")
     try:
         flow_close,flow_volume=load_flow_data(tuple(heat_universe),"3mo")
     except Exception:
@@ -2293,7 +2376,7 @@ with tab_heat:
         else: company,group,weight=meta
         flow_rows.append({"Group":group,"Ticker":ticker,"Company":company,"Market Weight":weight,"Flow":score,"Flow Text":f"{score:+.1f}%"})
     flow_df=pd.DataFrame(flow_rows)
-    if flow_df.empty: st.warning("二级市场成交活跃度暂无有效数据。")
+    if flow_df.empty: st.warning("No valid secondary-market activity observations are available.")
     else:
         flow_limit=max(20.0,float(flow_df["Flow"].abs().quantile(.92)))
         flow_fig=px.treemap(flow_df,path=[px.Constant(f"{heat_index} ACTIVITY"),"Group","Ticker"],values="Market Weight",color="Flow",
@@ -2308,7 +2391,7 @@ with tab_heat:
 with tab_macro:
     col_left,col_right=st.columns(2,gap="medium")
     with col_left:
-        section_header("CROSS-ASSET TAPE","Commodities Monitor · 大宗资产跟踪","贵金属、能源、美元与久期资产的多周期收益面板。")
+        section_header("CROSS-ASSET TAPE","Commodities Monitor","Multi-horizon performance across precious metals, energy, the U.S. dollar and duration assets.")
         rows=[]
         for ticker,name in COMMODITIES.items():
             s=prices[ticker] if ticker in prices else pd.Series(dtype=float); clean=s.dropna()
@@ -2317,9 +2400,9 @@ with tab_macro:
         styled=df.style.format({"Last":"${:,.2f}","1D":"{:+.2f}%","1W":"{:+.2f}%","1M":"{:+.2f}%","3M":"{:+.2f}%","YTD":"{:+.2f}%"},na_rep="—").map(color_return,subset=["1D","1W","1M","3M","YTD"])
         st.dataframe(styled,use_container_width=True,hide_index=True,height=510)
     with col_right:
-        section_header("MEAN REVERSION RADAR","Rolling Z-Score · 多资产极值","GLD、TLT、QQQ 相对 SPY 的滚动标准分；±2σ 为统计极值区。")
+        section_header("MEAN REVERSION RADAR","Rolling Cross-Asset Z-Scores","Rolling standardized ratios of GLD, TLT and QQQ versus SPY; ±2σ marks statistical extremes.")
         fig=go.Figure()
-        for ticker,name in {"GLD":"黄金","TLT":"长债","QQQ":"科技股"}.items():
+        for ticker,name in {"GLD":"Gold","TLT":"Long Duration","QQQ":"Technology"}.items():
             if ticker not in prices: continue
             z=rolling_zscore(prices[ticker],prices["SPY"],z_window).tail(252)
             if z.empty: continue
@@ -2332,15 +2415,15 @@ with tab_macro:
         st.plotly_chart(fig,use_container_width=True,config={"displaylogo":False})
 
 with tab_technical:
-    section_header("TECHNICALS", "Relative Strength · MA Regime · Z-Score", "蓝线为相对强度比率；低于两条均线进入潜伏观察区，高于两条均线结合 Z-Score 判断持有或过热。")
+    section_header("TECHNICALS", "Relative Strength · MA Regime · Z-Score", "The blue line is the relative-strength ratio. Below both averages indicates a watch zone; above both uses Z-score to distinguish hold from overheat.")
     control_1, control_2, control_3, control_4 = st.columns([1.2,1,1,1])
     with control_1:
         preset = st.selectbox("Preset", ["CUSTOM","XLE / SPY","XLK / SPY","SMH / SPY","GDX / GLD","TLT / SPY"], key="rs_preset")
     preset_pair = preset.replace(" ", "").split("/") if preset != "CUSTOM" else None
     with control_2:
-        numerator_input = st.text_input("Numerator · 分子", value=preset_pair[0] if preset_pair else "XLE", key=f"rs_num_{preset}")
+        numerator_input = st.text_input("Numerator", value=preset_pair[0] if preset_pair else "XLE", key=f"rs_num_{preset}")
     with control_3:
-        denominator_input = st.text_input("Denominator · 分母", value=preset_pair[1] if preset_pair else "SPY", key=f"rs_den_{preset}")
+        denominator_input = st.text_input("Denominator", value=preset_pair[1] if preset_pair else "SPY", key=f"rs_den_{preset}")
     with control_4:
         technical_period = st.selectbox("History",list(PERIOD_BARS),index=4,key="rs_period")
     numerator = "".join(c for c in numerator_input.upper().strip().replace(".", "-") if c.isalnum() or c in "-^=")[:15]
@@ -2352,18 +2435,18 @@ with tab_technical:
             requested=list(dict.fromkeys([numerator,denominator,"SPY","QQQ"]))
             ratio_data=load_custom_prices(tuple(requested),"max")
         except Exception as exc:
-            st.warning(f"自定义相对强度数据下载失败：{exc}")
+            st.warning(f"Relative-strength download failed: {exc}")
     pair_ok = (numerator in ratio_data and denominator in ratio_data and
                not ratio_data[numerator].dropna().empty and not ratio_data[denominator].dropna().empty)
     if not pair_ok:
-        st.warning("请输入 Yahoo Finance 可识别的分子与分母代码。")
+        st.warning("Enter numerator and denominator symbols recognized by Yahoo Finance.")
     else:
         ratio_frame, ratio_stats = relative_signal(ratio_data[numerator],ratio_data[denominator])
         if ratio_frame.empty:
-            st.warning("有效共同交易历史不足 200 日，无法完成 60/200 日均线分析。")
+            st.warning("Fewer than 200 common sessions; the 60/200-day regime cannot be calculated.")
         else:
             stat_cols = st.columns(5)
-            stat_cols[0].metric("REGIME / 状态",str(ratio_stats["state"]),delta_color="off")
+            stat_cols[0].metric("REGIME",str(ratio_stats["state"]),delta_color="off")
             stat_cols[1].metric("RATIO",f"{ratio_stats['ratio']:.5f}",delta_color="off")
             stat_cols[2].metric("Z-SCORE",f"{ratio_stats['zscore']:+.2f}σ",delta_color="off")
             stat_cols[3].metric("VS 60MA",f"{ratio_stats['vs_ma60']:+.2f}%")
@@ -2372,7 +2455,7 @@ with tab_technical:
             active_ratio=display_window(ratio_frame,technical_period)
             plot_ratio=display_with_preroll(ratio_frame,technical_period)
             technical_fig = make_subplots(rows=2,cols=1,shared_xaxes=True,vertical_spacing=.08,row_heights=[.68,.32])
-            technical_fig.add_trace(go.Scatter(x=plot_ratio.index,y=plot_ratio["ratio"],name="Ratio · 蓝线",
+            technical_fig.add_trace(go.Scatter(x=plot_ratio.index,y=plot_ratio["ratio"],name="Relative Ratio",
                 line=dict(color="#4f86d9",width=2)),row=1,col=1)
             technical_fig.add_trace(go.Scatter(x=plot_ratio.index,y=plot_ratio["ma60"],name="60MA",
                 line=dict(color="#e56f24",width=1.7)),row=1,col=1)
@@ -2396,7 +2479,7 @@ with tab_technical:
 
             anchor_col,readout_col=st.columns([1.25,.75],gap="medium")
             with anchor_col:
-                section_header("ANCHOR COMPARISON", "SPY / QQQ Anchored Performance", "分子、分母、SPY 与 QQQ 在所选有效周期起点统一锚定为 100。")
+                section_header("ANCHOR COMPARISON", "SPY / QQQ Anchored Performance", "Numerator, denominator, SPY and QQQ are rebased to 100 at the start of the selected valid window.")
                 anchor_fig=go.Figure(); anchor_colors={numerator:"#4f86d9",denominator:"#e56f24","SPY":"#e8edf4","QQQ":"#a78bfa"}
                 for ticker in dict.fromkeys([numerator,denominator,"SPY","QQQ"]):
                     if ticker not in ratio_data: continue
@@ -2410,26 +2493,26 @@ with tab_technical:
                 st.plotly_chart(anchor_fig,use_container_width=True,config={"displaylogo":False})
             with readout_col:
                 sentiment,drivers,sentiment_score=market_sentiment(prices)
-                section_header("RISK APPETITE", "Cross-Asset Market State", "使用科技/小盘/信用与黄金/长债/VIX 相对趋势判断。")
+                section_header("RISK APPETITE", "Cross-Asset Market State", "Classified from the relative trends of technology, small caps and credit versus gold, duration and volatility.")
                 state_color="#31d6a0" if sentiment_score>=3 else ("#ff5874" if sentiment_score<=-3 else "#e8bd55")
                 st.markdown(f"""<div style="border:1px solid #24354d;background:#0a111c;padding:16px;border-radius:4px;line-height:1.7;color:#aebdd0;min-height:285px">
                 <div style="font-size:1.15rem;font-weight:750;color:{state_color}">{sentiment}</div>
-                <div style="margin-top:8px">当前 {numerator}/{denominator}：<b>{ratio_stats['state']}</b>，相对60MA {ratio_stats['vs_ma60']:+.2f}%，相对200MA {ratio_stats['vs_ma200']:+.2f}%。</div>
-                <div style="margin-top:8px;color:#8191a6">驱动：{drivers or '数据不足'}</div>
-                <div style="margin-top:8px;color:#65768d">分数 {sentiment_score:+d}；正值偏风险偏好，负值偏避险。锚定曲线用于横向比较，不代表绝对估值。</div></div>""",unsafe_allow_html=True)
+                <div style="margin-top:8px">Current {numerator}/{denominator}: <b>{ratio_stats['state']}</b>; vs 60MA {ratio_stats['vs_ma60']:+.2f}%, vs 200MA {ratio_stats['vs_ma200']:+.2f}%.</div>
+                <div style="margin-top:8px;color:#8191a6">Drivers: {drivers or 'Insufficient data'}</div>
+                <div style="margin-top:8px;color:#65768d">Score {sentiment_score:+d}; positive favors risk appetite, negative favors defense. Anchored curves support comparison and are not valuation measures.</div></div>""",unsafe_allow_html=True)
 
     st.divider()
     slope_head,slope_control,slope_range=st.columns([4.2,1.25,1.0],vertical_alignment="bottom")
     with slope_head:
-        section_header("SMA SLOPES","均線斜率動能儀 · SMA Slopes",
-            "完整歷史先計算 20/50/200DMA；斜率 = (MA 今日 − MA 五日前) / (5 × MA 五日前) × 100%，單位 %/交易日。")
+        section_header("SMA SLOPES","Moving-Average Slope Momentum",
+            "Calculated on full history: slope = (MA today − MA five sessions ago) / (5 × prior MA) × 100%, in percent per trading day.")
     with slope_control:
-        slope_choice=st.selectbox("Slope Ticker",["QQQ","SPY","SMH","SOXX","IWM","自訂代碼"],key="sma_slope_ticker")
+        slope_choice=st.selectbox("Slope Ticker",["QQQ","SPY","SMH","SOXX","IWM","Custom"],key="sma_slope_ticker")
     with slope_range:
         slope_period=st.selectbox("Chart Range",["6M","1Y","3Y","5Y","MAX"],index=2,key="sma_slope_range")
     slope_ticker=slope_choice
-    if slope_choice=="自訂代碼":
-        slope_ticker="".join(ch for ch in st.text_input("自訂均線標的",value="KWEB",key="sma_slope_custom").upper().strip().replace(".","-")
+    if slope_choice=="Custom":
+        slope_ticker="".join(ch for ch in st.text_input("Custom slope ticker",value="KWEB",key="sma_slope_custom").upper().strip().replace(".","-")
                              if ch.isalnum() or ch in "-^=")[:15]
     slope_close=prices[slope_ticker].dropna() if slope_ticker in prices else pd.Series(dtype=float)
     if slope_ticker:
@@ -2441,19 +2524,19 @@ with tab_technical:
         except Exception:
             pass
     if len(slope_close)<205:
-        st.info(f"{slope_ticker or '標的'} 有效收盤價不足 205 個交易日，暫無法計算 200DMA 的 5 日斜率。")
+        st.info(f"{slope_ticker or 'Symbol'} has fewer than 205 valid closes; the five-day slope of the 200DMA is unavailable.")
     else:
         slope_panel=cached_sma_slope_panel(slope_close)
         slope_stats=slope_statistics(slope_panel)
         slope_state=slope_regime(slope_panel)
         if slope_state=="BULLISH_DIP":
-            st.success("🟢 趨勢多頭洗盤（長期均線仍向上、短期均線回落；Dip 觀察候選，非確定買點）")
+            st.success("🟢 BULLISH DIP: the long-term average is still rising while the short-term slope pulls back. Watchlist condition, not a guaranteed entry.")
         elif slope_state=="SYSTEMIC_BREAK":
-            st.error("🚨 系統級趨勢破位（20/50/200DMA 斜率全負；研究風控標記：暫停新增槓桿多頭）")
+            st.error("🚨 SYSTEMIC TREND BREAK: 20/50/200DMA slopes are all negative. Research risk flag: suspend new leveraged-long exposure.")
         elif slope_state=="INSUFFICIENT":
-            st.info("三條均線的斜率尚未全部形成。")
+            st.info("All three moving-average slopes have not formed yet.")
         else:
-            st.info("⚪ 混合斜率狀態：尚未符合多頭洗盤或三線同步轉負規則。")
+            st.info("⚪ Mixed slope regime: neither the bullish-dip nor all-negative rule is active.")
         slope_plot=display_window(slope_panel,slope_period)
         slope_fig=go.Figure()
         for window,color in ((20,"#4f86d9"),(50,"#e56f24"),(200,"#ff5874")):
@@ -2470,18 +2553,18 @@ with tab_technical:
             "Std":"{:.4f}%","Min":"{:+.4f}%","Max":"{:+.4f}%",
             "% days negative":"{:.1f}%"},na_rep="—").map(color_return,subset=["Current","Mean","Min","Max"]),
             use_container_width=True,hide_index=True,height=155)
-        st.caption(f"歷史分佈按 {slope_ticker} 全部有效資料計算，非只按圖表視窗；截至 {slope_panel.index[-1]:%Y-%m-%d}。斜率狀態是研究警報，不預測崩盤，也不控制真實交易權限。")
+        st.caption(f"Distribution statistics use all valid {slope_ticker} history, not only the visible window, through {slope_panel.index[-1]:%Y-%m-%d}. The regime is a research alert, not a crash forecast or trading control.")
 
     st.divider()
     beta_head,beta_control=st.columns([4.2,1.15],vertical_alignment="bottom")
     with beta_head:
-        section_header("BETA ATTRIBUTION","特異性 Beta 收益歸因器 · 1D Return Decomposition",
-            "以 SPY 為單一市場因子；最近 252 個共同交易日估計 Beta，當日收益拆為 Beta × SPY 漲跌與剩餘殘差。")
+        section_header("BETA ATTRIBUTION","CAPM Return Decomposition",
+            "Uses SPY as the single market factor. Beta is estimated from 252 common sessions; the latest return is decomposed into Beta × SPY return and the remaining residual.")
     with beta_control:
-        beta_choice=st.selectbox("Target Ticker",["SMH","KWEB","BABA","SOXX","QQQ","NVDA","自訂代碼"],key="beta_target")
+        beta_choice=st.selectbox("Target Ticker",["SMH","KWEB","BABA","SOXX","QQQ","NVDA","Custom"],key="beta_target")
     beta_ticker=beta_choice
-    if beta_choice=="自訂代碼":
-        beta_ticker="".join(ch for ch in st.text_input("自訂歸因標的",value="TSM",key="beta_custom").upper().strip().replace(".","-")
+    if beta_choice=="Custom":
+        beta_ticker="".join(ch for ch in st.text_input("Custom attribution ticker",value="TSM",key="beta_custom").upper().strip().replace(".","-")
                              if ch.isalnum() or ch in "-^=")[:15]
     beta_target=prices[beta_ticker].dropna() if beta_ticker in prices else pd.Series(dtype=float)
     if beta_ticker and len(beta_target)<253:
@@ -2493,13 +2576,13 @@ with tab_technical:
     beta_result=(cached_beta_decomposition(beta_target,prices["SPY"].dropna())
                  if beta_ticker and beta_ticker!="SPY" and not beta_target.empty else None)
     if beta_ticker=="SPY":
-        st.info("目標與市場基準同為 SPY；請選擇其他標的來觀察特異性殘差。")
+        st.info("Target and benchmark are both SPY. Select another symbol to inspect the specific residual.")
     elif beta_result is None:
-        st.info(f"{beta_ticker or '標的'} 與 SPY 尚無 252 個有效共同日回報，或基準波動為零；暫不顯示歸因。")
+        st.info(f"{beta_ticker or 'Target'} does not have 252 valid common returns with SPY, or benchmark volatility is zero.")
     else:
         latest_spy_session=prices["SPY"].dropna().index[-1]
         if beta_result["asof"]<latest_spy_session:
-            st.warning(f"{beta_ticker} 最近共同有效收盤日為 {beta_result['asof']:%Y-%m-%d}，落後於 SPY；以下是該日歸因，不是今日信號。")
+            st.warning(f"The latest common close for {beta_ticker} is {beta_result['asof']:%Y-%m-%d}, behind SPY. The attribution is for that date, not today.")
         beta_cards=st.columns(4)
         beta_cards[0].metric("TARGET 1D",f"{beta_result['target_1d']:+.2f}%")
         beta_cards[1].metric("SPY 1D",f"{beta_result['market_1d']:+.2f}%")
@@ -2508,10 +2591,10 @@ with tab_technical:
         attribution_fig=go.Figure()
         for name,value,color in (("Explained by SPY × Beta",beta_result["explained_pp"],"#4f86d9"),
                                  ("Specific Remainder",beta_result["specific_pp"],"#f0a13a")):
-            attribution_fig.add_trace(go.Bar(x=[value],y=["當日收益"],orientation="h",name=name,
+            attribution_fig.add_trace(go.Bar(x=[value],y=["Latest Return"],orientation="h",name=name,
                 marker_color=color,text=[f"{value:+.2f} pp"],textposition="auto",
                 hovertemplate=f"<b>{name}</b><br>%{{x:+.3f}} percentage points<extra></extra>"))
-        attribution_fig.add_trace(go.Scatter(x=[beta_result["target_1d"]],y=["當日收益"],mode="markers",
+        attribution_fig.add_trace(go.Scatter(x=[beta_result["target_1d"]],y=["Latest Return"],mode="markers",
             name=f"Target total {beta_result['target_1d']:+.2f}%",marker=dict(color="#f4f6fb",size=13,symbol="diamond"),
             hovertemplate="Target total %{x:+.3f}%<extra></extra>"))
         base_layout(attribution_fig,295,"closest")
@@ -2520,9 +2603,9 @@ with tab_technical:
         attribution_fig.update_xaxes(title="Return contribution · percentage points",ticksuffix=" pp")
         attribution_fig.update_yaxes(title=None)
         st.plotly_chart(attribution_fig,use_container_width=True,config={"displaylogo":False})
-        st.caption(f"恆等式：{beta_result['explained_pp']:+.2f} pp（市場） + {beta_result['specific_pp']:+.2f} pp（殘差） = {beta_result['target_1d']:+.2f}%（{beta_ticker} 當日）。殘差包含產業、匯率與個股等未建模因素；不是經風險調整後的 CAPM Alpha 或事件因果證明。")
+        st.caption(f"Identity: {beta_result['explained_pp']:+.2f} pp market contribution + {beta_result['specific_pp']:+.2f} pp residual = {beta_result['target_1d']:+.2f}% for {beta_ticker}. The residual includes unmodeled industry, currency and security-specific effects; it is not risk-adjusted CAPM alpha or causal proof.")
 
-    section_header("REGIME SCANNER", "Bottoming & Overheat Scanner · 见底与过热扫描", "规则：蓝线低于 60/200MA 为潜伏观察；Z≤−1.5 且 MACD 柱回升为见底候选；蓝线高于两线为持有，Z≥+2 为过热减仓。")
+    section_header("REGIME SCANNER", "Bottoming & Overheat Scanner", "Below the 60/200-day averages enters the watch zone; Z≤−1.5 with a rising MACD histogram flags a bottoming candidate; above both is hold, and Z≥+2 is overheated.")
     scan_candidates = list(dict.fromkeys(list(SECTORS) + ["SMH","GLD","SLV","TLT","USO","CPER","QQQ","IWM"]
                                      + sorted(NASDAQ_UNIVERSE,key=lambda t:NASDAQ_UNIVERSE[t][2],reverse=True)[:15]))
     scan_rows=[]
@@ -2530,23 +2613,23 @@ with tab_technical:
         if ticker not in prices or ticker == "SPY":
             continue
         _, stats = relative_signal(prices[ticker],prices["SPY"])
-        if stats.get("state") == "数据不足":
+        if stats.get("state") == "Insufficient data":
             continue
         scan_rows.append({"Ticker":ticker,"State":stats["state"],"Z-Score":stats["zscore"],
                           "vs 60MA %":stats["vs_ma60"],"vs 200MA %":stats["vs_ma200"],"MACD Hist":stats["macd_hist"]})
     scan_df=pd.DataFrame(scan_rows)
     bottom_col,hot_col=st.columns(2,gap="medium")
     with bottom_col:
-        section_header("BOTTOM WATCH", "潜伏 / 见底候选", "相对强度蓝线位于两条均线下方，按 Z-Score 从低到高排列。")
-        bottom=scan_df[scan_df["State"].astype(str).str.contains("潜伏")].sort_values("Z-Score").head(12) if not scan_df.empty else scan_df
+        section_header("BOTTOM WATCH", "Early Watch / Bottoming Candidates", "Relative strength is below both averages, ranked from lowest to highest Z-score.")
+        bottom=scan_df[scan_df["State"].astype(str).str.contains("Early watch")].sort_values("Z-Score").head(12) if not scan_df.empty else scan_df
         st.dataframe(bottom.style.format({"Z-Score":"{:+.2f}","vs 60MA %":"{:+.2f}%","vs 200MA %":"{:+.2f}%","MACD Hist":"{:+.5f}"},na_rep="—").map(color_return,subset=["Z-Score","vs 60MA %","vs 200MA %"]),use_container_width=True,hide_index=True,height=320)
     with hot_col:
-        section_header("HOLD / TRIM", "强势持有 / 过热减仓", "蓝线位于两条均线之上；优先显示 Z-Score 最高标的。")
-        hot=scan_df[scan_df["State"].astype(str).str.contains("持有|过热",regex=True)].sort_values("Z-Score",ascending=False).head(12) if not scan_df.empty else scan_df
+        section_header("HOLD / TRIM", "Strong Hold / Overheat Trim", "Relative strength is above both averages, with the highest Z-scores shown first.")
+        hot=scan_df[scan_df["State"].astype(str).str.contains("Hold|Overheated",regex=True)].sort_values("Z-Score",ascending=False).head(12) if not scan_df.empty else scan_df
         st.dataframe(hot.style.format({"Z-Score":"{:+.2f}","vs 60MA %":"{:+.2f}%","vs 200MA %":"{:+.2f}%","MACD Hist":"{:+.5f}"},na_rep="—").map(color_return,subset=["Z-Score","vs 60MA %","vs 200MA %"]),use_container_width=True,hide_index=True,height=320)
 
     st.divider()
-    section_header("SINGLE-TICKER TECHNICALS", "单一标的技术分析", "输入任意 Yahoo Finance 代码，自动抓取价格并绘制 20/50/200MA 与滚动 Z-Score。")
+    section_header("SINGLE-TICKER TECHNICALS", "Single-Security Technical Analysis", "Enter any Yahoo Finance symbol to render price, 20/50/200-day moving averages and rolling Z-score.")
     single_col_1,single_col_2,_=st.columns([1,1,4])
     with single_col_1:
         single_input=st.text_input("Ticker",value="QQQ",key="single_ticker")
@@ -2561,9 +2644,9 @@ with tab_technical:
             else:
                 single_data=load_custom_prices((single_ticker,),"max")
         except Exception as exc:
-            st.warning(f"单标的数据下载失败：{exc}")
+            st.warning(f"Single-symbol download failed: {exc}")
     if single_ticker not in single_data or single_data[single_ticker].dropna().empty:
-        st.warning("该代码没有返回有效价格数据。")
+        st.warning("No valid price history was returned for this symbol.")
     else:
         s=single_data[single_ticker].dropna()
         sma20=s.rolling(20,min_periods=20).mean(); sma50=s.rolling(50,min_periods=50).mean(); sma200=s.rolling(200,min_periods=200).mean()
@@ -2578,51 +2661,61 @@ with tab_technical:
         single_stats[2].metric("PRICE Z-SCORE",format_num(latest_z,"σ"))
         single_stats[3].metric("200MA SLOPE",format_num(slope,"% / day"))
 
-        continuation={"detected":False,"reason":"OHLCV 数据暂不可用。"}
+        with st.expander("40-day forward return by Z-score band"):
+            band_sample=st.radio("Sample",["Last 2,800 sessions","Full history"],horizontal=True,key="band_sample",label_visibility="collapsed")
+            try:
+                band_close=load_split_adjusted_close(single_ticker)
+            except Exception:
+                band_close=pd.Series(dtype=float)
+            if band_sample.startswith("Last"):
+                band_close=band_close.tail(2800)
+            band_table,band_info=ax.forward_return_by_band(band_close,horizon=40)
+            if not band_info["sessions"]:
+                st.info("At least 240 sessions of history are required for this table.")
+            else:
+                st.caption(f"{band_info['start']:%Y-%m-%d} → {band_info['end']:%Y-%m-%d} · {band_info['sessions']} entry sessions · latest Z {band_info['latest_z']:+.2f}. "
+                           "Z = (price − 200DMA) ÷ 60-day std of price, on split-adjusted closes without dividend adjustment (differs from the 120-day Z above). "
+                           "Dates are entry sessions with a complete 40-day outcome. Overlapping windows; a description of the past, not a forecast.")
+                st.dataframe(band_table.style.format({"Mean Return %":"{:+.2f}","Median Return %":"{:+.2f}","Up Probability %":"{:.1f}"},na_rep="—").map(
+                    color_return,subset=["Mean Return %","Median Return %"]),use_container_width=True,hide_index=True,height=355)
+
+        continuation={"detected":False,"reason":"OHLCV history is currently unavailable."}
         try:
             continuation_panel=load_ohlcv((single_ticker,),"1y")
             if not continuation_panel.empty and single_ticker in continuation_panel.columns.get_level_values(0):
                 continuation=continuation_price_diagnostics(continuation_panel[single_ticker])
         except Exception as exc:
-            continuation={"detected":False,"reason":f"延续度诊断数据抓取失败：{exc}"}
+            continuation={"detected":False,"reason":f"Continuation diagnostics failed: {exc}"}
 
-        oi_carry={"passed":None,"label":"⚪ OI 净增待确认","detail":"未触发突破诊断，暂不抓取期权链"}
         if continuation.get("detected"):
-            try:
-                continuation_chain,continuation_spot=load_option_snapshot(single_ticker,8)
-                oi_carry=continuation_option_oi_carry(single_ticker,continuation_chain,continuation_spot)
-            except Exception as exc:
-                oi_carry={"passed":None,"label":"⚪ OI 数据不可用","detail":f"期权链抓取失败：{exc}"}
-
             continuation_score=sum([
                 bool(continuation.get("avwap_pass")),bool(continuation.get("dryup_pass")),
-                bool(continuation.get("ema_pass")),oi_carry.get("passed") is True,
+                bool(continuation.get("ema_pass")),
             ])
             if not continuation.get("avwap_pass"):
-                continuation_badge="❄️ 假突破失效（放弃观察）"; continuation_class="continuation-red"
+                continuation_badge="❄️ FAILED BREAKOUT · BELOW INSTITUTIONAL COST"; continuation_class="continuation-red"
             elif continuation_score>=3:
-                continuation_badge="🔥 强趋势二次蓄势（胜率高，关注箱体突破）"; continuation_class="continuation-gold"
+                continuation_badge="🔥 HIGH-CONVICTION CONTINUATION SETUP"; continuation_class="continuation-gold"
             else:
-                continuation_badge="🔎 突破后整理观察（等待更多共振）"; continuation_class="continuation-watch"
-            dryup_text=f"{continuation['dryup']:.2f}×" if np.isfinite(continuation.get("dryup",np.nan)) else "等待样本"
+                continuation_badge="🔎 POST-BREAKOUT CONSOLIDATION · MONITOR"; continuation_class="continuation-watch"
+            dryup_text=f"{continuation['dryup']:.2f}×" if np.isfinite(continuation.get("dryup",np.nan)) else "Awaiting sample"
             ema_text=f"{continuation['ema_distance']:.2f}%" if np.isfinite(continuation.get("ema_distance",np.nan)) else "N/A"
             avwap_gap=(continuation["price"]/continuation["avwap"]-1)*100 if continuation.get("avwap") else np.nan
             st.markdown(f"""
             <div class="continuation-panel">
               <div class="continuation-head">
-                <div><span class="continuation-title">CONTINUATION FILTER · 个股异动与突破延续度</span><br><span class="continuation-badge {continuation_class}">{continuation_badge}</span></div>
-                <div class="continuation-meta">SCORE {continuation_score}/4 · ANCHOR {continuation['anchor']:%Y-%m-%d} · +{continuation['breakout_return']:.2f}% · RVOL {continuation['breakout_rvol']:.2f}× · {continuation['days_since']} BARS AGO</div>
+                <div><span class="continuation-title">CONTINUATION FILTER · BREAKOUT QUALITY</span><br><span class="continuation-badge {continuation_class}">{continuation_badge}</span></div>
+                <div class="continuation-meta">SCORE {continuation_score}/3 · ANCHOR {continuation['anchor']:%Y-%m-%d} · +{continuation['breakout_return']:.2f}% · RVOL {continuation['breakout_rvol']:.2f}× · {continuation['days_since']} BARS AGO</div>
               </div>
               <div class="continuation-grid">
                 <div class="continuation-item"><div class="continuation-label">01 · ANCHORED VWAP</div><div class="continuation-value">${continuation['avwap']:,.2f} · {avwap_gap:+.2f}%</div><div class="continuation-note">{continuation['avwap_label']}</div></div>
                 <div class="continuation-item"><div class="continuation-label">02 · VOLUME DRY-UP</div><div class="continuation-value">{dryup_text}</div><div class="continuation-note">{continuation['dryup_label']}</div></div>
                 <div class="continuation-item"><div class="continuation-label">03 · EMA20 CONVERGENCE</div><div class="continuation-value">{ema_text}</div><div class="continuation-note">{continuation['ema_label']}</div></div>
-                <div class="continuation-item"><div class="continuation-label">04 · OPTIONS OI CARRY</div><div class="continuation-value">CROSS-DAY CHECK</div><div class="continuation-note">{oi_carry['label']} · {oi_carry['detail']}</div></div>
               </div>
             </div>
             """,unsafe_allow_html=True)
         else:
-            st.info(f"CONTINUATION FILTER · {continuation.get('reason','当前未触发放量突破条件')}")
+            st.info(f"CONTINUATION FILTER · {continuation.get('reason','No qualifying high-volume breakout in the lookback window.')}")
 
         single_full=pd.DataFrame({"price":s,"sma20":sma20,"sma50":sma50,"sma200":sma200,"zscore":price_z})
         single_full["avwap"]=np.nan
@@ -2651,13 +2744,197 @@ with tab_technical:
         single_fig.update_layout(title=dict(text=f"{single_ticker} · Price / Moving Averages / Z-Score",font=dict(size=12,color="#f0a13a")))
         single_fig.update_yaxes(title="Price",row=1,col=1); single_fig.update_yaxes(title="Z",row=2,col=1)
         st.plotly_chart(single_fig,use_container_width=True,config={"displaylogo":False})
-    st.caption("信号是基于相对强度、均线和统计偏离的研究分类，不是确定性底部预测，也不构成投资建议。")
+
+        st.divider()
+        section_header("MULTI-TIMEFRAME TECHNICALS","Multi-Timeframe Indicator Workbench",
+            "Bollinger Bands / anchored VWAP / SSL Hybrid / HA Trend / ADX-DI. Click legend items to hide; double-click to isolate a layer.")
+        tf_col,bars_col=st.columns([1,1])
+        with tf_col:
+            technical_tf=st.selectbox("Candlestick timeframe",list(TIMEFRAME_SOURCE),index=6,key="technical_candle_tf",
+                format_func=lambda value:{"1MO":"Monthly","1Y":"Yearly"}.get(value,value))
+        with bars_col:
+            chart_bars=st.selectbox("Visible bars",[120,240,480,"All"],index=1,key="technical_chart_bars")
+        layer_cols=st.columns(6)
+        show_candles=layer_cols[0].toggle("Candles",value=True,key="tech_show_candles")
+        show_bb=layer_cols[1].toggle("Bollinger",value=True,key="tech_show_bb")
+        show_vwap=layer_cols[2].toggle("VWAP",value=True,key="tech_show_vwap")
+        show_ssl=layer_cols[3].toggle("SSL",value=True,key="tech_show_ssl")
+        show_trend=layer_cols[4].toggle("HA Trend",value=True,key="tech_show_trend")
+        show_adx=layer_cols[5].toggle("ADX / DI",value=True,key="tech_show_adx")
+        pattern_col,band_col=st.columns([1,2])
+        show_patterns=pattern_col.toggle("Candlestick patterns",value=False,key="tech_show_patterns")
+        selected_bands=band_col.multiselect("Bollinger levels",[1,2,3],default=[1,2],key="tech_bb_layers")
+
+        with st.expander("⚙ Indicator Parameters",expanded=False):
+            bb_tab,vwap_tab,ssl_tab,trend_tab,adx_tab=st.tabs(["BB","VWAP","SSL Hybrid","HA Trend","ADX / DI"])
+            with bb_tab:
+                bb_col=st.columns(4)
+                bb_length=bb_col[0].number_input("BB length",min_value=2,max_value=200,value=20,key="tech_bb_length")
+                bb_multipliers=[bb_col[i].number_input(f"Level {i} standard deviations",min_value=.1,max_value=10.0,
+                    value=float(i),step=.1,key=f"tech_bb_mult_{i}") for i in (1,2,3)]
+            with vwap_tab:
+                vw_col=st.columns(3)
+                default_anchor=("Session" if technical_tf in ("1M","5M","15M","30M","1H","4H")
+                    else "Month" if technical_tf=="1W" else "Year" if technical_tf=="1MO"
+                    else "All" if technical_tf=="1Y" else "Week")
+                vwap_anchors=["Session","Week","Month","Quarter","Year","All"]
+                vwap_anchor=vw_col[0].selectbox("Anchor period",vwap_anchors,
+                    index=vwap_anchors.index(default_anchor),key="tech_vwap_anchor")
+                vwap_band=vw_col[1].number_input("VWAP σ multiplier",min_value=.1,max_value=5.0,value=1.0,step=.1,key="tech_vwap_band")
+                show_vwap_band=vw_col[2].toggle("Show VWAP bands",value=False,key="tech_vwap_band_show")
+            with ssl_tab:
+                ssl_col=st.columns(4)
+                ssl_ma_types=["HMA","JMA","EMA","SMA","WMA","DEMA","TEMA","VWMA"]
+                ssl_base_type=ssl_col[0].selectbox("Baseline MA",ssl_ma_types,key="tech_ssl_base_type")
+                ssl_base_length=ssl_col[1].number_input("Baseline length",min_value=2,max_value=200,value=60,key="tech_ssl_base_len")
+                ssl2_type=ssl_col[2].selectbox("SSL2 MA",ssl_ma_types,index=1,key="tech_ssl2_type")
+                ssl2_length=ssl_col[3].number_input("SSL2 length",min_value=2,max_value=100,value=5,key="tech_ssl2_len")
+                ssl_col2=st.columns(4)
+                ssl_exit_type=ssl_col2[0].selectbox("Exit MA",ssl_ma_types,key="tech_ssl_exit_type")
+                ssl_exit_length=ssl_col2[1].number_input("Exit length",min_value=2,max_value=100,value=15,key="tech_ssl_exit_len")
+                ssl_channel=ssl_col2[2].number_input("Channel multiplier",min_value=0.0,max_value=5.0,value=.2,step=.05,key="tech_ssl_channel")
+                ssl_atr_length=ssl_col2[3].number_input("ATR length",min_value=2,max_value=100,value=14,key="tech_ssl_atr_len")
+                jma_col=st.columns(2)
+                ssl_jma_phase=jma_col[0].number_input("JMA Phase",min_value=-100,max_value=100,value=3,key="tech_jma_phase")
+                ssl_jma_power=jma_col[1].number_input("JMA Power",min_value=1,max_value=10,value=1,key="tech_jma_power")
+                ssl_criterion=jma_col[0].number_input("Continuation ATR factor",min_value=.1,max_value=3.0,value=.9,step=.1,key="tech_ssl_atr_criterion")
+                show_ssl_signals=jma_col[1].toggle("Show SSL continuation / exit markers",value=False,key="tech_ssl_signals")
+                ssl_layers=st.multiselect("SSL layers",["Baseline","Channel","SSL1","SSL2","Exit"],
+                    default=["Baseline","Channel","SSL2"],key="tech_ssl_layers")
+            with trend_tab:
+                trend_col=st.columns(4)
+                trend_type=trend_col[0].selectbox("HA smoothing MA",["EMA","HMA","ALMA","SMA","SWMA","WMA","VWMA","ZLEMA"],key="tech_trend_type")
+                trend_length=trend_col[1].number_input("Trend length",min_value=1,max_value=200,value=9,key="tech_trend_len")
+                alma_offset=trend_col[2].number_input("ALMA offset",min_value=0.0,max_value=1.0,value=.85,step=.05,key="tech_alma_offset")
+                alma_sigma=trend_col[3].number_input("ALMA σ",min_value=1.0,max_value=20.0,value=6.0,step=.5,key="tech_alma_sigma")
+                show_trend_range=st.toggle("Show HA high / low rails",value=False,key="tech_trend_range")
+            with adx_tab:
+                adx_col=st.columns(2)
+                adx_length=adx_col[0].number_input("ADX / DI length",min_value=2,max_value=100,value=14,key="tech_adx_len")
+                adx_threshold=adx_col[1].number_input("Trend threshold",min_value=1.0,max_value=80.0,value=22.0,step=1.0,key="tech_adx_threshold")
+
+        try:
+            candle_history=load_technical_ohlcv(single_ticker,technical_tf)
+        except Exception as exc:
+            candle_history=pd.DataFrame()
+            st.warning(f"{single_ticker} {technical_tf} OHLCV download failed: {exc}")
+        if candle_history.empty:
+            st.info("No candles are available for this timeframe. Intraday views use only history permitted by the provider and never substitute daily bars.")
+        else:
+            candle_history=candle_history.dropna(subset=["Open","High","Low","Close"])
+            chart_slice=candle_history if chart_bars=="All" else candle_history.tail(int(chart_bars))
+            indicator_min=max(bb_length,ssl_base_length,ssl_exit_length,adx_length*2)
+            if len(candle_history)<indicator_min:
+                st.caption(f"Only {len(candle_history)} bars are available; approximately {indicator_min} are required to warm up the longest indicator. Unformed series remain blank.")
+            bb_levels={level:bollinger_bands(candle_history["Close"],bb_length,bb_multipliers[level-1])
+                       for level in selected_bands} if show_bb else {}
+            vwap_values=anchored_vwap(candle_history,vwap_anchor) if show_vwap else pd.DataFrame()
+            ssl_values=ssl_hybrid(candle_history,ssl_base_length,ssl_base_type,ssl2_length,ssl2_type,
+                ssl_exit_length,ssl_exit_type,ssl_channel,ssl_atr_length,
+                ssl_jma_phase,ssl_jma_power,ssl_criterion) if show_ssl else pd.DataFrame()
+            trend_values=heikin_trend(candle_history,trend_length,trend_type,alma_offset,alma_sigma) if show_trend else pd.DataFrame()
+            adx_values=adx_di(candle_history,adx_length) if show_adx else pd.DataFrame()
+            pattern_values=candle_patterns(candle_history) if show_patterns else pd.DataFrame()
+            rows=1+int(show_adx)+int(show_trend)
+            heights=([.68,.2,.12] if rows==3 else [.78,.22] if rows==2 else [1.0])
+            multi_fig=make_subplots(rows=rows,cols=1,shared_xaxes=True,vertical_spacing=.035,row_heights=heights)
+            if show_candles:
+                multi_fig.add_trace(go.Candlestick(x=chart_slice.index,open=chart_slice["Open"],high=chart_slice["High"],
+                    low=chart_slice["Low"],close=chart_slice["Close"],name=f"{single_ticker} Candles",
+                    increasing_line_color="#00c3a5",decreasing_line_color="#ff4774"),row=1,col=1)
+            else:
+                multi_fig.add_trace(go.Scatter(x=chart_slice.index,y=chart_slice["Close"],name=f"{single_ticker} Close",
+                    line=dict(color="#38bdf8",width=2)),row=1,col=1)
+            for level,bb_frame in bb_levels.items():
+                color={1:"#38bdf8",2:"#a78bfa",3:"#64748b"}[level]
+                multi_fig.add_trace(go.Scatter(x=chart_slice.index,y=bb_frame["upper"].reindex(chart_slice.index),
+                    name=f"BB{level} Upper",line=dict(color=color,width=1)),row=1,col=1)
+                multi_fig.add_trace(go.Scatter(x=chart_slice.index,y=bb_frame["lower"].reindex(chart_slice.index),
+                    name=f"BB{level} Lower",line=dict(color=color,width=1),fill="tonexty",
+                    fillcolor={1:"rgba(56,189,248,.07)",2:"rgba(167,139,250,.05)",3:"rgba(100,116,139,.04)"}[level]),row=1,col=1)
+            if show_vwap:
+                vwap_plot=vwap_values.reindex(chart_slice.index)
+                multi_fig.add_trace(go.Scatter(x=chart_slice.index,y=vwap_plot["vwap"],name=f"VWAP · {vwap_anchor}",
+                    line=dict(color="#00e5ff",width=2)),row=1,col=1)
+                if show_vwap_band:
+                    for sign,label in ((1,"Upper"),(-1,"Lower")):
+                        multi_fig.add_trace(go.Scatter(x=chart_slice.index,y=vwap_plot["vwap"]+sign*vwap_band*vwap_plot["std"],
+                            name=f"VWAP {label} σ",line=dict(color="#00a7b7",width=1,dash="dot")),row=1,col=1)
+            if show_ssl:
+                ssl_colors={"Baseline":"#f6c453","Channel":"#f6c453","SSL1":"#4ade80","SSL2":"#e879f9","Exit":"#ff8a60"}
+                for label,column in (("Baseline","baseline"),("Channel","channel_upper"),("Channel","channel_lower"),
+                                     ("SSL1","ssl1"),("SSL2","ssl2"),("Exit","exit")):
+                    if label not in ssl_layers: continue
+                    multi_fig.add_trace(go.Scatter(x=chart_slice.index,y=ssl_values[column].reindex(chart_slice.index),
+                        name=f"SSL {column}",line=dict(color=ssl_colors[label],width=2 if column=="baseline" else 1.2,
+                            dash="dot" if label=="Channel" else "solid")),row=1,col=1)
+                if show_ssl_signals:
+                    ssl_marks=ssl_values.reindex(chart_slice.index).tail(100)
+                    for column,label,color,symbol,side in (("buy_cont","SSL Buy Continuation","#00d7a3","triangle-up","Low"),
+                        ("sell_cont","SSL Sell Continuation","#ff4774","triangle-down","High"),
+                        ("exit_long","SSL Exit Long","#ffb452","x","High"),
+                        ("exit_short","SSL Exit Short","#38bdf8","x","Low")):
+                        marked=ssl_marks.index[ssl_marks[column].fillna(False)]
+                        if len(marked):
+                            multi_fig.add_trace(go.Scatter(x=marked,y=chart_slice.loc[marked,side],name=label,
+                                mode="markers",marker=dict(color=color,symbol=symbol,size=10)),row=1,col=1)
+            if show_trend:
+                trend_plot=trend_values.reindex(chart_slice.index)
+                bullish=trend_plot["score"]>=0
+                multi_fig.add_trace(go.Scatter(x=chart_slice.index,y=trend_plot["close"].where(bullish),name="HA Trend ↑",
+                    line=dict(color="#26d6b0",width=2.4)),row=1,col=1)
+                multi_fig.add_trace(go.Scatter(x=chart_slice.index,y=trend_plot["close"].where(~bullish),name="HA Trend ↓",
+                    line=dict(color="#ff5376",width=2.4)),row=1,col=1)
+                if show_trend_range:
+                    for column in ("high","low"):
+                        multi_fig.add_trace(go.Scatter(x=chart_slice.index,y=trend_plot[column],name=f"HA {column}",
+                            line=dict(color="#64748b",width=1,dash="dot")),row=1,col=1)
+            if show_patterns:
+                recent_patterns=pattern_values.reindex(chart_slice.index).tail(80)
+                for label,color,direction in (("Bullish Engulfing","#00e5a8",1),("Hammer","#f5c451",1),
+                    ("Bearish Engulfing","#ff4774",-1),("Shooting Star","#ff9d4d",-1),("Doji","#b4a2ff",0)):
+                    marked=recent_patterns.index[recent_patterns[label]]
+                    if len(marked)==0: continue
+                    anchor=chart_slice.loc[marked,"Low" if direction>=0 else "High"]
+                    multi_fig.add_trace(go.Scatter(x=marked,y=anchor,mode="markers",name=label,
+                        marker=dict(symbol="triangle-up" if direction>0 else "triangle-down" if direction<0 else "diamond",
+                            color=color,size=11,line=dict(color="#0e1117",width=1))),row=1,col=1)
+            row_number=2
+            if show_adx:
+                adx_plot=adx_values.reindex(chart_slice.index)
+                for label,color in (("ADX","#f6c453"),("+DI","#00d7a3"),("-DI","#ff4774")):
+                    multi_fig.add_trace(go.Scatter(x=chart_slice.index,y=adx_plot[label],name=f"{label} {adx_length}",
+                        line=dict(color=color,width=1.8 if label=="ADX" else 1.3)),row=row_number,col=1)
+                multi_fig.add_hline(y=adx_threshold,line_dash="dot",line_color="#9aa6b7",row=row_number,col=1)
+                multi_fig.update_yaxes(title="ADX / DI",row=row_number,col=1)
+                row_number+=1
+            if show_trend:
+                multi_fig.add_trace(go.Scatter(x=chart_slice.index,y=trend_values["score"].reindex(chart_slice.index),
+                    name="HA Trend Score",line=dict(color="#a78bfa",width=1.7)),row=row_number,col=1)
+                multi_fig.add_hline(y=0,line_dash="dot",line_color="#9aa6b7",row=row_number,col=1)
+                multi_fig.update_yaxes(title="HA Score",row=row_number,col=1)
+            base_layout(multi_fig,790 if rows==3 else 680 if rows==2 else 540,"x unified")
+            multi_fig.update_layout(title=dict(text=f"{single_ticker} · {technical_tf} · Multi-Indicator Workstation",
+                font=dict(size=13,color="#f0a13a")),xaxis_rangeslider_visible=False,dragmode="pan",
+                legend=dict(orientation="h",y=1.02,x=0,font=dict(size=10)))
+            multi_fig.update_yaxes(title="Price",row=1,col=1,fixedrange=False)
+            multi_fig.update_xaxes(fixedrange=False)
+            st.plotly_chart(multi_fig,use_container_width=True,config={"displaylogo":False,"scrollZoom":True,
+                "modeBarButtonsToAdd":["drawline","eraseshape"]})
+            if show_patterns:
+                findings=[f"{when:%Y-%m-%d %H:%M} · {label}" for when,row in pattern_values.tail(30).iterrows()
+                          for label,found in row.items() if found]
+                st.caption("Recent candlestick patterns: "+("; ".join(findings[-8:]) if findings else "none in the latest 30 bars"))
+            st.caption(f"Coverage: {candle_history.index[0]:%Y-%m-%d %H:%M}—{candle_history.index[-1]:%Y-%m-%d %H:%M} ET · "
+                f"{len(candle_history)} bars. Indicators are calculated on all available history before the chart window is sliced. 1M is usually limited to 7 days and 5M–30M to roughly 60 days. "
+                "4H bars aggregate regular-session 1H bars by trading day; yearly bars aggregate daily history.")
+    st.caption("Signals are research classifications based on relative strength, moving averages and statistical distance. They are not deterministic bottom forecasts or investment advice.")
 
 with tab_pattern:
     regime_head,regime_control_1,regime_control_2,regime_control_3=st.columns([4.6,1.35,1.05,1.05],vertical_alignment="bottom")
     with regime_head:
-        section_header("REGIME & PATTERN DETECTION","趋势状态机与几何形态自动识别",
-                       "全历史数据常驻图表；6M / 1Y / 3Y 仅改变初始视窗，可随时向左拖回历史。")
+        section_header("REGIME & PATTERN DETECTION","Trend Regime & Geometric Pattern Detection",
+                       "Full history remains on the chart; 6M / 1Y / 3Y only set the initial viewport and can be dragged back at any time.")
     with regime_control_1:
         selected_pair=st.selectbox("Trading Pair",list(REGIME_PAIRS),key="regime_pair")
     base_symbol,leveraged_symbol=REGIME_PAIRS[selected_pair]
@@ -2666,35 +2943,35 @@ with tab_pattern:
     with regime_control_3:
         regime_horizon=st.selectbox("Chart Range",["6M","1Y","3Y","MAX"],index=3,key="regime_horizon")
     if not SCIPY_AVAILABLE:
-        st.caption("⚠ SciPy 尚未安装，当前使用安全回退极值算法；安装 requirements.txt 后自动启用 scipy.signal.argrelextrema。")
+        st.caption("⚠ SciPy is unavailable, so the safe fallback extrema routine is active. Installing requirements.txt enables scipy.signal.argrelextrema.")
 
     regime_data=pd.DataFrame()
     try:
         regime_data=load_ohlcv((base_symbol,leveraged_symbol),"max")
     except Exception as exc:
-        st.warning(f"OHLCV 数据下载失败：{exc}")
+        st.warning(f"OHLCV download failed: {exc}")
     available_regime=set(regime_data.columns.get_level_values(0)) if not regime_data.empty else set()
     if regime_data.empty or any(t not in available_regime for t in (base_symbol,leveraged_symbol)):
-        st.warning("所选标的没有返回足够的 OHLCV 数据。")
+        st.warning("The selected instruments did not return sufficient OHLCV history.")
     else:
         indicator_frame=regime_indicators(regime_data[target_symbol])
         regime_state,regime_stats=classify_regime(indicator_frame)
         patterns=detect_geometric_patterns(indicator_frame)
         if not regime_stats:
-            st.warning("至少需要 200 个有效交易日才能运行状态机。")
+            st.warning("The regime engine requires at least 200 valid trading sessions.")
         else:
             detected=[]
-            if patterns.get("trend_breakout"): detected.append("🚀 突破下降趋势线")
+            if patterns.get("trend_breakout"): detected.append("🚀 Descending Trendline Break")
             double_bottom=patterns.get("double_bottom")
-            if double_bottom and double_bottom["breakout"]: detected.append("🔥 W底结构突破")
+            if double_bottom and double_bottom["breakout"]: detected.append("🔥 Double-Bottom Breakout")
             triangle=patterns.get("triangle")
             if triangle:
                 triangle_signal=triangle["type"]
-                if triangle["breakout_up"]: triangle_signal="🚀 "+triangle_signal+"向上突破"
-                elif triangle["breakout_down"]: triangle_signal="⚠️ "+triangle_signal+"向下破位"
+                if triangle["breakout_up"]: triangle_signal="🚀 "+triangle_signal+" Breakout"
+                elif triangle["breakout_down"]: triangle_signal="⚠️ "+triangle_signal+" Breakdown"
                 detected.append("🔺 "+triangle_signal)
-            if patterns.get("channel"): detected.append("📉 下降通道")
-            if not detected: detected.append("未确认突破形态")
+            if patterns.get("channel"): detected.append("📉 Descending Channel")
+            if not detected: detected.append("No confirmed breakout pattern")
             latest=float(regime_stats["close"]); ema50=float(regime_stats["ema50"])
             ema50_distance=(latest/ema50-1)*100
             pair_close=regime_data[leveraged_symbol]["Close"].div(regime_data[base_symbol]["Close"]).dropna()
@@ -2789,46 +3066,46 @@ with tab_pattern:
 
             # Geometry-derived research levels; no long-entry prompt is issued in an active downtrend break.
             recent30=indicator_frame.tail(30); entry=float(regime_stats["ema20"]); stop=float(recent30["Low"].min())
-            rationale="EMA20 回踩试错；跌破近30日低点失效"
+            rationale="EMA20 retest; invalid below the 30-day low"
             geometry=max(entry-stop,float(regime_stats["atr"]))
             if double_bottom and double_bottom["breakout"]:
                 entry=float(double_bottom["neckline"]); stop=float(double_bottom["low2"]); geometry=entry-stop
-                rationale="颈线回踩试错；Low2 为结构硬防守"
+                rationale="Neckline retest; Low2 is the structural defense"
             elif patterns.get("trend_breakout") and trend:
                 entry=float(trend["level"]); stop=float(recent30["Low"].min())
                 geometry=float(channel["height"]) if channel and float(channel["height"])>0 else max(entry-stop,float(regime_stats["atr"]))
-                rationale="下降趋势线突破后的回踩试错"
+                rationale="Retest after a descending-trendline break"
             elif triangle and triangle["breakout_up"]:
                 entry=float(triangle["upper"][-1]); stop=float(triangle["lower"][-1])
                 geometry=max(float(triangle["height"]),entry-stop,float(regime_stats["atr"]))
-                rationale=f"{triangle['type']}上轨回踩试错；下轨为结构防守"
+                rationale=f"{triangle['type']} upper-bound retest; lower bound is structural defense"
             elif regime_state.startswith("📦"):
                 box_range=float(regime_stats["box_high"]-regime_stats["box_low"])
                 entry=float(regime_stats["box_low"]+.15*box_range); stop=float(regime_stats["box_low"]-.25*regime_stats["atr"]); geometry=box_range
-                rationale="箱体下沿上方15%区域试错"
+                rationale="Range-entry zone 15% above the lower boundary"
             target1=float(entry+geometry/3)
             level_cols=st.columns(3)
-            level_cols[0].metric("买入试错位",f"${entry:,.2f}",rationale,delta_color="off")
-            level_cols[1].metric("硬防守止损位",f"${stop:,.2f}","跌破则几何结构失效",delta_color="inverse")
-            level_cols[2].metric("第一目标位 · 1/3",f"${target1:,.2f}","按识别结构高度的三分之一",delta_color="off")
+            level_cols[0].metric("TACTICAL ENTRY",f"${entry:,.2f}",rationale,delta_color="off")
+            level_cols[1].metric("HARD DEFENSE",f"${stop:,.2f}","A break invalidates the geometry",delta_color="inverse")
+            level_cols[2].metric("FIRST TARGET · 1/3",f"${target1:,.2f}","One third of the detected structure height",delta_color="off")
             if regime_state.startswith("⚠️"):
-                st.error("当前为趋势性空头破位：试错位仅作结构观察，等待价格重新站回 EMA50 且 ADX/DI 改善后再评估。")
+                st.error("Active downtrend break: the tactical level is observation only. Reassess after price recovers EMA50 and ADX/DI improves.")
             elif double_bottom and double_bottom["breakout"]:
-                st.success(f"🔥 W底结构已站上颈线 ${double_bottom['neckline']:.2f}；Low2 ${double_bottom['low2']:.2f} 为结构防守位。")
+                st.success(f"🔥 Double bottom is above the ${double_bottom['neckline']:.2f} neckline; Low2 at ${double_bottom['low2']:.2f} is the structural defense.")
             elif patterns.get("trend_breakout"):
-                st.success("🚀 最新收盘价完成下降趋势线交叉突破；关注突破位回踩是否守住。")
+                st.success("🚀 The latest close crossed the descending trendline. Monitor whether the breakout level holds on a retest.")
             elif triangle and (triangle["breakout_up"] or triangle["breakout_down"]):
-                direction="向上突破" if triangle["breakout_up"] else "向下破位"
+                direction="upside breakout" if triangle["breakout_up"] else "downside breakdown"
                 if triangle["breakout_up"]:
-                    st.success(f"{triangle['type']}已{direction}；收敛边界与突破 K 线已在主图高亮。")
+                    st.success(f"{triangle['type']} {direction}; the converging boundaries and breakout bar are highlighted.")
                 else:
-                    st.error(f"{triangle['type']}已{direction}；等待重新收复下轨或风险释放完成。")
+                    st.error(f"{triangle['type']} {direction}; wait for a lower-bound recovery or further risk release.")
             else:
-                st.info("当前未确认新的几何突破；状态卡与水平位用于观察，不应单独作为交易指令。")
-            st.caption("图表交互：拖动空白区域框选可同时缩放 X/Y 轴；拖动坐标轴刻度可单独缩放该轴；滚轮缩放，双击恢复完整历史。")
-            st.caption("自动形态识别存在滞后和误判可能。杠杆 ETF 受每日再平衡、波动损耗与路径依赖影响，不能用基础 ETF 的长期倍数简单外推。")
+                st.info("No new geometric breakout is confirmed. Regime cards and levels are observation tools, not standalone trade instructions.")
+            st.caption("Chart interaction: box-select to zoom both axes; drag an axis to scale it independently; use the wheel to zoom and double-click to restore full history.")
+            st.caption("Automated pattern recognition can lag or misclassify. Leveraged ETFs are affected by daily rebalancing, volatility decay and path dependence.")
 
-with tab_options:
+if False:  # Option UOA / Gamma module intentionally excluded from this edition.
     option_head,option_control,moneyness_control=st.columns([4.4,1.1,1.7],vertical_alignment="bottom")
     with option_head:
         section_header("OPTIONS INTELLIGENCE","Options UOA & Gamma · 期权异动雷达","扫描7–30 DTE 虚值合约；所有链路均独立容错并受15分钟缓存保护。")
@@ -2907,16 +3184,16 @@ with tab_options:
 with tab_flow:
     flow_head,flow_control=st.columns([5,1.2],vertical_alignment="bottom")
     with flow_head:
-        section_header("PRIMARY MARKET FLOW","08 ETF 一级市场份额追踪","TQQQ / SOXL、QQQ / SPY 及 SOXX / SMH；仅相邻发行商份额记录可计算 Daily Flow = ΔShares × Prior NAV。")
+        section_header("PRIMARY MARKET FLOW","ETF Primary-Market Share Tracking","TQQQ / SOXL, QQQ / SPY and SOXX / SMH. Daily Flow = ΔShares × Prior NAV only when consecutive issuer observations exist.")
     with flow_control:
-        flow_symbol=st.selectbox("ETF 选择器",list(PRIMARY_FLOW_ETFS),key="leveraged_flow_symbol",
+        flow_symbol=st.selectbox("ETF selector",list(PRIMARY_FLOW_ETFS),key="leveraged_flow_symbol",
             format_func=lambda value:PRIMARY_FLOW_ETFS[value]["label"])
     flow_frame=flow_snapshots.get(flow_symbol,pd.DataFrame())
     if flow_symbol not in flow_snapshots:
         try: flow_frame=load_primary_flow(flow_symbol)
         except Exception: flow_frame=pd.DataFrame()
     if flow_frame.empty:
-        st.warning(f"{flow_symbol} 价格序列暂时不可用，稍后刷新即可；系统不会以成交量估算申赎。")
+        st.warning(f"{flow_symbol} price history is temporarily unavailable. The system will not estimate creations or redemptions from volume.")
     else:
         flow_meta=PRIMARY_FLOW_ETFS[flow_symbol]; extreme_threshold=float(flow_meta["threshold"])
         valid_flow=flow_frame.dropna(subset=["DailyFlow"]); latest_flow=float(valid_flow["DailyFlow"].iloc[-1])
@@ -2936,24 +3213,24 @@ with tab_flow:
         flow_cards=st.columns(4)
         has_verified_flow=bool(window["HasVerifiedFlow"].iloc[-1]) if "HasVerifiedFlow" in window else False
         any_verified_flow=bool(window["HasVerifiedFlow"].any()) if "HasVerifiedFlow" in window else False
-        flow_cards[0].metric("LATEST VERIFIED FLOW",compact_dollar(latest_flow) if has_verified_flow else "待连续披露")
-        flow_cards[1].metric("60D MAX INFLOW",compact_dollar(float(window["DailyFlow"].max())) if any_verified_flow else "待连续披露")
+        flow_cards[0].metric("LATEST VERIFIED FLOW",compact_dollar(latest_flow) if has_verified_flow else "AWAITING CONSECUTIVE DISCLOSURE")
+        flow_cards[1].metric("60D MAX INFLOW",compact_dollar(float(window["DailyFlow"].max())) if any_verified_flow else "AWAITING CONSECUTIVE DISCLOSURE")
         flow_cards[2].metric("PRICE · 60D POSITION",f"${window['Close'].iloc[-1]:,.2f}","LOW ZONE" if price_low_zone else "MID / HIGH RANGE",delta_color="off")
-        flow_cards[3].metric("DIVERGENCE","🔥 极端底背离·吸筹确认" if divergence else "NO CONFIRMATION",delta_color="off")
+        flow_cards[3].metric("DIVERGENCE","🔥 EXTREME BOTTOM DIVERGENCE" if divergence else "NO CONFIRMATION",delta_color="off")
         if verified_shares:
             asof_text=official_asof.strftime("%Y-%m-%d") if pd.notna(official_asof) else "N/A"
-            st.success(f"数据层：{flow_source} · 份额/NAV 截至 {asof_text} · {record_count:,} 条有效记录 · {logger_status}。未发布日期固定为 $0。")
+            st.success(f"Data layer: {flow_source} · shares/NAV through {asof_text} · {record_count:,} valid records · {logger_status}. Unpublished dates remain placeholders.")
             if not any_verified_flow:
-                st.warning("尚无相邻交易日的发行商份额记录：资金柱为占位零值，不代表已确认零净申赎。价格与已公布 NAV 仍可观察。")
+                st.warning("No consecutive issuer-share observations yet. Zero-height bars are placeholders, not confirmed zero net flow; price and published NAV remain visible.")
         else:
-            st.warning(f"{flow_symbol} 尚无可核实的发行商份额/NAV 日度记录；资金柱为占位零值，不能推断一级市场净申赎。")
+            st.warning(f"{flow_symbol} has no verifiable daily issuer shares/NAV history. Placeholder bars cannot be interpreted as primary-market flow.")
         flow_fig=make_subplots(specs=[[{"secondary_y":True}]])
         scale=1e9 if max(float(flow_frame["DailyFlow"].abs().max()),extreme_threshold)>=1e9 else 1e6
         unit="B" if scale==1e9 else "M"; flow_scaled=flow_frame["DailyFlow"]/scale; threshold_scaled=extreme_threshold/scale
         bar_colors=np.where(flow_frame["DailyFlow"]>=extreme_threshold,"#f6c453",
             np.where(flow_frame["DailyFlow"]<=-extreme_threshold,"#ff365f",
                      np.where(flow_frame["DailyFlow"]>=0,"#31d6a0","#b9435a")))
-        flow_status=np.where(flow_frame["HasVerifiedFlow"],"相邻官方份额已核实","份额缺失 · 占位零值")
+        flow_status=np.where(flow_frame["HasVerifiedFlow"],"Verified consecutive issuer shares","Missing shares · placeholder zero")
         flow_fig.add_trace(go.Bar(x=flow_frame.index,y=flow_scaled,name="Primary Flow (unverified dates = 0)",
             marker_color=bar_colors,customdata=flow_status,
             hovertemplate=f"%{{x|%Y-%m-%d}}<br>Flow $%{{y:+,.2f}}{unit}<br>%{{customdata}}<extra></extra>"),secondary_y=False)
@@ -2968,8 +3245,8 @@ with tab_flow:
         flow_fig.add_hline(y=-threshold_scaled,line_dash="dash",line_color="#ff5874",annotation_text=f"-{threshold_label} EXTREME")
         positive_events=flow_frame.loc[flow_frame["DailyFlow"].ge(extreme_threshold),"DailyFlow"]/scale
         negative_events=flow_frame.loc[flow_frame["DailyFlow"].le(-extreme_threshold),"DailyFlow"]/scale
-        positive_text="🔥 主权级战略托底" if flow_symbol in ("QQQ","SPY") else "🔥 极端抄底流入"
-        negative_text="⚠️ 机构级巨量撤资" if flow_symbol in ("QQQ","SPY") else "⚠️ 极端净赎回"
+        positive_text="🔥 STRATEGIC CORE INFLOW" if flow_symbol in ("QQQ","SPY") else "🔥 EXTREME CREATION"
+        negative_text="⚠️ INSTITUTIONAL REDEMPTION" if flow_symbol in ("QQQ","SPY") else "⚠️ EXTREME REDEMPTION"
         for event_date,event_value in positive_events.tail(5).items():
             flow_fig.add_annotation(x=event_date,y=event_value,text=positive_text,
                 showarrow=True,arrowhead=2,arrowcolor="#f6c453",font=dict(color="#f6c453",size=10),ax=0,ay=-32)
@@ -2979,22 +3256,22 @@ with tab_flow:
         flow_fig.update_yaxes(title=f"Verified Creation / Redemption · ${unit}",secondary_y=False)
         flow_fig.update_yaxes(title="NAV / Adjusted Close",secondary_y=True)
         st.plotly_chart(flow_fig,use_container_width=True,config={"displaylogo":False,"scrollZoom":True})
-        st.caption(f"严格口径：仅使用相邻日期已记录的 Shares Outstanding 与前日 NAV；无记录或接口失败日期显示占位 0，不可解释为真实零净申赎。{flow_meta['class']} 极端阈值 {threshold_label}。成交量、涨跌幅与 signed-dollar-volume 均不参与计算。")
+        st.caption(f"Strict methodology: only consecutive shares outstanding and prior-day NAV are used. Missing or failed dates display placeholder zero and cannot be interpreted as confirmed zero flow. {flow_meta['class']} extreme threshold: {threshold_label}. Volume, return and signed-dollar-volume are excluded.")
 
 with tab_circuit:
-    section_header("SYSTEMIC RISK LOCKS","Circuit Breakers · 宏观与系统风控","三把安全锁：指数200SMA、信用风险偏好、VIX期限结构。")
+    section_header("SYSTEMIC RISK LOCKS","Circuit Breakers","Three independent safety locks: index 200-day trends, credit risk appetite and the VIX term structure.")
     risk_cards=st.columns(3)
     risk_cards[0].metric("200 SMA TREND LOCK","🚨 LOCKED" if breakers["broken"] else "🟢 OPEN",
-                         "破位："+("、".join(breakers["broken"]) if breakers["broken"] else "无"),delta_color="off")
-    risk_cards[1].metric("CREDIT LIQUIDITY","⚠️ 收紧" if breakers["credit_warning"] else "🟢 正常",
+                         "Broken: "+(", ".join(breakers["broken"]) if breakers["broken"] else "none"),delta_color="off")
+    risk_cards[1].metric("CREDIT LIQUIDITY","⚠️ TIGHTENING" if breakers["credit_warning"] else "🟢 NORMAL",
                          format_num(float(breakers["credit_change"]))+" · HYG/LQD 20D",delta_color="off")
-    risk_cards[2].metric("VIX TERM STRUCTURE","🚨 倒挂" if breakers["vix_inverted"] else "🟢 正向",
+    risk_cards[2].metric("VIX TERM STRUCTURE","🚨 INVERTED" if breakers["vix_inverted"] else "🟢 CONTANGO / NORMAL",
                          "N/A" if not np.isfinite(float(breakers["vix_ratio"])) else f"VIX/VIX3M {breakers['vix_ratio']:.3f}",delta_color="off")
-    if breakers["credit_warning"]: st.warning("⚠️ 信用市场流动性收紧：HYG/LQD 跌破50日均线且20日动量为负。")
-    if breakers["vix_inverted"]: st.error("🚨 波动率倒挂：VIX / VIX3M >= 1.0，全市场防范无差别踩踏。")
+    if breakers["credit_warning"]: st.warning("⚠️ Credit liquidity is tightening: HYG/LQD is below its 50-day average with negative 20-day momentum.")
+    if breakers["vix_inverted"]: st.error("🚨 Volatility term structure is inverted: VIX / VIX3M >= 1.0. Broad liquidation risk is elevated.")
     risk_left,risk_right=st.columns(2,gap="medium")
     with risk_left:
-        section_header("TREND & CREDIT","Index Trend Lock / Credit Ratio","指数归一化趋势与 HYG/LQD 信用风险偏好。")
+        section_header("TREND & CREDIT","Index Trend Lock / Credit Ratio","Normalized index trends and the HYG/LQD credit-risk appetite ratio.")
         risk_fig=make_subplots(rows=2,cols=1,shared_xaxes=True,vertical_spacing=.10)
         for ticker,color in (("SPY","#31d6a0"),("QQQ","#4f86d9")):
             s=prices[ticker].dropna().tail(504); rebased=s/s.iloc[0]*100; sma=s.rolling(200,min_periods=200).mean()/s.iloc[0]*100
@@ -3006,10 +3283,10 @@ with tab_circuit:
         base_layout(risk_fig,600,"x unified"); risk_fig.update_yaxes(title="Rebased 100",row=1,col=1); risk_fig.update_yaxes(title="HYG/LQD",row=2,col=1)
         st.plotly_chart(risk_fig,use_container_width=True,config={"displaylogo":False})
     with risk_right:
-        section_header("VOLATILITY CURVE","VIX / VIX3M Term Structure","比率 >= 1 表示现货波动率高于三个月期限波动率。")
+        section_header("VOLATILITY CURVE","VIX / VIX3M Term Structure","A ratio at or above 1 means spot volatility exceeds three-month volatility.")
         vix_pair=prices[["^VIX","^VIX3M"]].dropna().tail(504) if {"^VIX","^VIX3M"}.issubset(prices.columns) else pd.DataFrame()
         if vix_pair.empty:
-            st.warning("VIX3M 数据暂不可用。")
+            st.warning("VIX3M data is currently unavailable.")
         else:
             vol_fig=make_subplots(rows=2,cols=1,shared_xaxes=True,vertical_spacing=.10)
             vol_fig.add_trace(go.Scatter(x=vix_pair.index,y=vix_pair["^VIX"],name="VIX",line=dict(color="#ff5874",width=2)),row=1,col=1)
@@ -3021,93 +3298,211 @@ with tab_circuit:
             st.plotly_chart(vol_fig,use_container_width=True,config={"displaylogo":False})
 
 with tab_fixed:
-    section_header("RATES TERMINAL", "U.S. Treasury Yield Curve · 美债期限结构",
-                   "Yahoo Finance 可稳定覆盖的 13周、5年、10年与30年收益率指数；变化单位为基点。")
-    yield_rows = []
-    curve_snapshots = {"LATEST": [], "1W AGO": [], "1M AGO": [], "YTD START": []}
-    maturities = list(YIELD_TICKERS)
-    tenor_years = {"3M": .25, "5Y": 5, "10Y": 10, "30Y": 30}
-    for maturity, ticker in YIELD_TICKERS.items():
-        s = prices[ticker].dropna() if ticker in prices else pd.Series(dtype=float)
-        if s.empty:
-            continue
-        year_data = s[s.index.year == s.index[-1].year]
-        latest = float(s.iloc[-1])
-        week = float(s.iloc[-6]) if len(s) > 5 else np.nan
-        month = float(s.iloc[-22]) if len(s) > 21 else np.nan
-        ytd = float(year_data.iloc[0]) if not year_data.empty else np.nan
-        curve_snapshots["LATEST"].append((tenor_years[maturity], maturity, latest))
-        curve_snapshots["1W AGO"].append((tenor_years[maturity], maturity, week))
-        curve_snapshots["1M AGO"].append((tenor_years[maturity], maturity, month))
-        curve_snapshots["YTD START"].append((tenor_years[maturity], maturity, ytd))
-        yield_rows.append({"Maturity":maturity,"Ticker":ticker,"Yield":latest,
-                           "1D (bps)":value_change_bps(s,1),"1W (bps)":value_change_bps(s,5),
-                           "1M (bps)":value_change_bps(s,21),
-                           "YTD (bps)":float((latest-ytd)*100) if np.isfinite(ytd) else np.nan})
-
-    yield_df = pd.DataFrame(yield_rows)
-    rate_cards = st.columns(4)
-    for col, maturity in zip(rate_cards, maturities):
-        row = yield_df[yield_df["Maturity"] == maturity]
-        if row.empty:
-            col.metric(maturity, "N/A", delta_color="off")
+    curve_df, curve_status = load_treasury_curve()
+    if not curve_df.empty:
+        section_header("RATES TERMINAL", "U.S. Treasury Par Yield Curve",
+                       "Official daily par yield curve (1M–30Y) from the U.S. Department of the Treasury; changes in basis points against published dates.")
+        curve_dates = tsy.comparison_dates(curve_df.index)
+        latest_label = curve_dates["Latest"].strftime("%Y-%m-%d")
+        if curve_status["source"] == "live":
+            st.caption(f"Source: U.S. Treasury · latest published {latest_label}. Treasury posts once per business day, usually late afternoon ET, "
+                       "so right after the close you may still see the previous business day.")
         else:
-            col.metric(f"UST {maturity}", f"{row.iloc[0]['Yield']:.3f}%",
-                       f"{row.iloc[0]['1D (bps)']:+.1f} bps", help=YIELD_TICKERS[maturity])
+            st.warning(f"Live Treasury download unavailable ({curve_status.get('error') or 'no response'}); showing the bundled snapshot "
+                       f"as of {latest_label}. Values may be stale.")
+        change_df = tsy.change_table(curve_df)
+        spread_df = tsy.spread_rows(curve_df)
+        card_specs = [("UST 3M", "3M", None), ("UST 2Y", "2Y", None), ("UST 10Y", "10Y", None), ("UST 30Y", "30Y", None),
+                      ("2s10s", None, "2s10s"), ("3m10s", None, "3m10s")]
+        for col, (label, maturity, spread) in zip(st.columns(len(card_specs)), card_specs):
+            if maturity:
+                row = change_df[change_df["Maturity"] == maturity].iloc[0]
+                col.metric(label, f"{row['Yield']:.2f}%", f"{row['1D (bps)']:+.0f} bps" if np.isfinite(row["1D (bps)"]) else None, delta_color="off")
+            else:
+                row = spread_df[spread_df["Spread"] == spread].iloc[0]
+                col.metric(label, f"{row['Level (bps)']:+.0f} bps", f"{row['1D (bps)']:+.0f} bps" if np.isfinite(row["1D (bps)"]) else None,
+                           delta_color="off", help="Negative = inverted curve")
 
-    curve_col, history_col = st.columns(2, gap="medium")
-    with curve_col:
-        section_header("TERM STRUCTURE", "Yield Curve Snapshots", "最新、1周前、1月前和年初的四节点收益率曲线。")
-        curve_fig = go.Figure()
-        curve_colors = {"LATEST":"#f0a13a","1W AGO":"#287bc1","1M AGO":"#a4a9b0","YTD START":"#27914c"}
-        for label, points in curve_snapshots.items():
-            valid = sorted([p for p in points if np.isfinite(p[2])])
-            if not valid:
-                continue
-            curve_fig.add_trace(go.Scatter(x=[p[0] for p in valid],y=[p[2] for p in valid],mode="lines+markers",
-                name=label,line=dict(color=curve_colors[label],width=2),marker=dict(size=6),
-                customdata=[p[1] for p in valid],hovertemplate=f"<b>{label}</b><br>%{{customdata}} · %{{y:.3f}}%<extra></extra>"))
-        base_layout(curve_fig,420,"x unified")
-        curve_fig.update_xaxes(title="Maturity",tickvals=[.25,5,10,30],ticktext=["3M","5Y","10Y","30Y"],type="log")
-        curve_fig.update_yaxes(title="Yield %",ticksuffix="%")
-        st.plotly_chart(curve_fig,use_container_width=True,config={"displaylogo":False})
-    with history_col:
-        section_header("RATES HISTORY", "Treasury Yields · 1Y", "关键期限收益率过去一年的联动与陡峭化变化。")
-        history_fig = go.Figure()
-        history_colors = {"3M":"#f0a13a","5Y":"#2987cf","10Y":"#a4a9b0","30Y":"#35a85d"}
-        for maturity,ticker in YIELD_TICKERS.items():
-            if ticker not in prices:
-                continue
-            s=prices[ticker].dropna().tail(252)
+        curve_col, history_col = st.columns(2, gap="medium")
+        with curve_col:
+            section_header("TERM STRUCTURE", "Yield Curve Snapshots", "Latest published curve versus one week, one month and the first published date of the year.")
+            snapshots, snapshot_dates = tsy.snapshot_curves(curve_df)
+            curve_fig = go.Figure()
+            curve_colors = {"Latest": "#f0a13a", "1W": "#287bc1", "1M": "#a4a9b0", "YTD": "#27914c"}
+            curve_names = {"Latest": "Latest Published", "1W": "1 Week Ago", "1M": "1 Month Ago", "YTD": "Start of Year"}
+            for key, series in snapshots.items():
+                valid = series.dropna()
+                if valid.empty:
+                    continue
+                stamp = snapshot_dates[key].strftime("%Y-%m-%d")
+                curve_fig.add_trace(go.Scatter(x=[tsy.TENOR_YEARS[t] for t in valid.index], y=valid.to_numpy(), mode="lines+markers",
+                    name=f"{curve_names[key]} ({stamp})", line=dict(color=curve_colors[key], width=2), marker=dict(size=5),
+                    customdata=[tsy.TENOR_LABELS[t] for t in valid.index],
+                    hovertemplate=f"<b>{curve_names[key]} · {stamp}</b><br>%{{customdata}} · %{{y:.2f}}%<extra></extra>"))
+            base_layout(curve_fig, 420, "x unified")
+            curve_fig.update_xaxes(title="Maturity", type="log", tickvals=[tsy.TENOR_YEARS[t] for t in tsy.TENORS],
+                                   ticktext=[tsy.TENOR_LABELS[t] for t in tsy.TENORS], tickangle=-45)
+            curve_fig.update_yaxes(title="Yield %", ticksuffix="%")
+            st.plotly_chart(curve_fig, use_container_width=True, config={"displaylogo": False})
+        with history_col:
+            section_header("RATES HISTORY", "Treasury Yields · 1Y", "One-year co-movement of key Treasury maturities (official par yields).")
+            history_fig = go.Figure()
+            history_colors = {"3 Mo": "#f0a13a", "2 Yr": "#2987cf", "5 Yr": "#a4a9b0", "10 Yr": "#35a85d", "30 Yr": "#c15fd0"}
+            history_start = curve_df.index[-1] - pd.DateOffset(years=1)
+            for tenor, color in history_colors.items():
+                s = curve_df.loc[curve_df.index >= history_start, tenor].dropna()
+                if s.empty:
+                    continue
+                history_fig.add_trace(go.Scatter(x=s.index, y=s, name=tsy.TENOR_LABELS[tenor], line=dict(color=color, width=1.8),
+                    hovertemplate=f"<b>UST {tsy.TENOR_LABELS[tenor]}</b><br>%{{x|%Y-%m-%d}}<br>%{{y:.2f}}%<extra></extra>"))
+            base_layout(history_fig, 420, "x unified")
+            history_fig.update_yaxes(title="Yield %", ticksuffix="%")
+            st.plotly_chart(history_fig, use_container_width=True, config={"displaylogo": False})
+
+        section_header("LEVEL & CHANGE", "Treasury Yields · Level & Change (bps)",
+                       "Green = rising yields, red = falling. 1D = previous published date; 1W/1M = calendar look-back to the nearest earlier published date; YTD = first published date of the year.")
+        change_cols = ["1D (bps)", "1W (bps)", "1M (bps)", "YTD (bps)"]
+        st.dataframe(change_df.style.format({"Yield": "{:.2f}%", **{c: "{:+.0f}" for c in change_cols}}, na_rep="—").map(color_return, subset=change_cols),
+                     use_container_width=True, hide_index=True, height=425)
+        st.dataframe(spread_df.style.format({"Level (bps)": "{:+.0f}", **{c: "{:+.0f}" for c in change_cols}}, na_rep="—").map(color_return, subset=change_cols),
+                     use_container_width=True, hide_index=True, height=145)
+
+        section_header("CURVE SLOPES", "2s10s / 3m10s Over Time", "Slope = longer yield minus shorter yield, in basis points; below zero the curve is inverted.")
+        slope_window = st.radio("Slope window", ["6M", "YTD", "1Y", "3Y", "5Y", "MAX"], index=3, horizontal=True, key="tsy_slope_window", label_visibility="collapsed")
+        slopes = tsy.spread_history(curve_df)
+        slope_end = slopes.index[-1]
+        slope_start = {"6M": slope_end - pd.DateOffset(months=6), "YTD": pd.Timestamp(slope_end.year, 1, 1), "1Y": slope_end - pd.DateOffset(years=1),
+                       "3Y": slope_end - pd.DateOffset(years=3), "5Y": slope_end - pd.DateOffset(years=5), "MAX": slopes.index[0]}[slope_window]
+        slopes = slopes[slopes.index >= slope_start]
+        slope_fig = go.Figure()
+        for name, color in (("2s10s", "#2987cf"), ("3m10s", "#f0a13a")):
+            s = slopes[name].dropna()
+            slope_fig.add_trace(go.Scatter(x=s.index, y=s, name=name, line=dict(color=color, width=1.8),
+                hovertemplate=f"<b>{name}</b><br>%{{x|%Y-%m-%d}}<br>%{{y:+.0f}} bps<extra></extra>"))
+        slope_fig.add_hline(y=0, line_dash="dash", line_color="#718198")
+        base_layout(slope_fig, 380, "x unified")
+        slope_fig.update_yaxes(title="Slope (bps)", ticksuffix=" bp")
+        st.plotly_chart(slope_fig, use_container_width=True, config={"displaylogo": False})
+        st.caption(f"History loaded: {curve_df.index[0].strftime('%Y-%m-%d')} → {latest_label} (official Treasury CSV, bundled snapshot fills gaps).")
+    else:
+        st.warning("Official Treasury curve and its bundled snapshot were both unavailable; showing the Yahoo Finance 4-point proxy instead.")
+        section_header("RATES TERMINAL", "U.S. Treasury Yield Curve",
+                       "13-week, 5-year, 10-year and 30-year yield indices available through Yahoo Finance; changes are shown in basis points.")
+        yield_rows = []
+        curve_snapshots = {"LATEST": [], "1W AGO": [], "1M AGO": [], "YTD START": []}
+        maturities = list(YIELD_TICKERS)
+        tenor_years = {"3M": .25, "5Y": 5, "10Y": 10, "30Y": 30}
+        for maturity, ticker in YIELD_TICKERS.items():
+            s = prices[ticker].dropna() if ticker in prices else pd.Series(dtype=float)
             if s.empty:
                 continue
-            history_fig.add_trace(go.Scatter(x=s.index,y=s,name=maturity,line=dict(color=history_colors[maturity],width=1.8),
-                hovertemplate=f"<b>UST {maturity}</b><br>%{{x|%Y-%m-%d}}<br>%{{y:.3f}}%<extra></extra>"))
-        base_layout(history_fig,420,"x unified")
-        history_fig.update_yaxes(title="Yield %",ticksuffix="%")
-        st.plotly_chart(history_fig,use_container_width=True,config={"displaylogo":False})
+            year_data = s[s.index.year == s.index[-1].year]
+            latest = float(s.iloc[-1])
+            week = float(s.iloc[-6]) if len(s) > 5 else np.nan
+            month = float(s.iloc[-22]) if len(s) > 21 else np.nan
+            ytd = float(year_data.iloc[0]) if not year_data.empty else np.nan
+            curve_snapshots["LATEST"].append((tenor_years[maturity], maturity, latest))
+            curve_snapshots["1W AGO"].append((tenor_years[maturity], maturity, week))
+            curve_snapshots["1M AGO"].append((tenor_years[maturity], maturity, month))
+            curve_snapshots["YTD START"].append((tenor_years[maturity], maturity, ytd))
+            yield_rows.append({"Maturity":maturity,"Ticker":ticker,"Yield":latest,
+                               "1D (bps)":value_change_bps(s,1),"1W (bps)":value_change_bps(s,5),
+                               "1M (bps)":value_change_bps(s,21),
+                               "YTD (bps)":float((latest-ytd)*100) if np.isfinite(ytd) else np.nan})
 
-    section_header("LEVEL & CHANGE", "Treasury Yields · Level & Change", "红色表示收益率下行，绿色表示收益率上行。")
-    if yield_df.empty:
-        st.warning("本次未获得美债收益率指数数据。")
-    else:
-        yield_style=yield_df.style.format({"Yield":"{:.3f}%","1D (bps)":"{:+.1f}","1W (bps)":"{:+.1f}","1M (bps)":"{:+.1f}","YTD (bps)":"{:+.1f}"},na_rep="—").map(
-            color_return,subset=["1D (bps)","1W (bps)","1M (bps)","YTD (bps)"])
-        st.dataframe(yield_style,use_container_width=True,hide_index=True,height=220)
+        yield_df = pd.DataFrame(yield_rows)
+        rate_cards = st.columns(4)
+        for col, maturity in zip(rate_cards, maturities):
+            row = yield_df[yield_df["Maturity"] == maturity]
+            if row.empty:
+                col.metric(maturity, "N/A", delta_color="off")
+            else:
+                col.metric(f"UST {maturity}", f"{row.iloc[0]['Yield']:.3f}%",
+                           f"{row.iloc[0]['1D (bps)']:+.1f} bps", help=YIELD_TICKERS[maturity])
+
+        curve_col, history_col = st.columns(2, gap="medium")
+        with curve_col:
+            section_header("TERM STRUCTURE", "Yield Curve Snapshots", "Latest, one week ago, one month ago and start-of-year curve snapshots.")
+            curve_fig = go.Figure()
+            curve_colors = {"LATEST":"#f0a13a","1W AGO":"#287bc1","1M AGO":"#a4a9b0","YTD START":"#27914c"}
+            for label, points in curve_snapshots.items():
+                valid = sorted([p for p in points if np.isfinite(p[2])])
+                if not valid:
+                    continue
+                curve_fig.add_trace(go.Scatter(x=[p[0] for p in valid],y=[p[2] for p in valid],mode="lines+markers",
+                    name=label,line=dict(color=curve_colors[label],width=2),marker=dict(size=6),
+                    customdata=[p[1] for p in valid],hovertemplate=f"<b>{label}</b><br>%{{customdata}} · %{{y:.3f}}%<extra></extra>"))
+            base_layout(curve_fig,420,"x unified")
+            curve_fig.update_xaxes(title="Maturity",tickvals=[.25,5,10,30],ticktext=["3M","5Y","10Y","30Y"],type="log")
+            curve_fig.update_yaxes(title="Yield %",ticksuffix="%")
+            st.plotly_chart(curve_fig,use_container_width=True,config={"displaylogo":False})
+        with history_col:
+            section_header("RATES HISTORY", "Treasury Yields · 1Y", "One-year co-movement and steepening across key Treasury maturities.")
+            history_fig = go.Figure()
+            history_colors = {"3M":"#f0a13a","5Y":"#2987cf","10Y":"#a4a9b0","30Y":"#35a85d"}
+            for maturity,ticker in YIELD_TICKERS.items():
+                if ticker not in prices:
+                    continue
+                s=prices[ticker].dropna().tail(252)
+                if s.empty:
+                    continue
+                history_fig.add_trace(go.Scatter(x=s.index,y=s,name=maturity,line=dict(color=history_colors[maturity],width=1.8),
+                    hovertemplate=f"<b>UST {maturity}</b><br>%{{x|%Y-%m-%d}}<br>%{{y:.3f}}%<extra></extra>"))
+            base_layout(history_fig,420,"x unified")
+            history_fig.update_yaxes(title="Yield %",ticksuffix="%")
+            st.plotly_chart(history_fig,use_container_width=True,config={"displaylogo":False})
+
+        section_header("LEVEL & CHANGE", "Treasury Yields · Level & Change", "Red indicates falling yields; green indicates rising yields.")
+        if yield_df.empty:
+            st.warning("Treasury yield-index data was unavailable in this refresh.")
+        else:
+            yield_style=yield_df.style.format({"Yield":"{:.3f}%","1D (bps)":"{:+.1f}","1W (bps)":"{:+.1f}","1M (bps)":"{:+.1f}","YTD (bps)":"{:+.1f}"},na_rep="—").map(
+                color_return,subset=["1D (bps)","1W (bps)","1M (bps)","YTD (bps)"])
+            st.dataframe(yield_style,use_container_width=True,hide_index=True,height=220)
+
+    section_header("CREDIT & REAL RATES", "Credit Spreads, Corporate Yields, Real Yields & Breakevens", "Daily FRED series (ICE BofA indices for credit). Each series degrades independently.")
+    rate_series = {**ax.CREDIT_OAS_SERIES, **ax.CREDIT_YIELD_SERIES, **ax.REAL_RATE_SERIES}
+    fred_rates, fred_rate_status = load_fred_series(tuple(rate_series))
+    credit_window = st.radio("Credit window", ["3M", "6M", "YTD", "1Y", "3Y", "MAX"], index=3, horizontal=True, key="credit_window", label_visibility="collapsed")
+    for panel_title, series_map, log_axis in (("Credit Spreads by Rating (OAS)", ax.CREDIT_OAS_SERIES, True),
+                                              ("High-Yield & Investment-Grade Effective Yields", ax.CREDIT_YIELD_SERIES, False),
+                                              ("Real Yields & Inflation Breakevens", ax.REAL_RATE_SERIES, False)):
+        available = [sid for sid in series_map if sid in fred_rates and not fred_rates[sid].dropna().empty]
+        if not available:
+            st.warning(f"{panel_title}: FRED data unavailable in this refresh.")
+            continue
+        panel = fred_rates[available].dropna(how="all")
+        panel_end = panel.index[-1]
+        panel_start = {"3M": panel_end - pd.DateOffset(months=3), "6M": panel_end - pd.DateOffset(months=6), "YTD": pd.Timestamp(panel_end.year, 1, 1),
+                       "1Y": panel_end - pd.DateOffset(years=1), "3Y": panel_end - pd.DateOffset(years=3), "MAX": panel.index[0]}[credit_window]
+        rate_fig = go.Figure()
+        latest_text = []
+        for sid, color in zip(available, ("#2987cf", "#35a85d", "#f0a13a", "#ff5874", "#a4a9b0")):
+            observed = fred_rates[sid].dropna()
+            latest_text.append(f"{series_map[sid]} {observed.iloc[-1]:.2f}% ({observed.index[-1]:%Y-%m-%d})")
+            shown = observed[observed.index >= panel_start]
+            rate_fig.add_trace(go.Scatter(x=shown.index, y=shown, name=series_map[sid], line=dict(color=color, width=1.7),
+                                          hovertemplate=f"<b>{series_map[sid]}</b><br>%{{x|%Y-%m-%d}}<br>%{{y:.2f}}%<extra></extra>"))
+        st.markdown(f"**{panel_title}**")
+        base_layout(rate_fig, 340, "x unified")
+        rate_fig.update_yaxes(ticksuffix="%", type="log" if log_axis else "linear")
+        st.plotly_chart(rate_fig, use_container_width=True, config={"displaylogo": False})
+        missing_ids = [series_map[sid] for sid in series_map if fred_rate_status.get(sid) != "live"]
+        st.caption("Latest: " + " · ".join(latest_text) + (f" · not live: {', '.join(missing_ids)}" if missing_ids else ""))
 
 with tab_xray:
-    section_header("LOOK-THROUGH RISK","ETF X-RAY · 底层真实杠杆敞口穿透器",
-                   "发行商持仓优先；输入为组合资金权重，名义权重不含杠杆，有效 Beta 敞口按 ETF 倍数放大。")
+    section_header("LOOK-THROUGH RISK","ETF X-RAY · Look-Through Leverage Exposure",
+                   "Issuer holdings are preferred. Inputs are portfolio capital weights; nominal exposure excludes leverage and effective beta exposure applies each ETF multiplier.")
     allocator=st.columns(4)
     allocation={
-        "TQQQ":allocator[0].number_input("TQQQ · 3x 纳指 (%)",0.0,100.0,30.0,1.0,key="xray_tqqq"),
-        "SOXL":allocator[1].number_input("SOXL · 3x 半导体 (%)",0.0,100.0,20.0,1.0,key="xray_soxl"),
-        "QQQ":allocator[2].number_input("QQQ · 纳指基准 (%)",0.0,100.0,30.0,1.0,key="xray_qqq"),
-        "CASH":allocator[3].number_input("现金 (%)",0.0,100.0,20.0,1.0,key="xray_cash"),
+        "TQQQ":allocator[0].number_input("TQQQ · 3x Nasdaq (%)",0.0,100.0,30.0,1.0,key="xray_tqqq"),
+        "SOXL":allocator[1].number_input("SOXL · 3x Semiconductors (%)",0.0,100.0,20.0,1.0,key="xray_soxl"),
+        "QQQ":allocator[2].number_input("QQQ · Nasdaq Core (%)",0.0,100.0,30.0,1.0,key="xray_qqq"),
+        "CASH":allocator[3].number_input("Cash (%)",0.0,100.0,20.0,1.0,key="xray_cash"),
     }
     allocation_sum=sum(allocation.values())
     if abs(allocation_sum-100)>.01:
-        st.warning(f"当前权重合计 {allocation_sum:.1f}%，请调整至 100%；下方仍按输入原值计算，不进行隐式归一化。")
+        st.warning(f"Weights total {allocation_sum:.1f}%. Adjust to 100%; calculations below use the entered values without implicit normalization.")
     qqq_holdings,qqq_source=load_etf_holdings("QQQ"); soxx_holdings,soxx_source=load_etf_holdings("SOXX")
     exposure_rows=[]
     for portfolio_etf,lookthrough,leverage in (("TQQQ",qqq_holdings,3.0),("SOXL",soxx_holdings,3.0),("QQQ",qqq_holdings,1.0)):
@@ -3119,15 +3514,15 @@ with tab_xray:
                 "Source ETF":portfolio_etf})
     exposure=pd.DataFrame(exposure_rows)
     if exposure.empty:
-        st.warning("底层持仓暂不可用。")
+        st.warning("Underlying holdings are currently unavailable.")
     else:
         aggregate=exposure.groupby(["Ticker","Name"],as_index=False)[["Nominal","Effective"]].sum()
-        aggregate["实际名义权重 (%)"]=aggregate["Nominal"]*100
-        aggregate["有效 Beta 敞口 (%)"]=aggregate["Effective"]*100
-        aggregate["集中度风险"]=np.where(aggregate["有效 Beta 敞口 (%)"]>25,"⚠️ 单一个股杠杆集中度过高","🟢 可控")
-        aggregate=aggregate.sort_values("有效 Beta 敞口 (%)",ascending=False)
+        aggregate["Nominal Weight (%)"]=aggregate["Nominal"]*100
+        aggregate["Effective Beta Exposure (%)"]=aggregate["Effective"]*100
+        aggregate["Concentration Risk"]=np.where(aggregate["Effective Beta Exposure (%)"]>25,"⚠️ Excessive single-name leverage","🟢 Controlled")
+        aggregate=aggregate.sort_values("Effective Beta Exposure (%)",ascending=False)
         gross_beta=(allocation["TQQQ"]*3+allocation["SOXL"]*3+allocation["QQQ"])/100
-        top_effective=float(aggregate["有效 Beta 敞口 (%)"].iloc[0]); top_name=str(aggregate["Ticker"].iloc[0])
+        top_effective=float(aggregate["Effective Beta Exposure (%)"].iloc[0]); top_name=str(aggregate["Ticker"].iloc[0])
         xray_cards=st.columns(4)
         xray_cards[0].metric("PORTFOLIO ALLOCATION",f"{allocation_sum:.1f}%",delta_color="off")
         xray_cards[1].metric("GROSS BETA EXPOSURE",f"{gross_beta:.2f}x",delta_color="off")
@@ -3135,41 +3530,84 @@ with tab_xray:
         xray_cards[3].metric("CONCENTRATION LOCK","🚨 HIGH" if top_effective>25 else "🟢 CONTROLLED",delta_color="off")
         table_col,chart_col=st.columns([1.0,1.15],gap="medium")
         with table_col:
-            section_header("CORE HOLDINGS","组合穿透前十大核心重仓股","同一股票在 QQQ 与半导体篮子中的敞口合并计算。")
-            output=aggregate.head(10)[["Ticker","Name","实际名义权重 (%)","有效 Beta 敞口 (%)","集中度风险"]]
-            style=output.style.format({"实际名义权重 (%)":"{:.2f}%","有效 Beta 敞口 (%)":"{:.2f}%"}).map(
-                lambda value:"color:#ff5874;font-weight:700" if str(value).startswith("⚠️") else "color:#31d6a0",subset=["集中度风险"])
+            section_header("CORE HOLDINGS","Top Look-Through Equity Exposures","Exposure to the same stock is aggregated across QQQ and semiconductor baskets.")
+            output=aggregate.head(10)[["Ticker","Name","Nominal Weight (%)","Effective Beta Exposure (%)","Concentration Risk"]]
+            style=output.style.format({"Nominal Weight (%)":"{:.2f}%","Effective Beta Exposure (%)":"{:.2f}%"}).map(
+                lambda value:"color:#ff5874;font-weight:700" if str(value).startswith("⚠️") else "color:#31d6a0",subset=["Concentration Risk"])
             st.dataframe(style,use_container_width=True,hide_index=True,height=430)
         with chart_col:
-            section_header("LEVERAGE MAP","Nominal vs Effective Exposure","橙色为投入资本穿透，青色为考虑 3 倍杠杆后的有效 Beta 冲击。")
-            top=aggregate.head(10).sort_values("有效 Beta 敞口 (%)")
+            section_header("LEVERAGE MAP","Nominal vs Effective Exposure","Orange shows look-through invested capital; cyan shows effective beta exposure after leverage.")
+            top=aggregate.head(10).sort_values("Effective Beta Exposure (%)")
             xray_fig=go.Figure()
-            xray_fig.add_trace(go.Bar(y=top["Ticker"],x=top["实际名义权重 (%)"],orientation="h",name="Nominal Weight",marker_color="#f0a13a"))
-            xray_fig.add_trace(go.Bar(y=top["Ticker"],x=top["有效 Beta 敞口 (%)"],orientation="h",name="Effective Beta",marker_color="#35d5ff"))
+            xray_fig.add_trace(go.Bar(y=top["Ticker"],x=top["Nominal Weight (%)"],orientation="h",name="Nominal Weight",marker_color="#f0a13a"))
+            xray_fig.add_trace(go.Bar(y=top["Ticker"],x=top["Effective Beta Exposure (%)"],orientation="h",name="Effective Beta",marker_color="#35d5ff"))
             xray_fig.add_vline(x=25,line_dash="dash",line_color="#ff5874",annotation_text="25% CONCENTRATION")
             base_layout(xray_fig,430,"y unified"); xray_fig.update_layout(barmode="group"); xray_fig.update_xaxes(title="Portfolio Exposure (%)")
             st.plotly_chart(xray_fig,use_container_width=True,config={"displaylogo":False})
-        st.caption(f"QQQ 底层来源：{qqq_source} · SOXL 使用 SOXX 穿透，来源：{soxx_source}。发行商接口失败时会明确标记为内置参考基准；不会伪装成实时持仓。")
+        st.caption(f"QQQ holdings source: {qqq_source}. SOXL look-through uses SOXX holdings from {soxx_source}. Issuer failures are explicitly labeled as built-in references and never presented as live holdings.")
 
 with tab_deep:
-    section_header("MACRO FINANCIAL CONDITIONS","Macro Deep Dive · FRED 宏观金融压力与真实通胀",
-                   "免 API Key 直连 FRED / OFR 官方 CSV；失败时回退至随应用发布的注明日期的历史快照。")
+    section_header("MACRO SNAPSHOT","Latest Prints · Change vs Prior","FRED series; each card shows the latest published value, its observation month and the change from the previous print.")
+    macro_frame,macro_status=load_fred_series(macro.SERIES_IDS)
+    for card_row in (macro.SNAPSHOT_CARDS[:4],macro.SNAPSHOT_CARDS[4:]):
+        for col,(card_label,series_id,kind,unit) in zip(st.columns(4),card_row):
+            observed=macro_frame[series_id] if series_id in macro_frame else pd.Series(dtype=float)
+            if kind=="level" and series_id=="DFEDTARU" and not observed.dropna().empty:
+                col.metric(card_label,f"{observed.dropna().iloc[-1]:.2f}%",f"{observed.dropna().index[-1]:%Y-%m-%d}",delta_color="off",delta_arrow="off")
+                continue
+            card=macro.latest_print(observed,kind)
+            if card["period"] is None:
+                col.metric(card_label,"N/A",delta_color="off"); continue
+            digits=0 if unit=="k" else 2
+            change=card["value"]-card["prior"]
+            arrow="" if not np.isfinite(change) or change==0 else (" ▲" if change>0 else " ▼")
+            col.metric(card_label,f"{card['value']:,.{digits}f}{unit}",f"{card['period'].strftime('%b %Y')}{arrow}",delta_color="off",delta_arrow="off")
+    macro_end=pd.Timestamp.today().to_period("M")-1
+    for macro_section in macro.SECTIONS:
+        # Each table ends at its own latest published month (inflation lags labor by one release).
+        published=[macro.transform(macro_frame[sid],kind).dropna().index.max() for _,_,sid,kind in macro.SECTIONS[macro_section]
+                   if kind!="quarterly" and sid in macro_frame and not macro.transform(macro_frame[sid],kind).dropna().empty]
+        section_table=macro.monthly_table(macro_frame,macro_section,min(macro_end,max(published)) if published else macro_end)
+        month_cols=[c for c in section_table.columns if c not in ("Metric","Unit")]
+        st.markdown(f"**{macro_section} · last 12 months**")
+        st.dataframe(section_table.style.format({c:"{:,.2f}" for c in month_cols},na_rep="—"),use_container_width=True,hide_index=True)
+    macro_offline=[series_id for series_id,source in macro_status.items() if source!="live"]
+    st.caption("Blank = not published. Quarterly prints repeat across their quarter."+(f" Not live: {', '.join(macro_offline)}." if macro_offline else ""))
+
+    section_header("FED POLICY PATH","Market-Implied Rate Path","Atlanta Fed Market Probability Tracker (CME 3-month SOFR options). Cut / hike = probability that average SOFR in the window is below / above the current target range; hold = the remainder.")
+    try:
+        with st.spinner("Loading Atlanta Fed probability tracker…"):
+            path_df,path_info=load_policy_path()
+    except Exception as exc:
+        path_df,path_info=pd.DataFrame(),{}
+        st.warning(f"Atlanta Fed tracker unavailable: {type(exc).__name__}")
+    if not path_df.empty:
+        st.caption(f"Observation date {path_info['as_of']} · current target range {path_info['target_range']}")
+        path_fig=go.Figure(go.Scatter(x=path_df["Horizon"],y=path_df["Implied rate (%)"],mode="lines+markers",line=dict(color="#f0a13a",width=2),
+                                      hovertemplate="%{x}<br>%{y:.2f}%<extra></extra>"))
+        base_layout(path_fig,320,"x unified"); path_fig.update_yaxes(title="Implied rate",ticksuffix="%")
+        st.plotly_chart(path_fig,use_container_width=True,config={"displaylogo":False})
+        st.dataframe(path_df.drop(columns="Window start").style.format({"Implied rate (%)":"{:.2f}","vs target midpoint (bps)":"{:+.0f}",
+                     "Cut (%)":"{:.1f}","Hold (%)":"{:.1f}","Hike (%)":"{:.1f}"},na_rep="—"),use_container_width=True,hide_index=True)
+
+    section_header("MACRO FINANCIAL CONDITIONS","Macro Deep Dive · FRED Financial Stress & Inflation",
+                   "Direct FRED / OFR public CSV access without an API key, with a dated bundled snapshot as fallback.")
     fred_ids=("NFCI","OFRFSI","PCETRIM12M159SFRBDAL","PCETRIM1M158SFRBDAL","PCEPILFE","PCEPI","PI","PCE")
     fred,fred_status=load_fred_series(fred_ids)
     offline_ids=[series_id for series_id,source in fred_status.items() if source=="offline"]
     unavailable_ids=[series_id for series_id,source in fred_status.items() if source=="unavailable"]
     if offline_ids:
         offline_dates=[f"{series_id} {fred[series_id].dropna().index[-1]:%Y-%m-%d}" for series_id in offline_ids]
-        st.caption("离线基准（非实时）："+" · ".join(offline_dates)+"。网络恢复后将优先使用官方新值。")
+        st.caption("Offline fallback (not live): "+" · ".join(offline_dates)+". New official values take priority when connectivity returns.")
     if unavailable_ids:
-        st.info("以下序列本次不可用："+", ".join(unavailable_ids)+"。")
+        st.info("Unavailable in this refresh: "+", ".join(unavailable_ids)+".")
     macro_left,macro_right=st.columns(2,gap="medium")
     with macro_left:
         nfci=fred["NFCI"].dropna() if "NFCI" in fred else pd.Series(dtype=float)
         latest_nfci=float(nfci.iloc[-1]) if not nfci.empty else np.nan
         section_header("FINANCIAL CONDITIONS",f"NFCI · Current {'N/A' if not np.isfinite(latest_nfci) else f'{latest_nfci:+.3f}'}",
-                       "0 为历史中性；负值表示金融条件偏宽松，正值表示偏收紧。")
-        if nfci.empty: st.info("NFCI 暂不可用。")
+                       "Zero is historically neutral; negative values indicate looser conditions and positive values tighter conditions.")
+        if nfci.empty: st.info("NFCI is currently unavailable.")
         else:
             view=nfci[nfci.index>=nfci.index[-1]-pd.Timedelta(days=365)]
             nfci_fig=go.Figure(go.Scatter(x=view.index,y=view,mode="lines",name="NFCI",fill="tozeroy",
@@ -3181,8 +3619,8 @@ with tab_deep:
         ofr=fred["OFRFSI"].dropna() if "OFRFSI" in fred else pd.Series(dtype=float)
         latest_ofr=float(ofr.iloc[-1]) if not ofr.empty else np.nan
         section_header("SYSTEMIC STRESS",f"OFR Financial Stress Index · Current {'N/A' if not np.isfinite(latest_ofr) else f'{latest_ofr:+.2f}'}",
-                       "0 为中性压力；+2 为本面板的战术高压警戒线。")
-        if ofr.empty: st.info("OFR FSI 暂不可用。")
+                       "Zero is neutral stress; +2 is the tactical high-stress threshold used by this dashboard.")
+        if ofr.empty: st.info("OFR FSI is currently unavailable.")
         else:
             view=ofr[ofr.index>=ofr.index[-1]-pd.Timedelta(days=365)]
             ofr_fig=go.Figure(go.Scatter(x=view.index,y=view,mode="lines",name="OFR FSI",fill="tozeroy",line=dict(color="#f0a13a",width=2.2)))
@@ -3191,49 +3629,49 @@ with tab_deep:
             base_layout(ofr_fig,420,"x unified"); ofr_fig.update_yaxes(title="OFR FSI")
             st.plotly_chart(ofr_fig,use_container_width=True,config={"displaylogo":False})
     section_header("INFLATION TAPE","Inflation · Last 12 Monthly Releases",
-                   "Headline/Core 为价格指数同比；Trimmed Mean 采用 Dallas Fed 官方序列；收入与支出为环比。每行独立着色，绿色为该行低位、红色为高位。")
+                   "Headline/Core are year-over-year price-index changes; Trimmed Mean uses Dallas Fed series; income and spending are month-over-month. Each row is colored independently.")
     inflation=inflation_release_table(fred)
     if inflation.empty:
-        st.info("通胀与收支月度序列暂不可用。")
+        st.info("Monthly inflation, income and spending series are currently unavailable.")
     else:
         st.dataframe(heat_style_table(inflation),use_container_width=True,height=285)
-        st.caption("单位：% · 6M Trimmed Mean 由官方 1M 年化序列按复合方式计算。FRED 数据发布存在月度/周度时滞，标题中的当前值指各自最后有效发布日期。")
+        st.caption("Units: %. The 6M Trimmed Mean is compounded from the official 1M annualized series. FRED releases have monthly or weekly lags; each current value refers to its latest valid publication date.")
 
 with tab_pulse:
-    section_header("EVENT PULSE", "Breaking News & Market Data · 爆点新闻与数据", "新闻来自 Yahoo Finance；市场影响由可复现的价格、波动率、信用与广度规则评估。")
+    section_header("EVENT PULSE", "Breaking News & Market Data", "Headlines are sourced from Yahoo Finance; market impact is classified with reproducible price, volatility, credit and breadth rules.")
     signal_rows=[]
     spy=prices["SPY"].dropna(); spy200=spy.rolling(200,min_periods=200).mean().iloc[-1]
     spy_dist=(spy.iloc[-1]/spy200-1)*100
-    signal_rows.append({"Indicator":"SPY vs 200DMA","Current":f"{spy_dist:+.2f}%","Signal":"利多" if spy_dist>0 else "利空",
-                        "Score":1 if spy_dist>0 else -1,"Interpretation":"指数位于长期趋势线上方" if spy_dist>0 else "指数跌破长期趋势线"})
+    signal_rows.append({"Indicator":"SPY vs 200DMA","Current":f"{spy_dist:+.2f}%","Signal":"Supportive" if spy_dist>0 else "Adverse",
+                        "Score":1 if spy_dist>0 else -1,"Interpretation":"Index is above its long-term trend" if spy_dist>0 else "Index is below its long-term trend"})
     if "^VIX" in prices and not prices["^VIX"].dropna().empty:
         vix=prices["^VIX"].dropna(); vix_now=float(vix.iloc[-1]); vix_day=last_return(vix,1)
         vix_score=1 if vix_now<20 and vix_day<=0 else (-1 if vix_now>25 or vix_day>8 else 0)
-        signal_rows.append({"Indicator":"VIX","Current":f"{vix_now:.2f} ({vix_day:+.1f}% 1D)","Signal":{1:"利多",0:"中性",-1:"利空"}[vix_score],
-                            "Score":vix_score,"Interpretation":"低波动 / 回落" if vix_score==1 else ("波动率压力上升" if vix_score==-1 else "波动率处于中间区间")})
+        signal_rows.append({"Indicator":"VIX","Current":f"{vix_now:.2f} ({vix_day:+.1f}% 1D)","Signal":{1:"Supportive",0:"Neutral",-1:"Adverse"}[vix_score],
+                            "Score":vix_score,"Interpretation":"Low / declining volatility" if vix_score==1 else ("Volatility pressure is rising" if vix_score==-1 else "Volatility is in the middle range")})
     if all(t in prices for t in ["HYG","LQD"]):
         credit=prices["HYG"].div(prices["LQD"]); change=last_return(credit,20); score=1 if change>.3 else (-1 if change<-.3 else 0)
-        signal_rows.append({"Indicator":"HYG / LQD Credit","Current":f"{change:+.2f}% 1M","Signal":{1:"利多",0:"中性",-1:"利空"}[score],"Score":score,
-                            "Interpretation":"信用风险偏好改善" if score==1 else ("信用风险偏好走弱" if score==-1 else "信用环境平稳")})
+        signal_rows.append({"Indicator":"HYG / LQD Credit","Current":f"{change:+.2f}% 1M","Signal":{1:"Supportive",0:"Neutral",-1:"Adverse"}[score],"Score":score,
+                            "Interpretation":"Credit risk appetite is improving" if score==1 else ("Credit risk appetite is weakening" if score==-1 else "Credit conditions are stable")})
     small_ratio=prices["IWM"].div(prices["SPY"]); small_change=last_return(small_ratio,20); score=1 if small_change>.5 else (-1 if small_change<-.5 else 0)
-    signal_rows.append({"Indicator":"IWM / SPY Breadth","Current":f"{small_change:+.2f}% 1M","Signal":{1:"利多",0:"中性",-1:"利空"}[score],"Score":score,
-                        "Interpretation":"小盘扩散、风险偏好改善" if score==1 else ("行情集中于大盘股" if score==-1 else "大小盘表现接近")})
+    signal_rows.append({"Indicator":"IWM / SPY Breadth","Current":f"{small_change:+.2f}% 1M","Signal":{1:"Supportive",0:"Neutral",-1:"Adverse"}[score],"Score":score,
+                        "Interpretation":"Small-cap participation is broadening" if score==1 else ("Leadership is concentrated in large caps" if score==-1 else "Small and large caps are moving similarly")})
     breadth_net=(sp_adv-sp_dec)/500*100 if sp_missing<500 else np.nan
     score=1 if np.isfinite(breadth_net) and breadth_net>15 else (-1 if np.isfinite(breadth_net) and breadth_net<-15 else 0)
     signal_rows.append({"Indicator":"S&P 500 Company Breadth","Current":"N/A" if not np.isfinite(breadth_net) else f"{breadth_net:+.1f}% net",
-                        "Signal":{1:"利多",0:"中性",-1:"利空"}[score],"Score":score,
-                        "Interpretation":"上涨公司明显占优" if score==1 else ("下跌公司明显占优" if score==-1 else "市场内部较均衡或数据不完整")})
+                        "Signal":{1:"Supportive",0:"Neutral",-1:"Adverse"}[score],"Score":score,
+                        "Interpretation":"Advancers clearly dominate" if score==1 else ("Decliners clearly dominate" if score==-1 else "Internals are balanced or incomplete")})
     if all(t in prices for t in ["CPER","GLD"]):
         cyclical=prices["CPER"].div(prices["GLD"]); change=last_return(cyclical,20); score=1 if change>1 else (-1 if change<-1 else 0)
-        signal_rows.append({"Indicator":"Copper / Gold","Current":f"{change:+.2f}% 1M","Signal":{1:"利多",0:"中性",-1:"利空"}[score],"Score":score,
-                            "Interpretation":"周期预期升温" if score==1 else ("防御资产相对占优" if score==-1 else "宏观周期信号中性")})
+        signal_rows.append({"Indicator":"Copper / Gold","Current":f"{change:+.2f}% 1M","Signal":{1:"Supportive",0:"Neutral",-1:"Adverse"}[score],"Score":score,
+                            "Interpretation":"Cyclical expectations are improving" if score==1 else ("Defensive assets are outperforming" if score==-1 else "Macro cycle signal is neutral")})
     if "UUP" in prices:
         dollar_change=last_return(prices["UUP"],20); score=1 if dollar_change<-.7 else (-1 if dollar_change>.7 else 0)
-        signal_rows.append({"Indicator":"U.S. Dollar · UUP","Current":f"{dollar_change:+.2f}% 1M","Signal":{1:"利多",0:"中性",-1:"利空"}[score],"Score":score,
-                            "Interpretation":"美元回落缓解金融条件" if score==1 else ("美元走强压制风险资产" if score==-1 else "美元变化温和")})
+        signal_rows.append({"Indicator":"U.S. Dollar · UUP","Current":f"{dollar_change:+.2f}% 1M","Signal":{1:"Supportive",0:"Neutral",-1:"Adverse"}[score],"Score":score,
+                            "Interpretation":"A softer dollar eases financial conditions" if score==1 else ("Dollar strength pressures risk assets" if score==-1 else "Dollar movement is moderate")})
     signal_df=pd.DataFrame(signal_rows)
     composite=int(signal_df["Score"].sum()); max_score=max(1,len(signal_df)); normalized=composite/max_score*100
-    regime="RISK-ON · 偏利多" if normalized>=25 else ("RISK-OFF · 偏利空" if normalized<=-25 else "MIXED · 中性分化")
+    regime="RISK-ON · SUPPORTIVE" if normalized>=25 else ("RISK-OFF · ADVERSE" if normalized<=-25 else "MIXED · NEUTRAL")
     pulse_cards=st.columns(4)
     pulse_cards[0].metric("COMPOSITE REGIME",regime,delta_color="off")
     pulse_cards[1].metric("SIGNAL SCORE",f"{composite:+d} / {max_score}",delta_color="off")
@@ -3241,21 +3679,56 @@ with tab_pulse:
     pulse_cards[3].metric("VIX",f"{prices['^VIX'].dropna().iloc[-1]:.2f}" if "^VIX" in prices and not prices["^VIX"].dropna().empty else "N/A",delta_color="off")
     data_col,news_col=st.columns([.9,1.1],gap="medium")
     with data_col:
-        section_header("DATA IMPACT", "Market Impact Matrix · 对股市影响", "绿色利多、红色利空、灰色中性；规则只反映当前数据状态。")
+        section_header("DATA IMPACT", "Market Impact Matrix", "Green is supportive, red is adverse and gray is neutral. Rules describe the current data state only.")
         impact_style=signal_df.drop(columns=["Score"]).style.map(
-            lambda v:"color:#31d6a0;font-weight:700" if v=="利多" else ("color:#ff5874;font-weight:700" if v=="利空" else "color:#9aa8b9"),subset=["Signal"])
+            lambda v:"color:#31d6a0;font-weight:700" if v=="Supportive" else ("color:#ff5874;font-weight:700" if v=="Adverse" else "color:#9aa8b9"),subset=["Signal"])
         st.dataframe(impact_style,use_container_width=True,hide_index=True,height=430)
     with news_col:
-        section_header("BREAKING TAPE", "Market-Moving Headlines · 爆点新闻", "聚合 SPY、QQQ、VIX 与大型科技相关最新标题；点击标题打开原文。")
+        section_header("BREAKING TAPE", "Market-Moving Headlines", "Aggregates recent SPY, QQQ, VIX and large-cap technology headlines. Open a headline to view the source.")
         try:
             news_df=load_market_news(("SPY","QQQ","^VIX","NVDA"),7)
         except Exception:
             news_df=pd.DataFrame()
         if news_df.empty:
-            st.info("本次 Yahoo Finance 未返回新闻，稍后刷新即可重试。")
+            st.info("Yahoo Finance returned no headlines in this refresh. Try again later.")
         else:
             st.dataframe(news_df[["Time","Source","Headline","URL"]],use_container_width=True,hide_index=True,height=430,
                 column_config={"URL":st.column_config.LinkColumn("Open",display_text="↗ Read")})
-    st.caption("自动解读依据市场代理指标而非自然语言情绪模型；突发新闻本身仍需阅读原文并核验发布时间。")
+    st.caption("Automated interpretation uses market proxies rather than a natural-language sentiment model. Read the source and verify publication time for breaking news.")
+
+with st.expander("DATA FRESHNESS · source, latest observation and sessions behind"):
+    now_eastern=datetime.now(pytz.timezone("US/Eastern"))
+    today_et=now_eastern.date()
+    last_session=(today_et if mcal.is_trading_day(today_et) and now_eastern.time().replace(tzinfo=None)>=mcal.close_time(today_et)
+                  else mcal.previous_trading_day(today_et))
+    freshness=[]
+
+    def add_freshness(dataset: str,source: str,observed,mode: str="") -> None:
+        if observed is None or pd.isna(observed):
+            freshness.append({"Dataset":dataset,"Source":source,"Latest":"—","Sessions behind":np.nan,"Status":"UNAVAILABLE"}); return
+        day=pd.Timestamp(observed).date(); behind=mcal.sessions_behind(day,last_session)
+        state="CURRENT" if behind<=1 else ("LAGGING" if behind<=3 else "STALE")
+        if mode and mode!="live": state=f"{state} · {mode.upper()}"
+        freshness.append({"Dataset":dataset,"Source":source,"Latest":f"{day:%Y-%m-%d}","Sessions behind":behind,"Status":state})
+
+    def last_observation(frame,column):
+        return frame[column].dropna().index.max() if column in frame and not frame[column].dropna().empty else None
+
+    add_freshness("Daily prices","Yahoo Finance",latest_date)
+    add_freshness("S&P 500 breadth","Yahoo Finance",sp500_breadth_prices.dropna(how="all").index.max() if not sp500_breadth_prices.empty else None)
+    add_freshness("Treasury par curve","U.S. Treasury",curve_status.get("as_of"),curve_status.get("source",""))
+    for series_id,name in (("BAMLH0A0HYM2","HY credit spread"),("DFII10","10Y real yield"),("T10YIE","10Y breakeven")):
+        add_freshness(name,f"FRED {series_id}",last_observation(fred_rates,series_id),fred_rate_status.get(series_id,""))
+    add_freshness("Fed implied path","Atlanta Fed",path_info.get("as_of") if path_info else None)
+    for symbol in PRIMARY_FLOW_ETFS:
+        records=_read_baseline_records(symbol)
+        newest=None
+        if not records.empty:
+            newest=pd.to_datetime(records["date"] if "date" in records else records.index,errors="coerce").max()
+        add_freshness(f"{symbol} issuer shares","Issuer files in data/",newest)
+    st.dataframe(pd.DataFrame(freshness),use_container_width=True,hide_index=True)
+    upcoming=sorted((day,name) for year in (today_et.year,today_et.year+1) for day,name in mcal.nyse_holidays(year).items() if day>=today_et)[:4]
+    st.caption(f"Last completed NYSE session: {last_session:%Y-%m-%d}. Next closures: "+" · ".join(f"{day:%Y-%m-%d} {name}" for day,name in upcoming)
+               +". Monthly macro series are dated by observation month in Macro Deep Dive and are not judged here.")
 
 st.caption(f"DATA {latest_date:%Y-%m-%d} · SOURCE YAHOO FINANCE · LIVE PULSE CACHE 45S · RESEARCH CACHE 15M · STATIC SECTOR / CONSTITUENT WEIGHTS ARE VISUAL PROXIES · FOR RESEARCH ONLY, NOT INVESTMENT ADVICE")
