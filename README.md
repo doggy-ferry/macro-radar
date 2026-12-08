@@ -23,6 +23,14 @@ It is a decision-support tool, not an autonomous trading system, a forecasting m
 - **10 ETF X-Ray** — look-through nominal and leveraged equity exposure
 - **11 Macro Deep Dive** — FRED financial conditions, systemic stress and inflation releases
 - **12 Event Pulse** — market-impact matrix and market-moving headlines
+- **13 Company Research** — SEC-sourced valuation, peers, statements, dividends, filings, DCF and sum-of-the-parts
+- **14 Rebalancing** — drift and trade blotter with rebalancing-rule backtests
+
+A command bar above the tabs (Ctrl+K) jumps to a panel by function code, e.g. `DCF MSFT`, `GP SPY`, `YCRV`, `MACRO`; hover its help icon for the list. Tab 11 also lists upcoming major releases from the public FRED release calendar.
+
+Approximations of features whose reference method is unpublished: Tab 03 estimated ETF net flows (change in shares outstanding × prior NAV, State Street SPDR funds only), Tab 04 commodity board (free front-month futures, not spot), Tab 10 ETF and portfolio X-Ray (full holdings for SPDR funds, Yahoo top ten for others).
+
+Company lookup is automatic for S&P 500 members. For other tickers set the `SEC_USER_AGENT` environment variable to a name and contact address, as SEC's fair-access policy asks. Constituent weights come from State Street daily holdings; Nasdaq-100 P/E from worldperatio.com.
 
 Option-chain, gamma and unusual-options modules are intentionally excluded from this public English edition. They are not fetched in the active application path.
 

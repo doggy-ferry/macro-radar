@@ -152,3 +152,33 @@ def policy_path(rows: pd.DataFrame, today: pd.Timestamp | None = None) -> tuple[
         "Hike (%)": hike,
     }).reset_index(drop=True)
     return path.dropna(subset=["Implied rate (%)"]), {"as_of": str(data["date"].iloc[0]), "target_range": target}
+
+
+RELEASE_CALENDAR_URL = "https://fred.stlouisfed.org/releases/calendar?rid={rid}&y={year}"
+RELEASES = {50: "Employment Situation (nonfarm payrolls)", 10: "Consumer Price Index", 9: "Advance Retail Sales",
+            53: "Gross Domestic Product", 54: "Personal Income & Outlays (PCE)"}
+
+
+def parse_release_dates(html: str) -> list[pd.Timestamp]:
+    """Release timestamps in US Eastern time. FRED's public calendar prints US Central time."""
+    blocks = re.split(r'font-weight: bold;">(\w+day [A-Z][a-z]+ \d{2}, \d{4})<', html)[1:]
+    out = []
+    for day, body in zip(blocks[::2], blocks[1::2]):
+        date = pd.to_datetime(day, format="%A %B %d, %Y")
+        clock = re.search(r"\b(\d{1,2}):(\d{2}) ([ap]m)\b", body)
+        if clock:
+            hour = int(clock[1]) % 12 + (12 if clock[3] == "pm" else 0)
+            date += pd.Timedelta(hours=hour + 1, minutes=int(clock[2]))
+        out.append(date)
+    return out
+
+
+def upcoming_releases(dates: dict[int, list[pd.Timestamp]], today: pd.Timestamp) -> pd.DataFrame:
+    rows = []
+    for rid, name in RELEASES.items():
+        later = sorted(d for d in dates.get(rid, []) if d.normalize() >= today.normalize())
+        for date in later[:3]:
+            rows.append({"Date": date, "Release": name, "Days away": (date.normalize() - today.normalize()).days})
+    if not rows:
+        return pd.DataFrame(columns=["Date", "Release", "Days away"])
+    return pd.DataFrame(rows).sort_values(["Date", "Release"]).reset_index(drop=True)

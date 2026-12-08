@@ -33,6 +33,16 @@ import treasury_curve as tsy
 import analytics_extras as ax
 import macro_data as macro
 import market_calendar as mcal
+import market_pages as mpages
+from views.market_views import render_index_dashboard, render_gics_rotation
+from views.command_bar import render_command_bar
+from views.company_views import render_company
+from views.flow_views import COMMODITIES as FUTURES, render_commodities, render_flow_map
+from views.xray_views import render_etf_xray, render_portfolio_xray
+import etf_analytics as etfa
+from views.rebalance_views import render_rebalancing
+from views.technical_views import render_single_ticker, render_weight_treemap, render_regime_map
+import sec_fundamentals as secf
 from market_internals import drawdown_detail
 from technical_indicators import (TIMEFRAME_SOURCE, resample_ohlcv, bollinger_bands,
     anchored_vwap, adx_di, ssl_hybrid, heikin_trend, candle_patterns)
@@ -369,6 +379,228 @@ def load_split_adjusted_close(ticker: str) -> pd.Series:
     if len(close) and close.index[-1].date()==now_et.date() and now_et.time().replace(tzinfo=None)<mcal.close_time(now_et.date()):
         close=close.iloc[:-1]
     return close
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def load_holdings(ticker: str) -> tuple[pd.DataFrame, str]:
+    """Official State Street daily holdings (SPY for the S&P 500, QNDX for the Nasdaq-100)."""
+    response=requests.get(mpages.SSGA_URL.format(ticker=ticker.lower()),headers={"User-Agent":"Mozilla/5.0"},timeout=30)
+    response.raise_for_status()
+    return mpages.parse_holdings(response.content)
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def load_constituent_info() -> pd.DataFrame:
+    url="https://raw.githubusercontent.com/datasets/s-and-p-500-companies/master/data/constituents.csv"
+    request=Request(url,headers={"User-Agent":"Mozilla/5.0 QuantDashboard/1.0"})
+    table=pd.read_csv(StringIO(urlopen(request,timeout=20).read().decode("utf-8")),dtype={"CIK":str})
+    table["Symbol"]=table["Symbol"].astype(str).str.replace(".","-",regex=False)
+    return table.set_index("Symbol")
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def load_ndx_pe() -> tuple[pd.Series, pd.DataFrame]:
+    response=requests.get(mpages.PE_URL,headers={"User-Agent":"Mozilla/5.0"},timeout=30)
+    response.raise_for_status()
+    return mpages.parse_pe_series(response.text), mpages.parse_pe_table(response.text)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_close_panel(symbols: tuple[str,...], period: str) -> pd.DataFrame:
+    parts=[]
+    for start in range(0,len(symbols),80):
+        try:
+            part=load_custom_prices(tuple(symbols[start:start+80]),period)
+            if not part.empty: parts.append(part)
+        except Exception:
+            continue
+    return pd.concat(parts,axis=1,sort=True) if parts else pd.DataFrame()
+
+
+def load_index_data() -> dict:
+    """Everything the index dashboard and GICS rotation need; raises when a required source is missing."""
+    info=load_constituent_info()
+    frames={}
+    for key,ticker in (("spx","SPY"),("ndx","QNDX")):
+        holdings,as_of=load_holdings(ticker)
+        holdings=holdings.join(info[["GICS Sector","GICS Sub-Industry"]])
+        holdings=holdings.rename(columns={"GICS Sector":"sector","GICS Sub-Industry":"sub_industry"})
+        holdings[["sector","sub_industry"]]=holdings[["sector","sub_industry"]].fillna("Not in S&P 500")
+        frames[key],frames[f"{key}_as_of"]=holdings,as_of
+    symbols=tuple(sorted(set(frames["spx"].index)|set(frames["ndx"].index)))
+    closes=load_close_panel(symbols,"3y").sort_index()
+    if closes.empty:
+        raise ValueError("constituent price history unavailable")
+    etfs=load_close_panel(tuple(mpages.SECTOR_ETFS.values()),"3y").sort_index()
+    index_long=load_close_panel(("SPY","QQQ"),"10y").sort_index()
+    try:
+        pe_series,pe_table=load_ndx_pe()
+    except Exception:
+        pe_series,pe_table=pd.Series(dtype=float),pd.DataFrame()
+    return {**frames,"closes":closes.dropna(axis=1,how="all"),"etfs":etfs,"index_long":index_long,"pe_series":pe_series,"pe_table":pe_table}
+
+
+@st.cache_data(ttl=43200, show_spinner=False)
+def load_release_dates(year: int) -> dict:
+    """Public FRED release calendar (no API key). FRED lists a year only once the agencies publish it."""
+    out={}
+    for rid in macro.RELEASES:
+        dates=[]
+        for item in (year,year+1):
+            response=requests.get(macro.RELEASE_CALENDAR_URL.format(rid=rid,year=item),timeout=20)
+            response.raise_for_status()
+            dates+=macro.parse_release_dates(response.text)
+        out[rid]=dates
+    return out
+
+
+def fetch_nav_history(ticker: str) -> pd.DataFrame:
+    response=requests.get(etfa.NAVHIST_URL.format(ticker=ticker.lower()),headers={"User-Agent":"Mozilla/5.0"},timeout=40)
+    response.raise_for_status()
+    return etfa.parse_nav_history(response.content)
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def load_nav_histories() -> tuple[dict, list]:
+    """State Street daily NAV / share files for the flow map; only the recent tail is kept."""
+    tickers=[t for group in etfa.FLOW_UNIVERSE.values() for t in group]
+    def one(ticker):
+        try:
+            return ticker,fetch_nav_history(ticker).tail(520)
+        except Exception:
+            return ticker,pd.DataFrame()
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results=dict(pool.map(one,tickers))
+    if all(frame.empty for frame in results.values()):
+        raise ValueError("no issuer share history could be loaded")  # do not cache a total outage
+    return {t:f for t,f in results.items() if not f.empty},[t for t,f in results.items() if f.empty]
+
+
+def load_flow_summary() -> tuple[pd.DataFrame, list]:
+    histories,failed=load_nav_histories()
+    return etfa.flow_summary(histories),failed
+
+
+@st.cache_data(ttl=21600, show_spinner=False, max_entries=120)
+def load_fund_holdings(ticker: str) -> dict:
+    """Full State Street holdings where available, else Yahoo's top ten. Empty for ordinary stocks."""
+    try:
+        frame,as_of=load_holdings(ticker)
+        if not frame.empty:
+            return {"weights":frame["weight"],"names":frame["name"],"source":f"State Street full holdings, {as_of}"}
+    except Exception:
+        pass
+    try:
+        top=yf.Ticker(ticker).funds_data.top_holdings
+        weights=pd.to_numeric(top["Holding Percent"],errors="coerce").dropna()*100
+        weights.index=weights.index.astype(str).str.replace(".","-",regex=False)
+        if len(weights):
+            return {"weights":weights,"names":top["Name"].set_axis(top.index.astype(str).str.replace(".","-",regex=False)),
+                    "source":f"Yahoo Finance top {len(weights)} holdings only ({weights.sum():.0f}% of the fund)"}
+    except Exception:
+        pass
+    return {"weights":pd.Series(dtype=float),"names":pd.Series(dtype=object),"source":""}
+
+
+def xray_loaders() -> dict:
+    def sectors():
+        try:
+            return load_constituent_info()["GICS Sector"]
+        except Exception:
+            return pd.Series(dtype=object)
+    return {"fund_holdings":load_fund_holdings,"sectors":sectors,"prices":lambda tickers:load_close_panel(tickers,"max").sort_index()}
+
+
+def sec_user_agent() -> str:
+    return os.environ.get("SEC_USER_AGENT") or secf.DEFAULT_USER_AGENT
+
+
+@st.cache_data(ttl=3600, show_spinner=False, max_entries=40)
+def load_daily_ohlcv(ticker: str) -> pd.DataFrame:
+    # Split-adjusted without dividend back-adjustment, matching the z-band table.
+    data=yf.download(ticker,period="max",auto_adjust=False,progress=False)
+    if data.empty:
+        return pd.DataFrame()
+    if isinstance(data.columns,pd.MultiIndex):
+        data.columns=data.columns.get_level_values(0)
+    data.index=pd.to_datetime(data.index).tz_localize(None)
+    return data.sort_index()
+
+
+@st.cache_data(ttl=21600, show_spinner=False, max_entries=60)
+def load_sec_json(url: str) -> dict:
+    response=requests.get(url,headers={"User-Agent":sec_user_agent()},timeout=60)
+    response.raise_for_status()
+    return response.json()
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def load_corporate_actions(ticker: str) -> tuple[pd.Series,pd.Series]:
+    handle=yf.Ticker(ticker)
+    out=[]
+    for series in (handle.dividends,handle.splits):
+        series=series.copy()
+        if len(series):
+            series.index=pd.to_datetime(series.index).tz_localize(None)
+        out.append(series)
+    return out[0],out[1]
+
+
+@st.cache_resource(ttl=21600, show_spinner=False, max_entries=60)
+def load_company(ticker: str, cik: str) -> "secf.Company":
+    try:
+        splits=load_corporate_actions(ticker)[1]
+    except Exception:
+        splits=pd.Series(dtype=float)
+    return secf.Company(load_sec_json(secf.FACTS_URL.format(cik=cik)),splits)
+
+
+def lookup_cik(ticker: str, info: pd.DataFrame) -> str:
+    """S&P 500 members come from the constituent file; other tickers need SEC's list (contact UA required)."""
+    if ticker in info.index and "CIK" in info:
+        return str(info.at[ticker,"CIK"])
+    if os.environ.get("SEC_USER_AGENT"):
+        try:
+            listing=load_sec_json(secf.TICKERS_URL)
+            return next((str(row["cik_str"]) for row in listing.values() if row["ticker"]==ticker),"")
+        except Exception:
+            return ""
+    return ""
+
+
+def latest_prices(tickers: tuple[str,...]) -> pd.Series:
+    panel=load_close_panel(tickers,"5d")
+    return panel.ffill().iloc[-1] if not panel.empty else pd.Series(dtype=float)
+
+
+def ten_year_yield() -> float:
+    curve,_=load_treasury_curve()
+    return float(curve["10 Yr"].dropna().iloc[-1]) if not curve.empty else np.nan
+
+
+def market_beta(ticker: str) -> float:
+    panel=load_close_panel((ticker,"SPY"),"2y")
+    if ticker not in panel or "SPY" not in panel:
+        return np.nan
+    returns=panel[[ticker,"SPY"]].pct_change(fill_method=None).dropna().tail(252)
+    return float(returns[ticker].cov(returns["SPY"])/returns["SPY"].var()) if len(returns)>60 else np.nan
+
+
+def shared_ui() -> dict:
+    return {"section_header":section_header,"base_layout":base_layout,"color_return":color_return}
+
+
+def constituent_panel(key: str, render) -> None:
+    """Heavy constituent views load only on request so the rest of the terminal stays fast."""
+    if not st.toggle("Load constituent analytics (about 600 stocks, three years; roughly a minute the first time)",key=key):
+        return
+    try:
+        with st.spinner("Loading holdings and constituent prices…"):
+            data=load_index_data()
+    except Exception as exc:
+        st.warning(f"Constituent analytics unavailable: {type(exc).__name__}: {exc}")
+        return
+    render(shared_ui(),data)
 
 
 @st.cache_data(ttl=900, show_spinner=False)
@@ -1866,13 +2098,23 @@ if breakers["broken"]:
 if missing_tickers:
     st.caption(f"⚠ Symbols skipped because no valid market data was returned: {', '.join(missing_tickers)}")
 
-tab_briefing,tab_rotation,tab_market,tab_heat,tab_macro,tab_technical,tab_pattern,tab_flow,tab_circuit,tab_fixed,tab_xray,tab_deep,tab_pulse = st.tabs([
+def sp500_symbols() -> set:
+    try:
+        return set(load_constituent_info().index)
+    except Exception:
+        return set()
+
+
+render_command_bar(sp500_symbols)
+
+tab_briefing,tab_rotation,tab_market,tab_heat,tab_macro,tab_technical,tab_pattern,tab_flow,tab_circuit,tab_fixed,tab_xray,tab_deep,tab_pulse,tab_company,tab_rebalance = st.tabs([
     "00  BRIEFING", "01  SECTOR & THEMES RRG",
     "02  MARKETS & BREADTH",
     "03  HEAT MAPS", "04  MACRO & COMMODITIES",
     "05  TECHNICALS", "06  REGIME & PATTERN",
     "07  PRIMARY ETF FLOW", "08  CIRCUIT BREAKERS", "09  FIXED INCOME",
     "10  ETF X-RAY", "11  MACRO DEEP DIVE", "12  EVENT PULSE",
+    "13  COMPANY RESEARCH", "14  REBALANCING"
 ])
 
 with tab_briefing:
@@ -2160,8 +2402,14 @@ with tab_rotation:
         st.dataframe(score_style,use_container_width=True,hide_index=True,height=455)
         st.caption("Relative-strength regimes are descriptive diagnostics, not trading instructions.")
 
+    section_header("GICS SECTOR ROTATION","Constituent-Built Relative Strength · L1 to L4",
+                   "Cap- or equal-weighted group indices from S&P 500 members, measured against the same universe.")
+    constituent_panel("load_gics_rotation", render_gics_rotation)
+
 with tab_market:
-    tape_tab, ndx_tab, matrix_tab = st.tabs(["MARKET BREADTH TAPE", "NDX LEADERS", "SECTOR MATRIX"])
+    dashboard_tab, tape_tab, ndx_tab, matrix_tab = st.tabs(["INDEX DASHBOARD", "MARKET BREADTH TAPE", "NDX LEADERS", "SECTOR MATRIX"])
+    with dashboard_tab:
+        constituent_panel("load_index_dashboard", render_index_dashboard)
     with tape_tab:
         breadth_scope = st.radio("Breadth Universe", ["S&P CORE", "NASDAQ-100"], horizontal=True,
                                  label_visibility="collapsed", key="breadth_scope")
@@ -2388,6 +2636,17 @@ with tab_heat:
         flow_fig.update_layout(margin=dict(l=2,r=2,t=8,b=2),coloraxis_colorbar=dict(title="Activity %",thickness=11,len=.58))
         st.plotly_chart(flow_fig,use_container_width=True,config={"displaylogo":False})
 
+    section_header("OFFICIAL-WEIGHT MAP","S&P 500 Constituents by SPY Weight","Every member, sized by the fund's published weight and grouped by GICS sector.")
+    constituent_panel("load_weight_treemap", render_weight_treemap)
+
+    section_header("ESTIMATED ETF FLOWS","Creation / Redemption Map","Estimated net flow from issuer share counts, never from trading volume.")
+    if st.toggle("Load ETF flow map (about 50 issuer files)",key="load_flow_map"):
+        try:
+            with st.spinner("Loading issuer share histories…"):
+                render_flow_map(shared_ui(),{"flow_summary":load_flow_summary,"history":lambda t:load_nav_histories()[0][t],"ohlcv":load_daily_ohlcv})
+        except Exception as exc:
+            st.warning(f"ETF flow map unavailable: {type(exc).__name__}: {exc}")
+
 with tab_macro:
     col_left,col_right=st.columns(2,gap="medium")
     with col_left:
@@ -2414,11 +2673,18 @@ with tab_macro:
         fig.update_xaxes(title=None); fig.update_yaxes(title="Rolling Z-Score (σ)")
         st.plotly_chart(fig,use_container_width=True,config={"displaylogo":False})
 
+    section_header("COMMODITY FUTURES","Metals, Energy and the Dollar","Latest price and returns from free front-month futures quotes.")
+    try:
+        render_commodities(shared_ui(),load_close_panel(tuple(FUTURES),"2y").sort_index())
+    except Exception as exc:
+        st.warning(f"Commodity board unavailable: {type(exc).__name__}: {exc}")
+
 with tab_technical:
     section_header("TECHNICALS", "Relative Strength · MA Regime · Z-Score", "The blue line is the relative-strength ratio. Below both averages indicates a watch zone; above both uses Z-score to distinguish hold from overheat.")
     control_1, control_2, control_3, control_4 = st.columns([1.2,1,1,1])
     with control_1:
-        preset = st.selectbox("Preset", ["CUSTOM","XLE / SPY","XLK / SPY","SMH / SPY","GDX / GLD","TLT / SPY"], key="rs_preset")
+        preset = st.selectbox("Preset", ["CUSTOM","XLE / SPY","XLK / SPY","XLF / SPY","XLY / SPY","XLI / SPY","XLV / SPY","XLC / SPY","XLU / SPY","XLRE / SPY","QQQ / SPY",
+                                           "HYG / IEF","GLD / UUP","SMH / SPY","GDX / GLD","TLT / SPY"], key="rs_preset")
     preset_pair = preset.replace(" ", "").split("/") if preset != "CUSTOM" else None
     with control_2:
         numerator_input = st.text_input("Numerator", value=preset_pair[0] if preset_pair else "XLE", key=f"rs_num_{preset}")
@@ -2632,7 +2898,8 @@ with tab_technical:
     section_header("SINGLE-TICKER TECHNICALS", "Single-Security Technical Analysis", "Enter any Yahoo Finance symbol to render price, 20/50/200-day moving averages and rolling Z-score.")
     single_col_1,single_col_2,_=st.columns([1,1,4])
     with single_col_1:
-        single_input=st.text_input("Ticker",value="QQQ",key="single_ticker")
+        st.session_state.setdefault("single_ticker","QQQ")  # the command bar presets this key
+        single_input=st.text_input("Ticker",key="single_ticker")
     with single_col_2:
         single_period=st.selectbox("History",list(PERIOD_BARS),index=4,key="single_period")
     single_ticker="".join(c for c in single_input.upper().strip().replace(".","-") if c.isalnum() or c in "-^=")[:15]
@@ -2678,6 +2945,12 @@ with tab_technical:
                            "Dates are entry sessions with a complete 40-day outcome. Overlapping windows; a description of the past, not a forecast.")
                 st.dataframe(band_table.style.format({"Mean Return %":"{:+.2f}","Median Return %":"{:+.2f}","Up Probability %":"{:.1f}"},na_rep="—").map(
                     color_return,subset=["Mean Return %","Median Return %"]),use_container_width=True,hide_index=True,height=355)
+
+        if st.toggle("Configurable technical panel (MA periods, slope window, Bollinger, z-score bars)",key="tech_panel_on"):
+            try:
+                render_single_ticker(shared_ui(),single_ticker,load_daily_ohlcv(single_ticker))
+            except Exception as exc:
+                st.warning(f"Technical panel unavailable: {type(exc).__name__}: {exc}")
 
         continuation={"detected":False,"reason":"OHLCV history is currently unavailable."}
         try:
@@ -3546,6 +3819,20 @@ with tab_xray:
             st.plotly_chart(xray_fig,use_container_width=True,config={"displaylogo":False})
         st.caption(f"QQQ holdings source: {qqq_source}. SOXL look-through uses SOXX holdings from {soxx_source}. Issuer failures are explicitly labeled as built-in references and never presented as live holdings.")
 
+    section_header("ETF X-RAY","Holdings, Overlap and Risk vs Benchmark","What a fund actually holds and how it has behaved against a benchmark.")
+    if st.toggle("Open ETF X-Ray",key="load_etf_xray"):
+        try:
+            render_etf_xray(shared_ui(),xray_loaders())
+        except Exception as exc:
+            st.warning(f"ETF X-Ray unavailable: {type(exc).__name__}: {exc}")
+
+    section_header("PORTFOLIO X-RAY","Your Positions, Looked Through","Underlying exposure, sector mix and risk against SPY. Nothing is stored or sent anywhere except price requests.")
+    if st.toggle("Open Portfolio X-Ray",key="load_portfolio_xray"):
+        try:
+            render_portfolio_xray(shared_ui(),xray_loaders())
+        except Exception as exc:
+            st.warning(f"Portfolio X-Ray unavailable: {type(exc).__name__}: {exc}")
+
 with tab_deep:
     section_header("MACRO SNAPSHOT","Latest Prints · Change vs Prior","FRED series; each card shows the latest published value, its observation month and the change from the previous print.")
     macro_frame,macro_status=load_fred_series(macro.SERIES_IDS)
@@ -3573,6 +3860,22 @@ with tab_deep:
         st.dataframe(section_table.style.format({c:"{:,.2f}" for c in month_cols},na_rep="—"),use_container_width=True,hide_index=True)
     macro_offline=[series_id for series_id,source in macro_status.items() if source!="live"]
     st.caption("Blank = not published. Quarterly prints repeat across their quarter."+(f" Not live: {', '.join(macro_offline)}." if macro_offline else ""))
+
+    section_header("GROWTH / INFLATION MAP","Last 12 Months' Path","Where activity and inflation momentum sit, month by month.")
+    render_regime_map(shared_ui(),macro_frame)
+
+    section_header("UPCOMING RELEASES","Next Major U.S. Data Prints","Payrolls, CPI, retail sales, GDP and PCE from the FRED release calendar. Times are US Eastern.")
+    try:
+        today=pd.Timestamp.now(tz="America/New_York").tz_localize(None)
+        releases=macro.upcoming_releases(load_release_dates(today.year),today)
+        if releases.empty:
+            st.info("FRED has not listed further dates for these releases yet.")
+        else:
+            releases["Date"]=releases["Date"].map(lambda d:d.strftime("%a %d %b %Y")+(d.strftime(" %H:%M ET") if d.hour else ""))
+            st.dataframe(releases,hide_index=True,use_container_width=True)
+            st.caption("Next year's dates appear once FRED publishes them.")
+    except Exception as exc:
+        st.warning(f"Release calendar unavailable: {type(exc).__name__}")
 
     section_header("FED POLICY PATH","Market-Implied Rate Path","Atlanta Fed Market Probability Tracker (CME 3-month SOFR options). Cut / hike = probability that average SOFR in the window is below / above the current target range; hold = the remainder.")
     try:
@@ -3695,6 +3998,18 @@ with tab_pulse:
             st.dataframe(news_df[["Time","Source","Headline","URL"]],use_container_width=True,hide_index=True,height=430,
                 column_config={"URL":st.column_config.LinkColumn("Open",display_text="↗ Read")})
     st.caption("Automated interpretation uses market proxies rather than a natural-language sentiment model. Read the source and verify publication time for breaking news.")
+
+with tab_company:
+    section_header("COMPANY RESEARCH","Fundamentals from SEC Filings","Valuation, peers, statements, dividends, filings and build-your-own DCF / sum-of-the-parts.")
+    if st.toggle("Load company research",key="load_company_research"):
+        render_company(shared_ui(),{"constituent_info":load_constituent_info,"company":load_company,"cik":lookup_cik,"latest_prices":latest_prices,
+                                    "corporate_actions":load_corporate_actions,"submissions":lambda cik:load_sec_json(secf.SUBMISSIONS_URL.format(cik=cik)),
+                                    "ten_year_yield":ten_year_yield,"beta":market_beta})
+
+with tab_rebalance:
+    section_header("PORTFOLIO REBALANCER","Drift, Trades and Rule Backtests","Enter holdings, targets and tolerance bands.")
+    if st.toggle("Open rebalancer",key="load_rebalancer"):
+        render_rebalancing(shared_ui(),{"price_history":lambda tickers:load_close_panel(tickers,"10y").sort_index()})
 
 with st.expander("DATA FRESHNESS · source, latest observation and sessions behind"):
     now_eastern=datetime.now(pytz.timezone("US/Eastern"))
