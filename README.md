@@ -30,6 +30,8 @@ A command bar above the tabs (Ctrl+K) jumps to a panel by function code, e.g. `D
 
 Approximations of features whose reference method is unpublished: Tab 03 estimated ETF net flows (change in shares outstanding × prior NAV, State Street SPDR funds only), Tab 04 commodity board (free front-month futures, not spot), Tab 10 ETF and portfolio X-Ray (full holdings for SPDR funds, Yahoo top ten for others).
 
+An EN / 中文 switch sits beside the command bar (`?lang=zh` opens in Chinese). Translation happens at display time from `i18n_zh_extra.py` and `i18n_zh_legacy.json`; text without an entry, live sentences built from data, and table cell labels stay in English.
+
 Company lookup is automatic for S&P 500 members. For other tickers set the `SEC_USER_AGENT` environment variable to a name and contact address, as SEC's fair-access policy asks. Constituent weights come from State Street daily holdings; Nasdaq-100 P/E from worldperatio.com.
 
 Option-chain, gamma and unusual-options modules are intentionally excluded from this public English edition. They are not fetched in the active application path.

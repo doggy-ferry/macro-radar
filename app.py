@@ -64,6 +64,8 @@ except ImportError:
         return (np.asarray(matches,dtype=int),)
 
 st.set_page_config(page_title="Macro Quant Desk", page_icon="◈", layout="wide", initial_sidebar_state="collapsed")
+import i18n
+i18n.install()
 
 
 def configured_access_key() -> str:
@@ -1953,6 +1955,7 @@ def base_layout(fig: go.Figure, height: int, hovermode: str = "closest") -> go.F
 
 
 def section_header(kicker: str, title: str, note: str) -> None:
+    kicker,title,note=i18n.tr(kicker),i18n.tr(title),i18n.tr(note)
     st.markdown(f'<div class="module"><div class="kicker">{kicker}</div><div class="module-title">{title}</div><div class="module-note">{note}</div></div>', unsafe_allow_html=True)
 
 

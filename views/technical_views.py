@@ -8,6 +8,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 import analytics_extras as ax
+import i18n
 import macro_data as md
 import market_pages as mp
 
@@ -137,8 +138,12 @@ def render_regime_map(ui, frame: pd.DataFrame) -> None:
         st.info("Regime map unavailable: required FRED series missing.")
         return
     latest = path.iloc[-1]
-    st.markdown(f"**Now ({path.index[-1].strftime('%b %Y')}): {latest['regime']}** — growth {'above' if latest['growth'] >= 0 else 'below'} trend, "
-                f"inflation {'re-accelerating' if latest['inflation_momentum'] > 0 else 'cooling'}.")
+    when, up, hot = path.index[-1].strftime("%b %Y"), latest["growth"] >= 0, latest["inflation_momentum"] > 0
+    if i18n.is_zh():
+        st.markdown(f"**当前（{when}）：{i18n.tr(latest['regime'])}** — 增长{'高于' if up else '低于'}趋势，通胀{'重新加速' if hot else '回落'}。")
+    else:
+        st.markdown(f"**Now ({when}): {latest['regime']}** — growth {'above' if up else 'below'} trend, "
+                    f"inflation {'re-accelerating' if hot else 'cooling'}.")
     labels = [p.strftime("%b %y") for p in path.index]
     fig = go.Figure(go.Scatter(x=path["growth"], y=path["inflation_momentum"], mode="lines+markers+text", text=labels, textposition="top center",
                                textfont=dict(size=9), line=dict(color="#718198", width=1),
