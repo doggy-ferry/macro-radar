@@ -1722,7 +1722,7 @@ def send_webhook_notification(channel: str, message: str, webhook_url: str = "",
             if not webhook_url.strip(): return False,"请填写 Webhook URL。"
             response=requests.post(webhook_url.strip(),json={"username":"Buy-Side Quant Portal",
                 "embeds":[{"title":"◈ QUANT ALERT CENTER","description":message,"color":15158332,
-                           "footer":{"text":"Automated research signal · Not investment advice"}}]},timeout=3)
+                           "footer":{"text":"Automated research signal"}}]},timeout=3)
         else:
             if not webhook_url.strip(): return False,"请填写 Webhook URL。"
             url=webhook_url.strip()
@@ -1995,7 +1995,7 @@ with st.sidebar:
         alert_auto_send=st.toggle("Automatically send L1 / L2",value=False,key="alert_auto_send",
             help="Sends only alerts not already delivered during this browser session.")
         if st.button("📨 Send test notification",use_container_width=True):
-            test_message="**TEST PING**\nMacro Quant Desk alert channel is connected.\n`Research only · Not investment advice`"
+            test_message="**TEST PING**\nMacro Quant Desk alert channel is connected."
             ok,note=send_webhook_notification(alert_channel,test_message,alert_webhook_url,alert_bot_token,alert_chat_id)
             (st.success if ok else st.error)(note)
     st.divider()
@@ -3204,7 +3204,7 @@ with tab_technical:
             st.caption(f"Coverage: {candle_history.index[0]:%Y-%m-%d %H:%M}—{candle_history.index[-1]:%Y-%m-%d %H:%M} ET · "
                 f"{len(candle_history)} bars. Indicators are calculated on all available history before the chart window is sliced. 1M is usually limited to 7 days and 5M–30M to roughly 60 days. "
                 "4H bars aggregate regular-session 1H bars by trading day; yearly bars aggregate daily history.")
-    st.caption("Signals are research classifications based on relative strength, moving averages and statistical distance. They are not deterministic bottom forecasts or investment advice.")
+    st.caption("Signals are research classifications based on relative strength, moving averages and statistical distance.")
 
 with tab_pattern:
     regime_head,regime_control_1,regime_control_2,regime_control_3=st.columns([4.6,1.35,1.05,1.05],vertical_alignment="bottom")
@@ -4049,4 +4049,4 @@ with st.expander("DATA FRESHNESS · source, latest observation and sessions behi
     st.caption(f"Last completed NYSE session: {last_session:%Y-%m-%d}. Next closures: "+" · ".join(f"{day:%Y-%m-%d} {name}" for day,name in upcoming)
                +". Monthly macro series are dated by observation month in Macro Deep Dive and are not judged here.")
 
-st.caption(f"DATA {latest_date:%Y-%m-%d} · SOURCE YAHOO FINANCE · LIVE PULSE CACHE 45S · RESEARCH CACHE 15M · STATIC SECTOR / CONSTITUENT WEIGHTS ARE VISUAL PROXIES · FOR RESEARCH ONLY, NOT INVESTMENT ADVICE")
+st.caption(f"DATA {latest_date:%Y-%m-%d} · SOURCE YAHOO FINANCE · LIVE PULSE CACHE 45S · RESEARCH CACHE 15M · STATIC SECTOR / CONSTITUENT WEIGHTS ARE VISUAL PROXIES")

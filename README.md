@@ -6,7 +6,7 @@
 
 Macro Quant Desk converts a personal market-monitoring workflow into a public portfolio project without replacing the original terminal with a simplified landing page. The application keeps the dense information architecture of the working research system and translates the interface directly into English.
 
-It is a decision-support tool, not an autonomous trading system, a forecasting model, or investment advice.
+
 
 ## Research workflow
 

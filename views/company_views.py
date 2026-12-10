@@ -239,7 +239,7 @@ def _filings(load, cik: str) -> None:
 
 
 def _dcf(ui, load, company, ticker, price) -> None:
-    st.caption("A teaching model, not a target price or advice. Historical figures come from SEC filings; every assumption is yours.")
+    st.caption("Historical figures come from SEC filings; every assumption is yours.")
     history = sf.period_table(company, ["revenue", "operating_income", "income_tax", "dna", "capex", "receivables", "inventory", "payables"], False, periods=5)
     if history.empty:
         st.warning("Not enough annual history for this company.")
@@ -300,7 +300,7 @@ def _dcf(ui, load, company, ticker, price) -> None:
 
 
 def _sotp(company, ticker, price) -> None:
-    st.caption("A teaching template, not a target price. Value = metric × multiple × ownership %. EV-method segments run through the net-debt "
+    st.caption("Value = metric × multiple × ownership %. EV-method segments run through the net-debt "
                "bridge; equity-method segments (P/E, stakes) are added after it. For Direct methods, Bear/Base/Bull are values in $ millions.")
     debt, cash = company.total_debt(), company.cash_and_investments()
     columns = st.columns(6)

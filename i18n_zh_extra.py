@@ -82,8 +82,8 @@ EXTRA = {
     # tab 05
     "TECHNICALS": "技术面", "Relative Strength · MA Regime · Z-Score": "相对强弱 · 均线状态 · Z 分数",
     "REGIME SCANNER": "状态扫描", "BOTTOM WATCH": "底部观察", "HOLD / TRIM": "持有 / 减仓", "SINGLE-TICKER TECHNICALS": "单标的技术分析",
-    "Signals are research classifications based on relative strength, moving averages and statistical distance. They are not deterministic bottom forecasts or investment advice.":
-        "信号是基于相对强弱、均线和统计距离的研究性分类，并非确定的抄底预测，也不构成投资建议。",
+    "Signals are research classifications based on relative strength, moving averages and statistical distance.":
+        "信号是基于相对强弱、均线和统计距离的研究性分类。",
     "Ticker": "代码", "PRICE": "价格", "PRICE Z-SCORE": "价格 Z 分数", "200MA SLOPE": "200 日均线斜率", "RATIO": "比值", "Z-SCORE": "Z 分数",
     "TARGET 1D": "标的 1日", "SPY 1D": "SPY 1日", "252D BETA": "252日 Beta", "SPECIFIC RESIDUAL": "特异残差",
     "40-day forward return by Z-score band": "按 Z 分数分档的未来 40 日收益", "Sample": "样本", "Last 2,800 sessions": "最近 2,800 个交易日", "Full history": "全部历史",
@@ -199,13 +199,13 @@ EXTRA = {
     "Dividend history (per share, by calendar year; current year partial)": "分红历史（每股，按自然年；当年为部分）", "Stock splits": "拆股记录",
     "Show": "显示", "No cash dividends on record.": "没有现金分红记录。", "No splits on record.": "没有拆股记录。",
     "No matching filings in the recent submissions feed.": "近期申报列表里没有匹配的公告。", "Not enough annual history for this company.": "这家公司的年度历史不足。",
-    "A teaching model, not a target price or advice. Historical figures come from SEC filings; every assumption is yours.": "这是教学用模型，不是目标价也不是建议。历史数据来自 SEC 申报，所有假设由你自己填写。",
+    "Historical figures come from SEC filings; every assumption is yours.": "历史数据来自 SEC 申报，所有假设由你自己填写。",
     "Historical (SEC)": "历史数据（SEC）", "— NWC here = receivables + inventory − payables": "— 这里的净营运资本 = 应收账款 + 存货 − 应付账款",
     "Mid-year convention": "年中折现", "Forecast drivers — fill every cell to see the implied price": "预测假设 — 填满所有格子即可看到隐含股价",
     "Sensitivity — implied price (WACC × exit multiple)": "敏感性 — 隐含股价（WACC × 退出倍数）",
     "Complete the forecast drivers to see the valuation and sensitivity table.": "请填完预测假设，以查看估值和敏感性表。",
-    "A teaching template, not a target price. Value = metric × multiple × ownership %. EV-method segments run through the net-debt bridge; equity-method segments (P/E, stakes) are added after it. For Direct methods, Bear/Base/Bull are values in $ millions.":
-        "这是教学用模板，不是目标价。价值 = 指标 × 倍数 × 持股比例。企业价值法的分部要经过净债务桥；权益法分部（市盈率、股权）在其后加入。直接法的悲观/基准/乐观是以百万美元计的金额。",
+    "Value = metric × multiple × ownership %. EV-method segments run through the net-debt bridge; equity-method segments (P/E, stakes) are added after it. For Direct methods, Bear/Base/Bull are values in $ millions.":
+        "价值 = 指标 × 倍数 × 持股比例。企业价值法的分部要经过净债务桥；权益法分部（市盈率、股权）在其后加入。直接法的悲观/基准/乐观是以百万美元计的金额。",
     "Diluted shares (M)": "摊薄股本（百万）", "Net debt ($M)": "净债务（百万美元）",
     "Enter at least one segment (metric and multiple, or a direct value) to see the valuation.": "请至少填一个分部（指标和倍数，或直接金额）以查看估值。",
     "Peer comparison is built from S&P 500 members; this ticker is not in the classification file.": "同行对比基于标普500成分股；这个代码不在分类文件里。",
@@ -254,8 +254,8 @@ PATTERNS = [
     (r"ACTIVE (\d+) · UNREAD (\d+) · HISTORY (\d+)", r"活跃 \1 · 未读 \2 · 历史 \3"),
     (r"(\d+) TRADING DAYS · HIGH (\S+)", r"\1 个交易日 · 高点 \2"),
     (r"(\d+) MISSING", r"缺失 \1"),
-    (r"DATA (\S+) · SOURCE (.*?) · LIVE PULSE CACHE (\S+) · RESEARCH CACHE (\S+) · STATIC SECTOR / CONSTITUENT WEIGHTS ARE VISUAL PROXIES · FOR RESEARCH ONLY, NOT INVESTMENT ADVICE",
-     r"数据 \1 · 来源 \2 · 行情缓存 \3 · 研究缓存 \4 · 静态板块 / 成分权重仅为视觉代理 · 仅供研究，不构成投资建议"),
+    (r"DATA (\S+) · SOURCE (.*?) · LIVE PULSE CACHE (\S+) · RESEARCH CACHE (\S+) · STATIC SECTOR / CONSTITUENT WEIGHTS ARE VISUAL PROXIES",
+     r"数据 \1 · 来源 \2 · 行情缓存 \3 · 研究缓存 \4 · 静态板块 / 成分权重仅为视觉代理"),
     (r"(\d{4}-\d\d-\d\d \d\d:\d\d) ET · until open (.*)", r"\1 美东 · 距开盘 \2"),
     (r"(\d{4}-\d\d-\d\d \d\d:\d\d) ET · until close (.*)", r"\1 美东 · 距收盘 \2"),
     (r"QUOTE (\S+) ET", r"报价 \1 美东"),
